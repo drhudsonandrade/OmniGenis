@@ -71,7 +71,7 @@ PROFILE_FILES = {
             "96dfd057e19dbeb4480b705667ee047cd6cfe7b1b349159d67929c46c25d9d0e"),
 }
 SCHEMA_PATH = "schemas/paired-read-alignment-result.v1.schema.json"
-SCHEMA_SHA256 = "02a8f3eba4a17ed33d44bca8f1cb9e202f2aedd3620dd1446e472e02993d3b39"
+SCHEMA_SHA256 = "bd8ff7b7092ca82fa44e53dcd4200be54a1567be1c3d9d4eafa00abe9981e14c"
 ARTIFACT_SCHEMA_SHA256 = "cbb32abed32b25392cc349f72cc9983d1e240b855c134c7f0dbaf3597db39d6a"
 _EXECUTION = {"schema_version": "1.0.0", "execution_profile_id": EXECUTION_PROFILE_ID,
               "executor_id": "omnigenis.local-paired-alignment", "executor_version": "1.0.0",
@@ -192,7 +192,9 @@ def _rss(pid=None):
 def _remaining(deadline):
     _require(time.monotonic() < deadline, "deadline_exceeded")
     _require(_rss() <= MAX_PARENT_RSS, "resource_limit_exceeded")
-    return deadline - time.monotonic()
+    remaining = deadline - time.monotonic()
+    _require(remaining > 0, "deadline_exceeded")
+    return remaining
 
 
 def _fingerprint(st):
@@ -1145,6 +1147,14 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
     proc, usage, code, trace = None, None, None, None
     reaped, killed_at, last_disk = False, None, started
     last_usage, members = started - 0.025, []
+    cleanup_errors, trace_reaping_verified = [], False
+
+    def note_cleanup_failure(stage, error):
+        cleanup_errors.append({
+            "stage": stage, "exception_type": type(error).__name__,
+            "diagnostic": error.code if isinstance(error, _Failure) else "native_execution_failed",
+            "errno": error.errno if isinstance(error, OSError) else None,
+        })
 
     bootstrap_argv = [sys.executable, "-I", "-S", "-B", "-c", _NATIVE_BOOTSTRAP,
                       str(cpu), str(limits.address_space_bytes), str(cpu_limit), str(limits.file_bytes),
@@ -1246,36 +1256,67 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
         _remaining(min(deadline, started + wall))
         receipt["status"] = "PASS"
     except BaseException as error:
+        diagnostic = code or (error.code if isinstance(error, _Failure) else "native_execution_failed")
+        receipt["diagnostic"] = diagnostic
         if proc is not None:
-            _signal_group(proc.pid, signal.SIGKILL)
+            group_signal_failed = False
+            try:
+                _signal_group(proc.pid, signal.SIGKILL)
+            except (OSError, _Failure) as cleanup_error:
+                group_signal_failed = True
+                note_cleanup_failure("signal_group", cleanup_error)
             if trace is not None:
-                trace.kill_and_reap()
+                try:
+                    trace.kill_and_reap()
+                except (OSError, _Failure) as cleanup_error:
+                    note_cleanup_failure("kill_and_reap", cleanup_error)
+                else:
+                    trace_reaping_verified = trace.leader is not None
                 usage = trace.leader_usage
                 proc.returncode = trace.leader_exit
+                reaped = proc.returncode is not None
                 receipt["exit_code"] = proc.returncode
             elif not reaped:
-                _, wait_status, usage = os.wait4(proc.pid, 0)
-                proc.returncode = os.waitstatus_to_exitcode(wait_status)
-                receipt["exit_code"] = proc.returncode
+                try:
+                    # A failed group signal cannot justify blocking on a live child.
+                    waited, wait_status, child_usage = os.wait4(
+                        proc.pid, os.WNOHANG if group_signal_failed else 0)
+                except (OSError, _Failure) as cleanup_error:
+                    note_cleanup_failure("leader_wait", cleanup_error)
+                else:
+                    if waited:
+                        reaped, usage = True, child_usage
+                        proc.returncode = os.waitstatus_to_exitcode(wait_status)
+                        receipt["exit_code"] = proc.returncode
             if usage is not None:
                 receipt["final_maxrss_bytes"] = int(usage.ru_maxrss) * 1024
                 receipt["user_seconds"], receipt["system_seconds"] = usage.ru_utime, usage.ru_stime
-        if isinstance(error, _Failure):
-            receipt["diagnostic"] = error.code
-            raise
         if isinstance(error, (KeyboardInterrupt, SystemExit)):
-            receipt["diagnostic"] = "native_execution_failed"
             raise
-        receipt["diagnostic"] = "native_execution_failed"
-        raise _Failure("native_execution_failed") from None
+        if isinstance(error, _Failure) and error.code == diagnostic:
+            raise
+        raise _Failure(diagnostic) from None
     finally:
         receipt["wall_seconds"] = round(time.monotonic() - started, 6)
         if trace is not None:
             receipt["runtime_binding"] = trace.receipt()
-            trace.close()
+            try:
+                trace.close()
+            except (OSError, _Failure) as cleanup_error:
+                if receipt["status"] == "PASS":
+                    raise
+                note_cleanup_failure("trace_close", cleanup_error)
+        if cleanup_errors:
+            receipt["cleanup_failure"] = {
+                "status": "FAIL", "errors": cleanup_errors,
+                "reaping_verified": trace_reaping_verified,
+                "remaining_tracee_ids": sorted(trace.tids) if trace is not None else None,
+                "remaining_tracees": len(trace.tids) if trace is not None else None,
+                "unreaped_leader_pid": proc.pid if proc is not None and not reaped else None,
+            }
         try:
             _private_json(stdout_path.with_name(stdout_path.name + ".receipt.json"), receipt)
-        except OSError:
+        except (OSError, _Failure):
             if receipt["status"] == "PASS":
                 raise
     return receipt
@@ -2520,8 +2561,9 @@ def _restore_sam_quality_sentinels(snapshot, *, contigs, read_group, sam_path, b
 
 
 class _Accounting:
-    def __init__(self, snapshot, read_group):
+    def __init__(self, snapshot, read_group, source_records):
         self.snapshot, self.read_group = snapshot, read_group
+        self.source_records = source_records
         self.primary = Counter()
         self.mate_first, self.mate_second = Counter(), Counter()
         self.counts = dict(pairs=snapshot.pair_count, records=0, primary=0, primary_mapped=0,
@@ -2530,6 +2572,7 @@ class _Accounting:
                            orientation_restored_multiplicity_equal_FASTQ=False)
 
     def add(self, r):
+        record_key = _record_hash(r)
         c = self.counts
         c["records"] += 1
         c["no_coordinate"] += int(r.rid < 0)
@@ -2546,26 +2589,11 @@ class _Accounting:
         qual = r.quality[::-1] if reverse and r.quality is not None else r.quality
         if secondary or supplementary:
             c["nonprimary_union"] += 1
-            left_hard = r.cigar[0][0] if r.cigar and r.cigar[0][1] == "H" else 0
-            right_hard = r.cigar[-1][0] if r.cigar and r.cigar[-1][1] == "H" else 0
-            if reverse:
-                left_hard, right_hard = right_hard, left_hard
-            query = sum(n for n, op in r.cigar if op in "MIS=X")
-            matched = False
-            for original_seq, original_qual in self.snapshot.source_reads[key]:
-                end = len(original_seq) - right_hard
-                if r.cigar and query + left_hard + right_hard != len(original_seq):
-                    continue
-                if left_hard > end:
-                    continue
-                if seq is not None and seq != original_seq[left_hard:end]:
-                    continue
-                if qual is not None and qual != original_qual[left_hard:end]:
-                    continue
-                matched = True
-                break
-            _require(matched, "secondary_supplementary_accounting_mismatch")
-            return
+            # Native SAM already proves the complete semantic record against its
+            # exact source occurrence, including clipping and quality recovery.
+            _require(self.source_records.get(record_key, 0) > 0,
+                     "secondary_supplementary_accounting_mismatch")
+            return record_key
         c["primary"] += 1
         c["primary_unmapped" if r.flag & 4 else "primary_mapped"] += 1
         _require(seq is not None and qual is not None
@@ -2577,6 +2605,7 @@ class _Accounting:
             self.mate_first[token] += 1
         else:
             self.mate_second[token] += 1
+        return record_key
 
     def finish(self):
         c = self.counts
@@ -2712,7 +2741,8 @@ def _validate_alignment_outputs(snapshot, *, contigs, read_group, sam_path: Path
              == _check_header(native_header, contigs, read_group, sorted_required=True, normalized=True),
              "header_reference_mismatch")
     physical = _BgzfReader(bam_path, deadline)
-    spans, full_records, accounting = [], Counter(), _Accounting(snapshot, read_group)
+    spans, full_records = [], Counter()
+    accounting = _Accounting(snapshot, read_group, source_records)
     try:
         header = _bam_header(physical, contigs, read_group)
         _require(header == native_header, "header_reference_mismatch")
@@ -2739,8 +2769,8 @@ def _validate_alignment_outputs(snapshot, *, contigs, read_group, sam_path: Path
             previous = key
             spans.append(span)
             boundaries.update(span[:2])
-            full_records[_record_hash(record)] += 1
-            accounting.add(record)
+            record_key = accounting.add(record)
+            full_records[record_key] += 1
         _require(next(native, None) is None, "malformed_output")
         physical.finish()
         result = accounting.finish()

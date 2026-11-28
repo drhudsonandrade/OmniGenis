@@ -1378,6 +1378,105 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
             self.failure("secondary_supplementary_accounting_mismatch",
                          lambda: self.validate(snapshot, absent_paths))
 
+        # CONSTRUCTED_TEST_ONLY: repeated QNAMEs must not cause one candidate
+        # scan for every nonprimary record. One complete preindex pass remains
+        # permitted; the exact source-occurrence proof is never replaced.
+        class CountedCandidates:
+            def __init__(self, values):
+                self.values, self.visits = values, 0
+
+            def __len__(self):
+                return len(self.values)
+
+            def __getitem__(self, index):
+                value = self.values[index]
+                self.visits += len(value) if isinstance(index, slice) else 1
+                return value
+
+            def __iter__(self):
+                for index in range(len(self)):
+                    yield self[index]
+
+        alias_streams = []
+        for data in (left, right):
+            lines = data.splitlines()[:16]
+            first_name = lines[0].split(b" ", 1)[0]
+            for index in range(0, len(lines), 4):
+                lines[index] = first_name + b" " + lines[index].split(b" ", 1)[1]
+            alias_streams.append(b"\n".join(lines) + b"\n")
+        alias_snapshot = self.snapshot(*alias_streams)
+        self.assertEqual(alias_snapshot.pair_count, 4)
+        self.assertEqual(len(alias_snapshot.source_reads), 2)
+        self.assertTrue(all(len(values) == 4 for values in alias_snapshot.source_reads.values()))
+        observed_candidates = {
+            key: CountedCandidates(values) for key, values in alias_snapshot.source_reads.items()
+        }
+        alias_snapshot.source_reads = observed_candidates
+        alias_primary = record_vectors(*alias_streams)
+        self.assertNotEqual(alias_primary[0]["seq"], alias_primary[2]["seq"])
+        alias_records = []
+        for index in range(0, len(alias_primary), 2):
+            first, second = alias_primary[index:index + 2]
+            present = copy.deepcopy(first)
+            present["flag"] |= 256
+            present["qual"] = None
+            omitted = copy.deepcopy(present)
+            omitted["seq"] = b""
+            clipped = copy.deepcopy(second)
+            clipped["flag"] |= 2048
+            clipped["pos"] += 70
+            clipped["cigar"] = [(70, "H"), (len(second["seq"]) - 70, "M")]
+            clipped["seq"] = clipped["seq"][70:]
+            clipped["qual"] = clipped["qual"][70:]
+            alias_records.extend((first, present, omitted, second, clipped))
+
+        def validate_alias(paths):
+            for values in observed_candidates.values():
+                values.visits = 0
+            try:
+                return self.validate(alias_snapshot, paths)
+            finally:
+                for values in observed_candidates.values():
+                    self.assertLessEqual(values.visits, len(values))
+
+        alias_paths, _ = self.vectors(alias_records)
+        alias_accounting = validate_alias(alias_paths)
+        self.assertEqual(alias_accounting["pairs"], 4)
+        self.assertEqual(alias_accounting["primary"], 8)
+        self.assertEqual(alias_accounting["secondary"], 8)
+        self.assertEqual(alias_accounting["supplementary"], 4)
+        self.assertEqual(alias_accounting["nonprimary_union"], 12)
+        self.assertEqual(alias_accounting["records"], 20)
+        self.assertTrue(alias_accounting["orientation_restored_multiplicity_equal_FASTQ"])
+        source_sam = alias_paths["sam_path"].read_bytes()
+
+        # Another occurrence has the same QNAME but different source bytes.
+        wrong_source = copy.deepcopy(alias_records)
+        wrong_source[1]["seq"] = alias_primary[2]["seq"]
+        wrong_source_paths, _ = self.vectors(wrong_source)
+        self.failure("secondary_supplementary_accounting_mismatch",
+                     lambda: validate_alias(wrong_source_paths))
+
+        wrong_group = copy.deepcopy(alias_records)
+        wrong_group[1]["tags"] = [
+            ("RG", "Z", "synthetic:unmatched-rg") if tag[0] == "RG" else tag
+            for tag in wrong_group[1]["tags"]
+        ]
+        duplicate_nonprimary = copy.deepcopy(alias_records)
+        duplicate_nonprimary.insert(1, copy.deepcopy(alias_records[1]))
+        for label, altered, code in (
+            ("wrong_source", wrong_source, "secondary_supplementary_accounting_mismatch"),
+            ("wrong_read_group", wrong_group, "header_reference_mismatch"),
+            ("extra_nonprimary_occurrence", duplicate_nonprimary, "primary_accounting_mismatch"),
+        ):
+            with self.subTest(physical_bam_accounting=label):
+                altered_paths, _ = self.vectors(altered)
+                # Keep the proven native SAM unchanged while physical BAM,
+                # independent decoded SAM and indexed retrieval agree.
+                altered_paths["sam_path"].write_bytes(source_sam)
+                self.failure(code, lambda: validate_alias(altered_paths))
+
+
     def test_t14a_owned_child_memory_exhaustion_refuses(self):
         # Resource sampling reads usage only after establishing group ownership.
         owned_pid, unrelated_pid, vanished_pid, pgid = 41001, 41002, 41003, 41000
@@ -1506,68 +1605,290 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
 
     def test_t14b_owned_child_deadline_kills_and_reaps(self):
         original_private_json = self.api._private_json
+        receipt_fault = [OSError("Constructed command receipt failure")]
 
         def fail_receipt(path, value, **kwargs):
             if path.name.endswith(".receipt.json"):
-                raise OSError("Constructed command receipt failure")
+                raise receipt_fault[0]
             return original_private_json(path, value, **kwargs)
 
-        for error in (self.api._Failure("deadline_exceeded"), KeyboardInterrupt(), SystemExit(9)):
-            with self.subTest(command_failure=type(error).__name__):
+        r1, r2 = fixture_pair()
+        for receipt_error in (OSError("Constructed command receipt failure"),
+                              self.api._Failure("resource_limit_exceeded")):
+            receipt_fault[0] = receipt_error
+            for error in (self.api._Failure("deadline_exceeded"), KeyboardInterrupt(), SystemExit(9)):
+                with self.subTest(receipt_failure=type(receipt_error).__name__,
+                                  command_failure=type(error).__name__):
+                    self.counter += 1
+                    work = self.work / ("failed-receipt-" + str(self.counter))
+                    work.mkdir()
+                    with patch.object(self.api.subprocess, "Popen", side_effect=error), \
+                            patch.object(self.api, "_private_json", side_effect=fail_receipt):
+                        with self.assertRaises(type(error)) as caught:
+                            self.api._run_native(
+                                [sys.executable, "-I", "-B", "-c", "pass"], cwd=work,
+                                deadline=time.monotonic() + 10, limits=self.small_limits(),
+                                stdout_path=work / "command.stdout", stderr_path=work / "command.stderr")
+                    self.assertIs(caught.exception, error)
+
+            # A successful command still requires its durable private receipt.
+            with self.subTest(successful_receipt_failure=type(receipt_error).__name__):
                 self.counter += 1
-                work = self.work / ("failed-receipt-" + str(self.counter))
+                work = self.work / ("successful-receipt-refusal-" + str(self.counter))
                 work.mkdir()
-                with patch.object(self.api.subprocess, "Popen", side_effect=error), \
-                        patch.object(self.api, "_private_json", side_effect=fail_receipt):
-                    with self.assertRaises(type(error)) as caught:
+                with patch.object(self.api, "_private_json", side_effect=fail_receipt):
+                    with self.assertRaises(type(receipt_error)) as caught:
                         self.api._run_native(
                             [sys.executable, "-I", "-B", "-c", "pass"], cwd=work,
                             deadline=time.monotonic() + 10, limits=self.small_limits(),
                             stdout_path=work / "command.stdout", stderr_path=work / "command.stderr")
+                self.assertIs(caught.exception, receipt_error)
+
+            workspaces = []
+
+            def fail_observation(resources, workspace, deadline, profiles):
+                workspaces.append(workspace)
+                return self.api._run_native(
+                    [sys.executable, "-I", "-B", "-c", "pass"], cwd=workspace,
+                    deadline=deadline, limits=self.small_limits(),
+                    stdout_path=workspace / "command.stdout", stderr_path=workspace / "command.stderr")
+
+            with self.subTest(public_receipt_failure=type(receipt_error).__name__), \
+                    patch.object(self.api, "_observe_resources", side_effect=fail_observation), \
+                    patch.object(self.api.subprocess, "Popen",
+                                 side_effect=self.api._Failure("deadline_exceeded")), \
+                    patch.object(self.api, "_private_json", side_effect=fail_receipt), \
+                    patch.object(self.api, "_promote",
+                                 side_effect=AssertionError("Failed command cannot promote")) as promotion:
+                refused = self.api.align_paired_fastq(
+                    r1, r2, bound_profile(r1, r2), execution_profile=execution_profile(),
+                    resources=self.unused_resources())
+                self.assertFalse(refused.is_valid)
+                self.assertEqual(refused.artifacts, ())
+                self.assertEqual(refused.to_dict()["canonical_payload"]["diagnostics"],
+                                 [{"code": "deadline_exceeded"}])
+                promotion.assert_not_called()
+                self.assertEqual(len(workspaces), 1)
+                stored = json.loads((workspaces[0] / "result.json").read_text())
+                terminal = json.loads((workspaces[0] / "terminal.json").read_text())
+                self.assertEqual(stored, refused.to_dict())
+                self.assertEqual(terminal["status"], "INVALID")
+                self.assertEqual(terminal["result_sha256"], digest(refused._canonical_json))
+                self.assertEqual(terminal["artifact_ids"], [])
+
+        # CONSTRUCTED_TEST_ONLY: drive supervisor failure/cleanup boundaries
+        # with owned EOF pipes and no native child. Existing real-PID controls
+        # below remain independent of these deliberately unreaped trace states.
+        failure_guard = self.runtime_fixture()
+        worker_status = self.api._RuntimeTrace._status
+
+        def constructed_command(error=None, *, abort=None, worker_exit=False,
+                                cleanup_error=None, signal_error=None, close_error=None,
+                                empty_tracked=False, traced=True):
+            self.counter += 1
+            work = self.work / ("constructed-supervision-" + str(self.counter))
+            work.mkdir()
+            pid, worker = 42001, 42002
+            usage = SimpleNamespace(ru_maxrss=0, ru_utime=0.0, ru_stime=0.0)
+            trace = SimpleNamespace(
+                leader=None, leader_exit=None, leader_usage=None, complete=False,
+                tids=set(), owned_tids=set(), pending={})
+            state = SimpleNamespace(trace=trace, stages=[], waits=[], launches=0)
+            clock, drains = [100.0], [0]
+
+            def start(child):
+                self.assertEqual(child, pid)
+                trace.leader = child
+                trace.tids.update((pid, worker))
+                trace.owned_tids.update(trace.tids)
+
+            def drain():
+                drains[0] += 1
+                if abort is not None and drains[0] == 1:
+                    if abort == "deadline_exceeded":
+                        clock[0] += 2
+                    return 0
+                if worker_exit:
+                    worker_status(trace, worker, self.api.signal.SIGTERM, None)
+                if error is not None:
+                    raise error
+                trace.tids.clear()
+                trace.leader_exit, trace.leader_usage = 0, usage
+                return 0
+
+            def kill_and_reap():
+                state.stages.append("kill_and_reap")
+                if empty_tracked:
+                    trace.tids.clear()
+                if cleanup_error is not None:
+                    raise cleanup_error
+                trace.tids.clear()
+                trace.leader_exit, trace.leader_usage = -self.api.signal.SIGKILL, usage
+
+            def close():
+                state.stages.append("trace_close")
+                if close_error is not None:
+                    raise close_error
+
+            def signal_group(child, sig):
+                self.assertEqual(child, pid)
+                state.stages.append("signal_group")
+                if sig == self.api.signal.SIGKILL and signal_error is not None:
+                    raise signal_error
+
+            def wait(child, options):
+                self.assertEqual(child, pid)
+                state.waits.append(options)
+                if len(state.waits) == 1:
+                    raise error
+                return 0, 0, None
+
+            trace.start, trace.drain, trace.kill_and_reap, trace.close = start, drain, kill_and_reap, close
+            trace.finish = lambda: setattr(trace, "complete", True)
+            trace.receipt = lambda: {
+                "method": "constructed-supervisor-boundary",
+                "status": "PASS" if trace.complete else "FAIL",
+                "complete": trace.complete, "tracee_ids": sorted(trace.owned_tids),
+                "remaining_tracees": len(trace.tids),
+            }
+
+            def invoke():
+                streams = []
+                try:
+                    for _ in range(2):
+                        read_fd, write_fd = os.pipe()
+                        os.close(write_fd)
+                        streams.append(os.fdopen(read_fd, "rb", buffering=0))
+                    proc = SimpleNamespace(pid=pid, stdout=streams[0], stderr=streams[1], returncode=None)
+                    with ExitStack() as stack:
+                        launch = stack.enter_context(patch.object(self.api.subprocess, "Popen", return_value=proc))
+                        stack.enter_context(patch.object(self.api, "_RuntimeTrace", return_value=trace))
+                        stack.enter_context(patch.object(self.api, "_signal_group", side_effect=signal_group))
+                        stack.enter_context(patch.object(self.api.os, "wait4", side_effect=wait))
+                        stack.enter_context(patch.object(self.api.time, "monotonic", side_effect=lambda: clock[0]))
+                        stack.enter_context(patch.object(
+                            self.api, "_group_usage",
+                            return_value=(512 * 1024**2 if abort == "resource_limit_exceeded" else 0, 0.0, [])))
+                        try:
+                            return self.api._run_native(
+                                [f"/proc/self/fd/{failure_guard.executable_fd}"], cwd=work,
+                                deadline=130.0, limits=self.small_limits(wall=1),
+                                stdout_path=work / "command.stdout", stderr_path=work / "command.stderr",
+                                runtime_guard=failure_guard if traced else None,
+                                execution_role="SCIENTIFIC_EXECUTOR" if traced else "LOCAL_CONTROL")
+                        finally:
+                            state.launches = launch.call_count
+                finally:
+                    for stream in streams:
+                        stream.close()
+
+            return invoke, work, state
+
+        for abort, diagnostic in ((None, "native_execution_failed"),
+                                  ("deadline_exceeded", "deadline_exceeded"),
+                                  ("resource_limit_exceeded", "resource_limit_exceeded")):
+            with self.subTest(worker_exit_after_abort=abort):
+                invoke, work, state = constructed_command(abort=abort, worker_exit=True)
+                with self.assertRaises(self.api._Failure) as caught:
+                    invoke()
+                self.assertEqual(caught.exception.code, diagnostic)
+                self.assertEqual(str(caught.exception), diagnostic)
+                saved = json.loads((work / "command.stdout.receipt.json").read_text())
+                self.assertEqual(saved["status"], "FAIL")
+                self.assertEqual(saved["diagnostic"], diagnostic)
+                self.assertEqual(saved["runtime_binding"]["remaining_tracees"], 0)
+                self.assertNotIn("cleanup_failure", saved)
+                self.assertEqual(state.launches, 1)
+
+        for cleanup_error in (self.api._Failure("native_execution_failed"), OSError(5, "Constructed reap failure")):
+            for error in (self.api._Failure("deadline_exceeded"), KeyboardInterrupt(), SystemExit(9)):
+                with self.subTest(cleanup_failure=type(cleanup_error).__name__,
+                                  original_failure=type(error).__name__):
+                    invoke, work, state = constructed_command(error, cleanup_error=cleanup_error)
+                    with self.assertRaises(type(error)) as caught:
+                        invoke()
+                    self.assertIs(caught.exception, error)
+                    saved = json.loads((work / "command.stdout.receipt.json").read_text())
+                    self.assertEqual(saved["status"], "FAIL")
+                    self.assertEqual(saved["diagnostic"],
+                                     error.code if isinstance(error, self.api._Failure) else "native_execution_failed")
+                    cleanup = saved["cleanup_failure"]
+                    self.assertEqual(cleanup["status"], "FAIL")
+                    self.assertFalse(cleanup["reaping_verified"])
+                    self.assertEqual(cleanup["remaining_tracee_ids"], sorted(state.trace.tids))
+                    self.assertEqual(cleanup["remaining_tracees"], len(state.trace.tids))
+                    self.assertGreater(cleanup["remaining_tracees"], 0)
+                    self.assertEqual(cleanup["unreaped_leader_pid"], state.trace.leader)
+                    self.assertEqual(cleanup["errors"], [{
+                        "stage": "kill_and_reap", "exception_type": type(cleanup_error).__name__,
+                        "diagnostic": "native_execution_failed",
+                        "errno": cleanup_error.errno if isinstance(cleanup_error, OSError) else None,
+                    }])
+                    self.assertEqual(state.stages, ["signal_group", "kill_and_reap", "trace_close"])
+                    self.assertEqual(state.launches, 1)
+
+        with self.subTest(cleanup_failure="empty_known_tracees_does_not_prove_group_empty"):
+            error = self.api._Failure("deadline_exceeded")
+            invoke, work, _ = constructed_command(
+                error, cleanup_error=self.api._Failure("native_execution_failed"), empty_tracked=True)
+            with self.assertRaises(self.api._Failure) as caught:
+                invoke()
+            self.assertIs(caught.exception, error)
+            saved = json.loads((work / "command.stdout.receipt.json").read_text())
+            self.assertEqual(saved["status"], "FAIL")
+            self.assertEqual(saved["cleanup_failure"]["remaining_tracee_ids"], [])
+            self.assertEqual(saved["cleanup_failure"]["remaining_tracees"], 0)
+            self.assertFalse(saved["cleanup_failure"]["reaping_verified"])
+
+        for stages in (("signal_group",), ("trace_close",),
+                       ("signal_group", "kill_and_reap", "trace_close")):
+            with self.subTest(cleanup_stages=stages):
+                error = self.api._Failure("deadline_exceeded")
+                invoke, work, state = constructed_command(
+                    error, signal_error=OSError(5, "Constructed signal failure") if "signal_group" in stages else None,
+                    cleanup_error=self.api._Failure("native_execution_failed") if "kill_and_reap" in stages else None,
+                    close_error=OSError(5, "Constructed close failure") if "trace_close" in stages else None)
+                with self.assertRaises(self.api._Failure) as caught:
+                    invoke()
                 self.assertIs(caught.exception, error)
+                saved = json.loads((work / "command.stdout.receipt.json").read_text())
+                self.assertEqual(saved["status"], "FAIL")
+                self.assertEqual(saved["diagnostic"], "deadline_exceeded")
+                self.assertEqual(tuple(row["stage"] for row in saved["cleanup_failure"]["errors"]), stages)
+                self.assertEqual(state.stages, ["signal_group", "kill_and_reap", "trace_close"])
+                self.assertEqual(saved["cleanup_failure"]["reaping_verified"], "kill_and_reap" not in stages)
+                self.assertEqual(saved["cleanup_failure"]["remaining_tracee_ids"], sorted(state.trace.tids))
 
-        # A successful command still requires its durable private receipt.
-        work = self.work / "successful-receipt-refusal"
-        work.mkdir()
-        with patch.object(self.api, "_private_json", side_effect=fail_receipt):
-            with self.assertRaises(OSError):
-                self.api._run_native(
-                    [sys.executable, "-I", "-B", "-c", "pass"], cwd=work,
-                    deadline=time.monotonic() + 10, limits=self.small_limits(),
-                    stdout_path=work / "command.stdout", stderr_path=work / "command.stderr")
+        with self.subTest(untraced_signal_failure="nonblocking_wait_only"):
+            error = self.api._Failure("deadline_exceeded")
+            invoke, work, state = constructed_command(
+                error, traced=False, signal_error=OSError(5, "Constructed signal failure"))
+            with self.assertRaises(self.api._Failure) as caught:
+                invoke()
+            self.assertIs(caught.exception, error)
+            self.assertEqual(state.waits, [os.WNOHANG, os.WNOHANG])
+            saved = json.loads((work / "command.stdout.receipt.json").read_text())
+            self.assertEqual(saved["status"], "FAIL")
+            self.assertEqual(saved["diagnostic"], "deadline_exceeded")
+            self.assertEqual(saved["cleanup_failure"]["unreaped_leader_pid"], 42001)
+            self.assertFalse(saved["cleanup_failure"]["reaping_verified"])
+            self.assertIsNone(saved["cleanup_failure"]["remaining_tracee_ids"])
 
-        workspaces = []
-
-        def fail_observation(resources, workspace, deadline, profiles):
-            workspaces.append(workspace)
-            return self.api._run_native(
-                [sys.executable, "-I", "-B", "-c", "pass"], cwd=workspace,
-                deadline=deadline, limits=self.small_limits(),
-                stdout_path=workspace / "command.stdout", stderr_path=workspace / "command.stderr")
-
-        r1, r2 = fixture_pair()
-        with self.subTest(public_receipt_failure=True), \
-                patch.object(self.api, "_observe_resources", side_effect=fail_observation), \
-                patch.object(self.api.subprocess, "Popen",
-                             side_effect=self.api._Failure("deadline_exceeded")), \
-                patch.object(self.api, "_private_json", side_effect=fail_receipt), \
-                patch.object(self.api, "_promote",
-                             side_effect=AssertionError("Failed command cannot promote")) as promotion:
-            refused = self.api.align_paired_fastq(
-                r1, r2, bound_profile(r1, r2), execution_profile=execution_profile(),
-                resources=self.unused_resources())
-            self.assertFalse(refused.is_valid)
-            self.assertEqual(refused.artifacts, ())
-            self.assertEqual(refused.to_dict()["canonical_payload"]["diagnostics"],
-                             [{"code": "deadline_exceeded"}])
-            promotion.assert_not_called()
-            self.assertEqual(len(workspaces), 1)
-            stored = json.loads((workspaces[0] / "result.json").read_text())
-            terminal = json.loads((workspaces[0] / "terminal.json").read_text())
-            self.assertEqual(stored, refused.to_dict())
-            self.assertEqual(terminal["status"], "INVALID")
-            self.assertEqual(terminal["result_sha256"], digest(refused._canonical_json))
-            self.assertEqual(terminal["artifact_ids"], [])
+        for close_error in (OSError(5, "Constructed close failure"),
+                            self.api._Failure("native_execution_failed"), None):
+            with self.subTest(successful_trace_close=type(close_error).__name__):
+                invoke, work, state = constructed_command(close_error=close_error)
+                if close_error is None:
+                    saved = invoke()
+                    self.assertEqual(saved["status"], "PASS")
+                    self.assertNotIn("cleanup_failure", saved)
+                    self.assertNotIn("diagnostic", saved)
+                else:
+                    with self.assertRaises(type(close_error)) as caught:
+                        invoke()
+                    self.assertIs(caught.exception, close_error)
+                    self.assertFalse((work / "command.stdout.receipt.json").exists())
+                self.assertEqual(state.launches, 1)
 
         # A failed index retirement cannot replace an active command failure
         # or cancellation. Retirement remains mandatory after command success.
@@ -1669,9 +1990,22 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                    "os.write(1,b'x'*(512*1024));time.sleep(30)")
         samples = []
         original_group_usage = self.api._group_usage
+        real_supervisor_monotonic = time.monotonic
+        supervisor_clock = threading.local()
+        callback_jitter = []
+
+        def observe_supervisor_monotonic():
+            observed = real_supervisor_monotonic()
+            supervisor_clock.last = observed
+            return observed
 
         def record_group_usage(pgid):
-            samples.append(time.monotonic())
+            if not callback_jitter:
+                time.sleep(0.010)
+                callback_jitter.append(0.010)
+            # The supervisor's preceding timestamp controls the 25-ms gate.
+            # Callback-entry scheduling delay must not redefine that interval.
+            samples.append(supervisor_clock.last)
             return original_group_usage(pgid)
 
         failures = []
@@ -1684,7 +2018,8 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
 
         started = time.monotonic()
         caller = threading.Thread(target=run_in_calling_thread, daemon=True)
-        with patch.object(self.api, "_group_usage", side_effect=record_group_usage), \
+        with patch.object(self.api.time, "monotonic", side_effect=observe_supervisor_monotonic), \
+                patch.object(self.api, "_group_usage", side_effect=record_group_usage), \
                 patch.object(self.api.subprocess, "Popen", side_effect=capture_launch) as launches:
             caller.start()
             caller.join(8)
@@ -1696,6 +2031,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         self.assertNotIn("preexec_fn", launches.call_args.kwargs)
         self.assertLess(time.monotonic() - started, 8)
         self.assertGreaterEqual(len(samples), 2)
+        self.assertEqual(callback_jitter, [0.010])
         # Reaping forces the final sample; pipe reads cannot force earlier ones.
         for before, after in zip(samples, samples[1:-1]):
             self.assertGreaterEqual(after - before, 0.020)
@@ -1789,27 +2125,44 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         # The clock changes only after the real verifier has completed.
         original_finish = self.api._RuntimeTrace.finish
         original_monotonic = time.monotonic
+        original_rss = self.api._rss
         for mode, command_wall, shared_wall, advance in (
                 ("command_deadline", 5, 30, 6.0),
                 ("shared_deadline", 60, 30, 31.0),
-                ("within_budget", 5, 30, 0.0)):
+                ("within_budget", 5, 30, 0.0),
+                ("rss_command_deadline", 5, 30, 6.0),
+                ("rss_shared_deadline", 60, 30, 31.0),
+                ("rss_within_budget", 5, 30, 0.125)):
             with self.subTest(final_runtime_verification=mode):
                 work = self.work / ("post-verification-" + mode)
                 work.mkdir()
                 clock_offset, completed = [0.0], []
+                rss_armed, rss_observations = [False], []
                 child_pids.clear()
 
                 def finish_then_advance(trace):
                     original_finish(trace)
                     completed.append(trace)
-                    clock_offset[0] = advance
+                    if mode.startswith("rss_"):
+                        rss_armed[0] = True
+                    else:
+                        clock_offset[0] = advance
 
                 def controlled_monotonic():
                     return original_monotonic() + clock_offset[0]
 
+                def rss_then_advance(pid=None):
+                    observed = original_rss(pid)
+                    if rss_armed[0] and pid is None:
+                        rss_armed[0] = False
+                        rss_observations.append(observed)
+                        clock_offset[0] = advance
+                    return observed
+
                 shared_deadline = original_monotonic() + shared_wall
                 with patch.object(self.api._RuntimeTrace, "finish", new=finish_then_advance), \
                         patch.object(self.api.time, "monotonic", side_effect=controlled_monotonic), \
+                        patch.object(self.api, "_rss", side_effect=rss_then_advance), \
                         patch.object(self.api.subprocess, "Popen", side_effect=capture_child):
                     def run_verified():
                         return self.api._run_native(
@@ -1818,20 +2171,27 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                             stdout_path=work / "command.stdout", stderr_path=work / "command.stderr",
                             runtime_guard=guard, execution_role="SCIENTIFIC_EXECUTOR")
 
-                    if mode == "within_budget":
+                    within_budget = mode in ("within_budget", "rss_within_budget")
+                    if within_budget:
                         receipt = run_verified()
                         self.assertEqual(receipt["status"], "PASS")
                     else:
                         self.failure("deadline_exceeded", run_verified)
                 self.assertEqual(len(completed), 1)
+                if mode.startswith("rss_"):
+                    self.assertFalse(rss_armed[0])
+                    self.assertEqual(len(rss_observations), 1)
+                    self.assertLessEqual(rss_observations[0], self.api.MAX_PARENT_RSS)
+                else:
+                    self.assertEqual(rss_observations, [])
                 self.assertEqual(len(child_pids), 1)
                 with self.assertRaises(ProcessLookupError):
                     os.kill(child_pids[0], 0)
                 saved = json.loads((work / "command.stdout.receipt.json").read_text())
-                self.assertEqual(saved["status"], "PASS" if mode == "within_budget" else "FAIL")
+                self.assertEqual(saved["status"], "PASS" if within_budget else "FAIL")
                 self.assertTrue(saved["runtime_binding"]["complete"])
                 self.assertEqual(saved["runtime_binding"]["remaining_tracees"], 0)
-                if mode != "within_budget":
+                if not within_budget:
                     self.assertEqual(saved["diagnostic"], "deadline_exceeded")
 
         # The complete startup image set is required before any clone.
@@ -2138,10 +2498,10 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 invalid_digest["canonical_payload"]["accepted_alignment"][binding][field] = "0" * 64
                 self.failure("output_schema_failed",
                              lambda value=invalid_digest: self.api._validate_export(value))
-        for field in ("pairs", "primary"):
-            with self.subTest(empty_accounting=field):
+        for field, value in (("pairs", 0), ("primary", 0), ("records", 0), ("records", 1)):
+            with self.subTest(empty_accounting=field, value=value):
                 invalid_export = first.to_dict()
-                invalid_export["canonical_payload"]["accepted_alignment"]["accounting"][field] = 0
+                invalid_export["canonical_payload"]["accepted_alignment"]["accounting"][field] = value
                 self.failure("output_schema_failed",
                              lambda value=invalid_export: self.api._validate_export(value))
         self.api._validate_export(self.api._refusal("promotion_failed").to_dict())

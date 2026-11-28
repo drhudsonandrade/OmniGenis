@@ -34,7 +34,7 @@
               "type": "integer"
             },
             "records": {
-              "minimum": 0,
+              "minimum": 2,
               "type": "integer"
             },
             "secondary": {
