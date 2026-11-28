@@ -18,6 +18,7 @@ import json
 import os
 from pathlib import Path
 import struct
+from types import SimpleNamespace
 import sys
 import tempfile
 import threading
@@ -530,6 +531,31 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
             self.assertEqual(refused.artifacts, ())
             self.assertEqual(refused.to_dict()["canonical_payload"]["diagnostics"], [{"code": expected}])
 
+        invalid_declarations = []
+        missing_run = copy.deepcopy(input_profile)
+        missing_run.pop("declared_run")
+        invalid_declarations.append(missing_run)
+        incomplete_run = copy.deepcopy(input_profile)
+        incomplete_run["declared_run"] = {}
+        invalid_declarations.append(incomplete_run)
+        duplicate_input = copy.deepcopy(input_profile)
+        duplicate_input["r2"]["input_id"] = duplicate_input["r1"]["input_id"]
+        invalid_declarations.append(duplicate_input)
+        for declaration in invalid_declarations:
+            with self.subTest(declaration=declaration), \
+                    patch.object(self.api, "_workspace",
+                                 side_effect=self.api._Failure("resource_unavailable")) as workspace, \
+                    patch.object(self.api, "_run_native",
+                                 side_effect=AssertionError("Invalid declaration must not execute")):
+                refused = self.api.align_paired_fastq(
+                    r1, r2, declaration, execution_profile=execution_profile(),
+                    resources=self.unused_resources())
+                self.assertFalse(refused.is_valid)
+                self.assertEqual(refused.artifacts, ())
+                self.assertEqual(refused.to_dict()["canonical_payload"]["diagnostics"],
+                                 [{"code": "invalid_input_profile"}])
+                workspace.assert_not_called()
+
     def test_t02_legacy_headers_refuse_before_native_work(self):
         r1, r2 = fixture_pair()
         r1 = b"@legacy/1\n" + r1.split(b"\n", 1)[1]
@@ -741,9 +767,9 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
             return {"sha256": expected["sha256"], "size_bytes": expected["size_bytes"],
                     "fingerprint": self.api._fingerprint(os.fstat(fd))}
 
-        def sealed(path, expected, deadline):
+        def sealed(path, expected, deadline, **kwargs):
             if Path(path) == target:
-                return real_sealed(path, expected, deadline)
+                return real_sealed(path, expected, deadline, **kwargs)
             return os.open(os.devnull, os.O_RDONLY), {"sha256": expected["sha256"],
                                                       "size_bytes": expected["size_bytes"]}
 
@@ -856,6 +882,147 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         paths, _ = self.vectors(record_vectors(r1, r2), contigs=(("different_unit_ref", 50000),))
         self.failure("header_reference_mismatch", lambda: self.validate(snapshot, paths))
 
+    def discovery_observation(self, mode, *, capture_receipts=False):
+        """Observe discovery through owned bytes without running a shell or tool."""
+        self.counter += 1
+        directory = self.work / ("discovery-" + str(self.counter))
+        directory.mkdir()
+        script = directory / "discovery-script"
+        admitted = b"#!/bin/bash\nprintf 'admitted discovery bytes\\n'\n"
+        changed = b"#!/bin/bash\nprintf 'replaced discovery bytes\\n'\n"
+        script.write_bytes(admitted)
+        script.chmod(0o700)
+        profiles = self.api._load_profiles()
+        executor = profiles["executor"]
+        pin = {"sha256": digest(admitted), "size_bytes": len(admitted)}
+        executor["system_tools"]["ldd"] = pin
+        resources = self.unused_resources()
+        executor_paths = {"bwa": Path(resources.bwa_executable),
+                          "samtools": Path(resources.samtools_executable)}
+        descriptors, executor_fds, observations = [], {}, []
+        real_verify = self.api._verify_file_identity
+        real_sealed = self.api._sealed_copy
+        real_run_native = self.api._run_native
+        real_resolve, real_read_text = Path.resolve, Path.read_text
+        child_pid = 2147483000
+        usage = SimpleNamespace(ru_maxrss=1, ru_utime=0.0, ru_stime=0.0)
+
+        class DiscoveryComplete(Exception):
+            pass
+
+        def verify(path, expected_sha, expected_size, deadline, failure_code):
+            if Path(path) in (Path("/usr/bin/ldd"), script):
+                return real_verify(script, expected_sha, expected_size, deadline, failure_code)
+            return {"sha256": expected_sha, "size_bytes": expected_size}
+
+        def sealed(path, expected, deadline, **kwargs):
+            if Path(path) == Path("/usr/bin/ldd"):
+                fd, identity = real_sealed(script, expected, deadline, **kwargs)
+            else:
+                fd = os.open(os.devnull, os.O_RDONLY)
+                identity = {"sha256": expected["sha256"], "size_bytes": expected["size_bytes"]}
+                for name, candidate in executor_paths.items():
+                    if Path(path) == candidate:
+                        executor_fds[name] = fd
+            descriptors.append(fd)
+            return fd, identity
+
+        def resolve(path, *args, **kwargs):
+            if str(path).startswith("/usr/lib/omnigenis-unit-runtime/"):
+                return path
+            return real_resolve(path, *args, **kwargs)
+
+        def read_text(path, *args, **kwargs):
+            if path == Path("/proc/cpuinfo"):
+                return f"processor : {min(os.sched_getaffinity(0))}\nflags : sse4_1\n\n"
+            return real_read_text(path, *args, **kwargs)
+
+        def library_output(argv):
+            target = int(str(argv[-1]).rsplit("/", 1)[1])
+            name = next(name for name, fd in executor_fds.items() if fd == target)
+            return "".join(
+                f"{soname} => /usr/lib/omnigenis-unit-runtime/{soname} (0x1)\n"
+                for soname in executor["runtime_library_sets"][name]).encode("ascii")
+
+        def pipe_bytes(data):
+            read_fd, write_fd = os.pipe()
+            try:
+                self.assertEqual(os.write(write_fd, data), len(data))
+            finally:
+                os.close(write_fd)
+            return os.fdopen(read_fd, "rb", buffering=0)
+
+        def popen(argv, **kwargs):
+            # Only the owned pipe endpoints are real; the PID never reaches the OS.
+            return SimpleNamespace(pid=child_pid, returncode=None,
+                                   stdout=pipe_bytes(library_output(argv)), stderr=pipe_bytes(b""))
+
+        def wait4(pid, options):
+            self.assertEqual((pid, options), (child_pid, os.WNOHANG))
+            return child_pid, 0, usage
+
+        def group_usage(pid):
+            self.assertEqual(pid, child_pid)
+            return 0, 0, []
+
+        def observe_command(argv, **kwargs):
+            if kwargs["execution_role"] != "DISCOVERY_ONLY":
+                raise DiscoveryComplete()
+            if not observations:
+                if mode == "replace":
+                    script.rename(directory / "original-script")
+                    script.write_bytes(changed)
+                    script.chmod(0o700)
+                elif mode == "inplace":
+                    script.write_bytes(changed)
+                else:
+                    self.assertEqual(mode, "unchanged")
+            operand = str(argv[0])
+            if operand.startswith("/proc/self/fd/"):
+                fd = int(operand.rsplit("/", 1)[1])
+                content = os.pread(fd, 1048576, 0)
+                seals = self.api.fcntl.fcntl(fd, self.api.fcntl.F_GET_SEALS)
+                fingerprint = self.api._fingerprint(os.fstat(fd))
+            else:
+                self.assertEqual(operand, "/usr/bin/ldd")
+                fd, seals, fingerprint = None, None, None
+                content = script.read_bytes()
+            observation = {"argv": list(argv), "pass_fds": list(kwargs["pass_fds"]),
+                           "fd": fd, "sha256": digest(content), "size_bytes": len(content),
+                           "seals": seals, "fingerprint": fingerprint}
+            observations.append(observation)
+            if capture_receipts:
+                observation["receipt"] = real_run_native(argv, **kwargs)
+            else:
+                kwargs["stdout_path"].write_bytes(library_output(argv))
+            return observation.get("receipt")
+
+        if mode == "pre_capture_mismatch":
+            script.write_bytes(changed)
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(self.api, "_verify_file_identity", side_effect=verify))
+            stack.enter_context(patch.object(self.api, "_sealed_copy", side_effect=sealed))
+            stack.enter_context(patch.object(self.api, "_run_native", side_effect=observe_command))
+            stack.enter_context(patch.object(self.api, "_limits", side_effect=lambda *a, **kw: self.small_limits()))
+            stack.enter_context(patch.object(self.api.subprocess, "Popen", side_effect=popen))
+            stack.enter_context(patch.object(self.api.os, "wait4", side_effect=wait4))
+            stack.enter_context(patch.object(self.api, "_group_usage", side_effect=group_usage))
+            stack.enter_context(patch.object(self.api, "_signal_group", return_value=None))
+            stack.enter_context(patch.object(Path, "resolve", new=resolve))
+            stack.enter_context(patch.object(Path, "read_text", new=read_text))
+            stack.enter_context(patch.object(self.api.platform, "system", return_value=executor["platform"]["system"]))
+            stack.enter_context(patch.object(self.api.platform, "machine", return_value=executor["platform"]["machine"]))
+            if mode == "pre_capture_mismatch":
+                self.failure("executor_identity_mismatch", lambda: self.api._observe_resources(
+                    resources, directory, time.monotonic() + 20, profiles))
+            else:
+                with self.assertRaises(DiscoveryComplete):
+                    self.api._observe_resources(resources, directory, time.monotonic() + 20, profiles)
+        for fd in set(descriptors):
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+        return observations, pin, executor_fds, script.read_bytes()
+
     def test_t09a_executor_pin_mismatch_refuses(self):
         self.identity_refusal("unexecuted-tool", "executor_identity_mismatch")
         self.resource_gate_refusal("executor")
@@ -914,6 +1081,24 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         self.assertEqual(rows[0][5].encode("ascii", "surrogateescape"),
                          b"/tmp/unit-" + bytes((195, 169)))
 
+        for mode in ("replace", "inplace"):
+            with self.subTest(discovery_original=mode):
+                observed, pin, targets, current = self.discovery_observation(mode)
+                self.assertEqual(len(observed), 2)
+                self.assertNotEqual(digest(current), pin["sha256"])
+                self.assertTrue(all(row["sha256"] == pin["sha256"] for row in observed))
+                self.assertTrue(all(row["size_bytes"] == pin["size_bytes"] for row in observed))
+                self.assertEqual(observed[0]["fd"], observed[1]["fd"])
+                self.assertIsNotNone(observed[0]["fd"])
+                self.assertNotIn(observed[0]["fd"], targets.values())
+                for row, name in zip(observed, ("bwa", "samtools")):
+                    self.assertEqual(row["argv"], [f"/proc/self/fd/{row['fd']}",
+                                                    f"/proc/self/fd/{targets[name]}"])
+                    self.assertEqual(row["pass_fds"], [row["fd"], targets[name]])
+                    self.assertEqual(row["seals"] & 15, 15)
+        observed, _, _, _ = self.discovery_observation("pre_capture_mismatch")
+        self.assertEqual(observed, [])
+
     def test_t09b_owned_nonzero_exit_refuses(self):
         self.failure("native_execution_failed",
                      lambda: self.run_small("raise SystemExit(7)", self.small_limits()))
@@ -931,6 +1116,29 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         self.assertGreater(binding["mapping_events"], 0)
         self.assertEqual((work / "child.stdout").read_bytes(), b"")
         self.assertEqual((work / "child.stderr").read_bytes(), b"")
+
+        observed, pin, targets, _ = self.discovery_observation("replace", capture_receipts=True)
+        self.assertEqual(len(observed), 2)
+        for row, name in zip(observed, ("bwa", "samtools")):
+            self.assertEqual(row["sha256"], pin["sha256"])
+            self.assertEqual(row["argv"], [f"/proc/self/fd/{row['fd']}",
+                                            f"/proc/self/fd/{targets[name]}"])
+            receipt = row["receipt"]
+            self.assertEqual(receipt["status"], "PASS")
+            self.assertEqual(receipt["execution_role"], "DISCOVERY_ONLY")
+            self.assertEqual(receipt["runtime_binding"],
+                             {"status": "NOT_APPLICABLE", "role": "DISCOVERY_ONLY"})
+            binding = receipt["discovery_binding"]
+            self.assertEqual(binding["method"], "sealed-script-descriptor-v1")
+            self.assertEqual(binding["status"], "PASS")
+            self.assertEqual(binding["source_path"], "/usr/bin/ldd")
+            self.assertEqual(binding["fd"], row["fd"])
+            self.assertEqual(binding["sha256"], pin["sha256"])
+            self.assertEqual(binding["size_bytes"], pin["size_bytes"])
+            self.assertEqual(binding["fingerprint"], row["fingerprint"])
+            self.assertEqual(binding["seals"] & binding["required_seals"], 15)
+            self.assertEqual(binding["required_seals"], 15)
+            self.assertEqual(receipt["pass_fds"], [row["fd"], targets[name]])
 
     def test_t10a_truncated_physical_bam_refuses(self):
         r1, r2 = fixture_pair()
@@ -1077,13 +1285,14 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         records = record_vectors(r1, r2)
         secondary = copy.deepcopy(records[0])
         secondary["flag"] |= 256
+        secondary["qual"] = None
         secondary["tags"].append(("ZZ", "B", ("i", [1, -2, 3])))
         supplementary = copy.deepcopy(records[1])
         supplementary["flag"] |= 2048
         supplementary["pos"] += 70
         supplementary["cigar"] = [(70, "H"), (80, "M")]
         supplementary["seq"] = supplementary["seq"][70:]
-        supplementary["qual"] = None
+        supplementary["qual"] = supplementary["qual"][70:]
         both = copy.deepcopy(secondary)
         both["flag"] |= 2048
         records = [records[0], secondary, both, records[1], supplementary]
@@ -1095,7 +1304,13 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         self.assertEqual(accounting["secondary_and_supplementary"], 1)
         self.assertEqual(accounting["nonprimary_union"], 3)
         self.assertEqual(accounting["records"], 5)
-        # Present SEQ still has to match when supplementary QUAL is missing.
+        with self.subTest(supplementary_quality="missing"):
+            missing_quality = copy.deepcopy(records)
+            missing_quality[-1]["qual"] = None
+            missing_paths, _ = self.vectors(missing_quality)
+            self.failure("secondary_supplementary_accounting_mismatch",
+                         lambda: self.validate(snapshot, missing_paths))
+        # Present SEQ must match the clipped and oriented source.
         first = supplementary["seq"][0:1]
         supplementary["seq"] = (b"A" if first != b"A" else b"C") + supplementary["seq"][1:]
         malformed, _ = self.vectors(records)
@@ -1145,7 +1360,22 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         omitted = [row for row in decoded if row.flag & 2048 and row.sequence is not None
                    and len(row.sequence) == 80]
         self.assertEqual(len(omitted), 1)
-        self.assertIsNone(omitted[0].quality)
+        self.assertEqual(omitted[0].quality, records[3]["qual"][70:])
+        secondary_omissions = [row for row in decoded if row.flag & 256]
+        self.assertEqual(len(secondary_omissions), 2)
+        self.assertTrue(all(row.quality is None for row in secondary_omissions))
+        with self.subTest(solitary_quality="missing_non_sentinel"):
+            other_index = next(i for i, value in enumerate(original[3]) if value != ord("*"))
+            other_left = len(original[2]) - 1 - other_index
+            other_right = len(original[2]) - other_left - 1
+            absent = copy.deepcopy(solitary)
+            absent["cigar"] = ([(other_left, "H")] if other_left else []) + [(1, "M")]
+            absent["cigar"] += [(other_right, "H")] if other_right else []
+            absent["seq"] = records[3]["seq"][other_left:other_left + 1]
+            absent["qual"] = None
+            absent_paths, _ = self.vectors(records + [absent])
+            self.failure("secondary_supplementary_accounting_mismatch",
+                         lambda: self.validate(snapshot, absent_paths))
 
     def test_t14a_owned_child_memory_exhaustion_refuses(self):
         command = "import time;data=bytearray(96*1024*1024);print(len(data),flush=True);time.sleep(8)"
@@ -1220,6 +1450,70 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 self.failure("resource_unavailable", lambda: self.api._capacity(capacity_work, profiles))
 
     def test_t14b_owned_child_deadline_kills_and_reaps(self):
+        original_private_json = self.api._private_json
+
+        def fail_receipt(path, value, **kwargs):
+            if path.name.endswith(".receipt.json"):
+                raise OSError("Constructed command receipt failure")
+            return original_private_json(path, value, **kwargs)
+
+        for error in (self.api._Failure("deadline_exceeded"), KeyboardInterrupt(), SystemExit(9)):
+            with self.subTest(command_failure=type(error).__name__):
+                self.counter += 1
+                work = self.work / ("failed-receipt-" + str(self.counter))
+                work.mkdir()
+                with patch.object(self.api.subprocess, "Popen", side_effect=error), \
+                        patch.object(self.api, "_private_json", side_effect=fail_receipt):
+                    with self.assertRaises(type(error)) as caught:
+                        self.api._run_native(
+                            [sys.executable, "-I", "-B", "-c", "pass"], cwd=work,
+                            deadline=time.monotonic() + 10, limits=self.small_limits(),
+                            stdout_path=work / "command.stdout", stderr_path=work / "command.stderr")
+                self.assertIs(caught.exception, error)
+
+        # A successful command still requires its durable private receipt.
+        work = self.work / "successful-receipt-refusal"
+        work.mkdir()
+        with patch.object(self.api, "_private_json", side_effect=fail_receipt):
+            with self.assertRaises(OSError):
+                self.api._run_native(
+                    [sys.executable, "-I", "-B", "-c", "pass"], cwd=work,
+                    deadline=time.monotonic() + 10, limits=self.small_limits(),
+                    stdout_path=work / "command.stdout", stderr_path=work / "command.stderr")
+
+        workspaces = []
+
+        def fail_observation(resources, workspace, deadline, profiles):
+            workspaces.append(workspace)
+            return self.api._run_native(
+                [sys.executable, "-I", "-B", "-c", "pass"], cwd=workspace,
+                deadline=deadline, limits=self.small_limits(),
+                stdout_path=workspace / "command.stdout", stderr_path=workspace / "command.stderr")
+
+        r1, r2 = fixture_pair()
+        with self.subTest(public_receipt_failure=True), \
+                patch.object(self.api, "_observe_resources", side_effect=fail_observation), \
+                patch.object(self.api.subprocess, "Popen",
+                             side_effect=self.api._Failure("deadline_exceeded")), \
+                patch.object(self.api, "_private_json", side_effect=fail_receipt), \
+                patch.object(self.api, "_promote",
+                             side_effect=AssertionError("Failed command cannot promote")) as promotion:
+            refused = self.api.align_paired_fastq(
+                r1, r2, bound_profile(r1, r2), execution_profile=execution_profile(),
+                resources=self.unused_resources())
+            self.assertFalse(refused.is_valid)
+            self.assertEqual(refused.artifacts, ())
+            self.assertEqual(refused.to_dict()["canonical_payload"]["diagnostics"],
+                             [{"code": "deadline_exceeded"}])
+            promotion.assert_not_called()
+            self.assertEqual(len(workspaces), 1)
+            stored = json.loads((workspaces[0] / "result.json").read_text())
+            terminal = json.loads((workspaces[0] / "terminal.json").read_text())
+            self.assertEqual(stored, refused.to_dict())
+            self.assertEqual(terminal["status"], "INVALID")
+            self.assertEqual(terminal["result_sha256"], digest(refused._canonical_json))
+            self.assertEqual(terminal["artifact_ids"], [])
+
         command = ("import os,signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);"
                    "print(os.getpid(),flush=True);os.write(1,b'x'*(512*1024));time.sleep(30)")
         samples = []
@@ -1607,6 +1901,51 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         self.assertEqual(replaced.artifacts, ())
         self.assertEqual(replaced.to_dict()["canonical_payload"]["diagnostics"],
                          [{"code": "promotion_failed"}])
+
+        # Changing a non-read field must not sever native-to-canonical identity,
+        # even when every downstream constructed output agrees with the change.
+        real_normalize = self.api._normalize_sam_header
+        pristine_streams = native_streams
+        altered_records = copy.deepcopy(records)
+        altered_records[0]["mapq"] = 59
+        altered_paths, _ = self.vectors(altered_records)
+        for alteration in ("rewrite", "replace"):
+            with self.subTest(normalized_sam_change=alteration):
+                native_streams = {key: path.read_bytes() for key, path in altered_paths.items()}
+                normalized_before = []
+
+                def alter_normalized(source, target, **kwargs):
+                    binding = real_normalize(source, target, **kwargs)
+                    normalized_before.append(target.read_bytes())
+                    if alteration == "replace":
+                        target.rename(target.with_suffix(".original"))
+                    target.write_bytes(native_streams["sam_path"])
+                    target.chmod(0o600)
+                    return binding
+
+                try:
+                    with ExitStack() as stack:
+                        stack.enter_context(patch.object(self.api, "_observe_resources",
+                                                         side_effect=observed_controls))
+                        stack.enter_context(patch.object(self.api, "_command",
+                                                         side_effect=materialize_controls))
+                        stack.enter_context(patch.object(self.api, "_capacity", return_value=None))
+                        stack.enter_context(patch.object(self.api, "_verify_resources", return_value=None))
+                        stack.enter_context(patch.object(self.api, "_normalize_sam_header",
+                                                         side_effect=alter_normalized))
+                        stack.enter_context(patch.object(self.api, "_run_native",
+                                                         side_effect=AssertionError("No native unit execution")))
+                        changed = self.api.align_paired_fastq(
+                            r1, r2, bound_profile(r1, r2), execution_profile=execution_profile(),
+                            resources=self.unused_resources())
+                    self.assertEqual(normalized_before, [native_sam_bytes])
+                    self.assertEqual((control_workspaces[-1] / "native.sam").read_bytes(), native_sam_bytes)
+                    self.assertFalse(changed.is_valid)
+                    self.assertEqual(changed.artifacts, ())
+                    self.assertEqual(changed.to_dict()["canonical_payload"]["diagnostics"],
+                                     [{"code": "promotion_failed"}])
+                finally:
+                    native_streams = pristine_streams
 
         # Only a matching canonical result and final terminal digest constitute
         # a committed success. Pending documents remain uncommitted evidence.

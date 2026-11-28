@@ -30,7 +30,11 @@ import time
 import zlib
 
 from .artifact_gate import verify_artifact_bytes
-from .fastq_intake import validate_paired_fastq
+from .fastq_intake import (
+    _Refused as _IntakeRefused,
+    _snapshot_profile as _snapshot_intake_profile,
+    validate_paired_fastq,
+)
 
 CAPABILITY_ID = "paired-read-alignment"
 CAPABILITY_VERSION = "1.0.0"
@@ -164,6 +168,15 @@ def _capture_json(value, maximum, code):
     return b"".join(chunks)
 
 
+def _capture_input_profile(input_profile):
+    captured = _capture_json(input_profile, 4096, "invalid_input_profile")
+    try:
+        _snapshot_intake_profile(json.loads(captured))
+    except _IntakeRefused:
+        raise _Failure("invalid_input_profile") from None
+    return captured
+
+
 def _rss(pid=None):
     try:
         for line in Path(f"/proc/{pid or os.getpid()}/status").read_text().splitlines():
@@ -231,6 +244,33 @@ def _verify_file_identity(path: Path, expected_sha256: str, expected_size: int,
         same_path = False
     _require(count == expected_size and h.hexdigest() == expected_sha256
              and before == after and same_path, code)
+    return {"sha256": h.hexdigest(), "size_bytes": count, "fingerprint": before}
+
+
+def _verify_bound_descriptor(fd, expected, deadline, code):
+    _require(type(fd) is int and fd >= 0 and type(expected) is dict, code)
+    wanted_sha, wanted_size = expected.get("sha256"), expected.get("size_bytes")
+    _require(type(wanted_sha) is str and _SHA256.fullmatch(wanted_sha)
+             and type(wanted_size) is int and wanted_size >= 0, code)
+    try:
+        observed = os.fstat(fd)
+        before = _fingerprint(observed)
+        _require(stat.S_ISREG(observed.st_mode) and before[2] == wanted_size, code)
+        if "fingerprint" in expected:
+            _require(before == expected["fingerprint"], code)
+        h, count = hashlib.sha256(), 0
+        while True:
+            _remaining(deadline)
+            chunk = os.pread(fd, min(1048576, wanted_size - count + 1), count)
+            if not chunk:
+                break
+            count += len(chunk)
+            _require(count <= wanted_size, code)
+            h.update(chunk)
+        after = _fingerprint(os.fstat(fd))
+    except OSError:
+        raise _Failure(code) from None
+    _require(count == wanted_size and h.hexdigest() == wanted_sha and before == after, code)
     return {"sha256": h.hexdigest(), "size_bytes": count, "fingerprint": before}
 
 
@@ -413,7 +453,7 @@ def _snapshot_inputs(r1: bytes, r2: bytes, input_profile: dict,
                      workspace: Path, deadline: float) -> _InputSnapshot:
     _require(type(r1) is bytes and type(r2) is bytes
              and len(r1) <= MAX_MATE_BYTES and len(r2) <= MAX_MATE_BYTES, "input_intake_refused")
-    profile_json = _capture_json(input_profile, 4096, "invalid_input_profile")
+    profile_json = _capture_input_profile(input_profile)
     profile = json.loads(profile_json)
     fds, paths = [], (workspace / "input-r1.fastq", workspace / "input-r2.fastq")
     try:
@@ -1001,7 +1041,8 @@ class _RuntimeTrace:
 
 def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _CommandLimits,
                 stdout_path: Path, stderr_path: Path, pass_fds: tuple[int, ...] = (),
-                index_view=None, runtime_guard=None, execution_role="LOCAL_CONTROL") -> dict:
+                index_view=None, runtime_guard=None, execution_role="LOCAL_CONTROL",
+                discovery_tool=None, sort_input=None) -> dict:
     """Supervise one owned process group; any failed bound is a refusal."""
     _remaining(deadline)
     _require(type(argv) is list and argv and all(type(x) is str and "\0" not in x for x in argv),
@@ -1033,6 +1074,53 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
              "executor_identity_mismatch")
     _require(execution_role != "SCIENTIFIC_EXECUTOR" or type(runtime_guard) is _RuntimeGuard,
              "executor_identity_mismatch")
+    _require((execution_role == "DISCOVERY_ONLY") == (discovery_tool is not None),
+             "executor_identity_mismatch")
+    if discovery_tool is not None:
+        _require(type(discovery_tool) is tuple and len(discovery_tool) == 2
+                 and runtime_guard is None, "executor_identity_mismatch")
+        discovery_fd, expected = discovery_tool
+        _require(type(discovery_fd) is int and discovery_fd >= 0 and len(argv) == 2
+                 and argv[0] == f"/proc/self/fd/{discovery_fd}"
+                 and type(pass_fds) is tuple and len(pass_fds) == 2
+                 and pass_fds[0] == discovery_fd and type(pass_fds[1]) is int
+                 and pass_fds[1] != discovery_fd
+                 and argv[1] == f"/proc/self/fd/{pass_fds[1]}", "executor_identity_mismatch")
+        required_seals = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
+        try:
+            seals = fcntl.fcntl(discovery_fd, fcntl.F_GET_SEALS)
+        except OSError:
+            raise _Failure("executor_identity_mismatch") from None
+        _require(seals & required_seals == required_seals, "executor_identity_mismatch")
+        bound = _verify_bound_descriptor(discovery_fd, expected, deadline, "executor_identity_mismatch")
+        receipt["discovery_binding"] = {
+            "method": "sealed-script-descriptor-v1", "status": "PASS",
+            "source_path": "/usr/bin/ldd", "fd": discovery_fd, **bound,
+            "seals": seals, "required_seals": required_seals,
+        }
+    if execution_role == "SCIENTIFIC_EXECUTOR" and len(argv) > 1 and argv[1] == "sort":
+        _require(sort_input is not None, "promotion_failed")
+    if sort_input is not None:
+        _require(type(sort_input) is tuple and len(sort_input) == 3
+                 and execution_role == "SCIENTIFIC_EXECUTOR"
+                 and type(runtime_guard) is _RuntimeGuard and len(argv) > 1
+                 and argv[1] == "sort", "promotion_failed")
+        canonical_fd, canonical_expected, native_expected = sort_input
+        _require(type(canonical_fd) is int and canonical_fd >= 0
+                 and canonical_fd in pass_fds
+                 and canonical_fd not in (runtime_guard.executable_fd, runtime_guard.loader_fd)
+                 and argv[-1] == f"/proc/self/fd/{canonical_fd}", "promotion_failed")
+        try:
+            _require(fcntl.fcntl(canonical_fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY,
+                     "promotion_failed")
+        except OSError:
+            raise _Failure("promotion_failed") from None
+        bound = _verify_bound_descriptor(canonical_fd, canonical_expected, deadline, "promotion_failed")
+        receipt["input_binding"] = {
+            "method": "canonical-sam-descriptor-v1", "status": "PASS",
+            "source_name": "canonical.sam", "fd": canonical_fd, **bound,
+            "normalization_source": {"source_name": "native.sam", **native_expected},
+        }
     execution_argv = argv
     if runtime_guard is not None:
         _require(type(runtime_guard) is _RuntimeGuard
@@ -1181,7 +1269,11 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
         if trace is not None:
             receipt["runtime_binding"] = trace.receipt()
             trace.close()
-        _private_json(stdout_path.with_name(stdout_path.name + ".receipt.json"), receipt)
+        try:
+            _private_json(stdout_path.with_name(stdout_path.name + ".receipt.json"), receipt)
+        except OSError:
+            if receipt["status"] == "PASS":
+                raise
     return receipt
 
 
@@ -1195,18 +1287,19 @@ def _limits(profiles, kind, *, output=16777216, file_bytes=536870912):
 
 def _command(profiles, workspace, label, argv, deadline, kind="control",
              stdout_path=None, output=16777216, file_bytes=536870912, pass_fds=(), index_view=None,
-             runtime_guard=None):
+             runtime_guard=None, discovery_tool=None, sort_input=None):
     stdout_path = stdout_path or workspace / f"{label}.stdout"
     _run_native([str(x) for x in argv], cwd=workspace, deadline=deadline,
                 limits=_limits(profiles, kind, output=output, file_bytes=file_bytes),
                 stdout_path=stdout_path, stderr_path=workspace / f"{label}.stderr",
                 pass_fds=pass_fds, index_view=index_view, runtime_guard=runtime_guard,
+                discovery_tool=discovery_tool, sort_input=sort_input,
                 execution_role="DISCOVERY_ONLY" if label in ("bwa-libraries", "samtools-libraries")
                 else "SCIENTIFIC_EXECUTOR")
     return stdout_path
 
 
-def _sealed_copy(path, expected, deadline):
+def _sealed_copy(path, expected, deadline, *, script=False):
     row = _verify_file_identity(path, expected["sha256"], expected["size_bytes"],
                                 deadline, "executor_identity_mismatch")
     _require(os.access(path, os.X_OK), "executor_unavailable")
@@ -1225,8 +1318,11 @@ def _sealed_copy(path, expected, deadline):
         fcntl.fcntl(fd, fcntl.F_ADD_SEALS,
                     fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
         os.lseek(fd, 0, os.SEEK_SET)
-        _require(content[:6] == b"\x7fELF\x02\x01" and content[18:20] == b"\x3e\x00",
-                 "executor_identity_mismatch")
+        if script:
+            _require(content.startswith(b"#!/bin/bash\n"), "executor_identity_mismatch")
+        else:
+            _require(content[:6] == b"\x7fELF\x02\x01" and content[18:20] == b"\x3e\x00",
+                     "executor_identity_mismatch")
         return fd, row
     except BaseException:
         os.close(fd)
@@ -1544,44 +1640,47 @@ def _observe_resources(resources: AlignmentResources, workspace: Path, deadline:
             identities.append((paths[name], observed, "executor_identity_mismatch"))
         ldd = Path("/usr/bin/ldd")
         lp = executor["system_tools"]["ldd"]
-        identities.append((ldd, _verify_file_identity(ldd, lp["sha256"], lp["size_bytes"],
-                                                      deadline, "executor_identity_mismatch"),
-                           "executor_identity_mismatch"))
         expected_libraries = {row["soname"]: row for row in executor["runtime_libraries"]}
         found, library_paths = {}, {}
-        for name in ("bwa", "samtools"):
-            fd = fds[0 if name == "bwa" else 1]
-            output = _command(profiles, workspace, f"{name}-libraries",
-                              [ldd, f"/proc/self/fd/{fd}"], deadline, pass_fds=(fd,))
-            text = _read_bounded(output, 1048576, "executor_identity_mismatch").decode("ascii")
-            names = []
-            for raw in text.splitlines():
-                line = raw.strip()
-                if not line or line.startswith("linux-vdso.so.1 "):
-                    continue
-                _require("not found" not in line, "executor_unavailable")
-                match = re.match(r"(\S+)\s+=>\s+(/\S+)\s+\(", line)
-                if match:
-                    soname, lexical = match.group(1), Path(match.group(2))
-                else:
-                    match = re.match(r"(/\S+)\s+\(", line)
-                    _require(match is not None, "executor_identity_mismatch")
-                    lexical = Path(match.group(1))
-                    soname = lexical.name
-                resolved = lexical.resolve(strict=True)
-                _require(soname in expected_libraries and soname not in names
-                         and any(p in resolved.parents for p in (Path("/usr/lib"), Path("/lib"))),
-                         "executor_identity_mismatch")
-                wanted = expected_libraries[soname]
-                observed = _verify_file_identity(resolved, wanted["sha256"], wanted["size_bytes"],
-                                                 deadline, "executor_identity_mismatch")
-                names.append(soname)
-                row = {"soname": soname, "size_bytes": observed["size_bytes"], "sha256": observed["sha256"]}
-                _require(soname not in found or found[soname] == row, "executor_identity_mismatch")
-                found[soname] = row
-                library_paths[soname] = resolved
-                identities.append((resolved, observed, "executor_identity_mismatch"))
-            _require(sorted(names) == executor["runtime_library_sets"][name], "executor_identity_mismatch")
+        ldd_fd, ldd_identity = _sealed_copy(ldd, lp, deadline, script=True)
+        try:
+            identities.append((ldd, ldd_identity, "executor_identity_mismatch"))
+            for name in ("bwa", "samtools"):
+                fd = fds[0 if name == "bwa" else 1]
+                output = _command(profiles, workspace, f"{name}-libraries",
+                                  [f"/proc/self/fd/{ldd_fd}", f"/proc/self/fd/{fd}"], deadline,
+                                  pass_fds=(ldd_fd, fd), discovery_tool=(ldd_fd, lp))
+                text = _read_bounded(output, 1048576, "executor_identity_mismatch").decode("ascii")
+                names = []
+                for raw in text.splitlines():
+                    line = raw.strip()
+                    if not line or line.startswith("linux-vdso.so.1 "):
+                        continue
+                    _require("not found" not in line, "executor_unavailable")
+                    match = re.match(r"(\S+)\s+=>\s+(/\S+)\s+\(", line)
+                    if match:
+                        soname, lexical = match.group(1), Path(match.group(2))
+                    else:
+                        match = re.match(r"(/\S+)\s+\(", line)
+                        _require(match is not None, "executor_identity_mismatch")
+                        lexical = Path(match.group(1))
+                        soname = lexical.name
+                    resolved = lexical.resolve(strict=True)
+                    _require(soname in expected_libraries and soname not in names
+                             and any(p in resolved.parents for p in (Path("/usr/lib"), Path("/lib"))),
+                             "executor_identity_mismatch")
+                    wanted = expected_libraries[soname]
+                    observed = _verify_file_identity(resolved, wanted["sha256"], wanted["size_bytes"],
+                                                     deadline, "executor_identity_mismatch")
+                    names.append(soname)
+                    row = {"soname": soname, "size_bytes": observed["size_bytes"], "sha256": observed["sha256"]}
+                    _require(soname not in found or found[soname] == row, "executor_identity_mismatch")
+                    found[soname] = row
+                    library_paths[soname] = resolved
+                    identities.append((resolved, observed, "executor_identity_mismatch"))
+                _require(sorted(names) == executor["runtime_library_sets"][name], "executor_identity_mismatch")
+        finally:
+            os.close(ldd_fd)
         libraries = [found[name] for name in sorted(found)]
         library_digest = _sha(_canonical(libraries))
         _require(libraries == executor["runtime_libraries"]
@@ -1773,7 +1872,7 @@ def _iter_sam(path, contigs, read_group, deadline, *, sorted_required=False, nor
                  and before == _fingerprint(Path(path).stat()), "input_identity_changed")
 
 
-def _normalize_sam_header(source: Path, target: Path, *, contigs, read_group, deadline: float) -> None:
+def _normalize_sam_header(source: Path, target: Path, *, contigs, read_group, deadline: float) -> dict:
     """Remove only operational PG command metadata; all record bytes are retained."""
     with _open_read(source, MAX_SAM_BYTES, "malformed_output") as src, target.open("xb") as dst:
         os.chmod(target, 0o600)
@@ -1819,7 +1918,7 @@ def _normalize_sam_header(source: Path, target: Path, *, contigs, read_group, de
         os.fsync(dst.fileno())
         _require(before == _fingerprint(os.fstat(src.fileno()))
                  and before == _fingerprint(source.stat()), "input_identity_changed")
-    _verify_file_identity(target, expected_content.hexdigest(), size, deadline, "input_identity_changed")
+    return _verify_file_identity(target, expected_content.hexdigest(), size, deadline, "input_identity_changed")
 
 
 def _cigar_ops(raw):
@@ -2254,6 +2353,8 @@ def _source_sam_proof(snapshot, records):
                 and expected_qual == b"*"):
             recoveries[projected_key] += 1
             record = replace(record, quality=b"*")
+        if not record.flag & 256:
+            _require(record.sequence == expected_seq and record.quality == expected_qual, code)
         if not nonprimary:
             _require(not primary_seen and record.sequence == expected_seq
                      and record.quality == expected_qual, code)
@@ -2811,7 +2912,7 @@ def align_paired_fastq(
         profiles = _load_profiles()
         execution_json = _capture_json(execution_profile, 4096, "unsupported_execution_profile")
         _require(execution_json == _canonical(profiles["execution"]), "unsupported_execution_profile")
-        input_json = _capture_json(input_profile, 4096, "invalid_input_profile")
+        input_json = _capture_input_profile(input_profile)
         workspace = _workspace(resources)
         snapshot = _snapshot_inputs(r1, r2, json.loads(input_json), workspace, deadline)
         read_group = _read_group(snapshot)
@@ -2837,18 +2938,26 @@ def align_paired_fastq(
                 index_view=observed.index_view,
                 runtime_guard=(observed.runtime_guards or {}).get("bwa"),
             )
+            bindings = {native_sam: _bind_output(native_sam, MAX_SAM_BYTES, deadline)}
         finally:
             observed.index_view.retire()
         _verify_snapshot(snapshot, deadline)
-        _normalize_sam_header(native_sam, canonical_sam, contigs=observed.contigs,
-                              read_group=read_group, deadline=deadline)
-        _command(
-            profiles, workspace, "sort",
-            [samtools, *parameters["samtools_sort"], "-T", str(workspace / "sort-tmp"),
-             "-o", str(bam_path), str(canonical_sam)], deadline, "sort",
-            pass_fds=(samtools_fd,),
-            runtime_guard=(observed.runtime_guards or {}).get("samtools"),
+        bindings[canonical_sam] = _normalize_sam_header(
+            native_sam, canonical_sam, contigs=observed.contigs,
+            read_group=read_group, deadline=deadline,
         )
+        _verify_output_bindings(bindings, deadline)
+        with _open_read(canonical_sam, MAX_SAM_BYTES, "promotion_failed") as canonical_input:
+            canonical_fd = canonical_input.fileno()
+            _command(
+                profiles, workspace, "sort",
+                [samtools, *parameters["samtools_sort"], "-T", str(workspace / "sort-tmp"),
+                 "-o", str(bam_path), f"/proc/self/fd/{canonical_fd}"], deadline, "sort",
+                pass_fds=(samtools_fd, canonical_fd),
+                runtime_guard=(observed.runtime_guards or {}).get("samtools"),
+                sort_input=(canonical_fd, bindings[canonical_sam], bindings[native_sam]),
+            )
+        _verify_output_bindings(bindings, deadline)
         _restore_sam_quality_sentinels(
             snapshot, contigs=observed.contigs, read_group=read_group,
             sam_path=canonical_sam, bam_path=bam_path, deadline=deadline,
@@ -2872,10 +2981,9 @@ def align_paired_fastq(
             stdout_path=indexed_path, output=MAX_SAM_BYTES, pass_fds=(samtools_fd,),
             runtime_guard=(observed.runtime_guards or {}).get("samtools"),
         )
-        bindings = {path: _bind_output(path, maximum, deadline) for path, maximum in (
-            (native_sam, MAX_SAM_BYTES), (canonical_sam, MAX_SAM_BYTES),
+        bindings.update({path: _bind_output(path, maximum, deadline) for path, maximum in (
             (decoded_path, MAX_SAM_BYTES), (indexed_path, MAX_SAM_BYTES),
-            (bam_path, MAX_BAM_BYTES), (bai_path, MAX_BAI_BYTES))}
+            (bam_path, MAX_BAM_BYTES), (bai_path, MAX_BAI_BYTES))})
         _private_json(workspace / "validated-output-identities.json",
                       {path.name: row for path, row in bindings.items()})
         accounting = _validate_alignment_outputs(
