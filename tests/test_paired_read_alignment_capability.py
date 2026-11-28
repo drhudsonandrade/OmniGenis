@@ -22,6 +22,7 @@ import sys
 import tempfile
 import threading
 import time
+import tracemalloc
 import unittest
 from unittest.mock import patch
 import zlib
@@ -409,6 +410,34 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         self.assertNotIn(b"SYNTHALIGN:", serialized)
         return result
 
+
+    def runtime_fixture(self, name="true"):
+        profile = json.loads((ROOT / "resources/executor-profiles/bwa-mem2-2.3-sse41-samtools-1.25-v1.json").read_text())
+        wanted = {row["soname"]: row for row in profile["runtime_libraries"]}
+        self.assertIn(name, ("true", "sleep"))
+        executable = Path("/usr/bin", name).resolve(strict=True)
+        executable_bytes = executable.read_bytes()
+        identity = {"sha256": digest(executable_bytes), "size_bytes": len(executable_bytes)}
+        loader = Path("/lib64/ld-linux-x86-64.so.2").resolve(strict=True)
+        loader_fd, _ = self.api._sealed_copy(loader, wanted["ld-linux-x86-64.so.2"], time.monotonic() + 10)
+        self.addCleanup(os.close, loader_fd)
+        executable_fd, _ = self.api._sealed_copy(executable, identity, time.monotonic() + 10)
+        self.addCleanup(os.close, executable_fd)
+        libraries = tuple(wanted[name] for name in ("ld-linux-x86-64.so.2", "libc.so.6"))
+        return self.api._RuntimeGuard(loader_fd, executable_fd, identity, libraries,
+                                      digest(canonical(libraries)))
+
+    def run_runtime_fixture(self, guard, *, label="runtime", wall=5, arguments=()):
+        self.counter += 1
+        work = self.work / f"{label}-{self.counter}"
+        work.mkdir()
+        value = self.api._run_native(
+            [f"/proc/self/fd/{guard.executable_fd}", *arguments], cwd=work,
+            deadline=time.monotonic() + wall, limits=self.small_limits(wall=wall),
+            stdout_path=work / "child.stdout", stderr_path=work / "child.stderr",
+            runtime_guard=guard, execution_role="SCIENTIFIC_EXECUTOR")
+        return value, work
+
     def small_limits(self, *, rss=256 * 1024**2, wall=5):
         return self.api._CommandLimits(
             address_space_bytes=512 * 1024**2, rss_bytes=rss, wall_seconds=wall,
@@ -467,6 +496,39 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         self.assertFalse(reached_intake.is_valid)
         self.assertEqual(reached_intake.to_dict()["canonical_payload"]["diagnostics"],
                          [{"code": "input_intake_refused"}])
+
+        # Repeated references must be refused without constructing their full
+        # escaped representation. The bounded vector is about 6 MiB under the
+        # obsolete eager encoder; it does not allocate the large audit payload.
+        amplified = ["\0" * 1024] * 1024
+        tracemalloc.start()
+        try:
+            self.failure("unsupported_execution_profile",
+                         lambda: self.api._capture_json(amplified, 4096, "unsupported_execution_profile"))
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 1024 * 1024)
+        for value in ({"z": "\0\\\"\U0001f642", "a": [None, True, False, -(2**63), 2**64 - 1]},
+                      {"empty": []}, ["abc", "def"]):
+            encoded = canonical(value)
+            self.assertEqual(self.api._capture_json(value, len(encoded), "invalid_input_profile"), encoded)
+            self.failure("invalid_input_profile",
+                         lambda value=value, cap=len(encoded)-1:
+                         self.api._capture_json(value, cap, "invalid_input_profile"))
+        for is_execution, expected in ((True, "unsupported_execution_profile"), (False, "invalid_input_profile")):
+            with self.subTest(amplified_execution=is_execution), \
+                    patch.object(self.api, "_workspace",
+                                 side_effect=AssertionError("Oversized profile must not create a workspace")), \
+                    patch.object(self.api, "_run_native",
+                                 side_effect=AssertionError("Oversized profile must not execute")):
+                refused = self.api.align_paired_fastq(
+                    r1, r2, input_profile if is_execution else amplified,
+                    execution_profile=amplified if is_execution else execution_profile(),
+                    resources=self.unused_resources())
+            self.assertFalse(refused.is_valid)
+            self.assertEqual(refused.artifacts, ())
+            self.assertEqual(refused.to_dict()["canonical_payload"]["diagnostics"], [{"code": expected}])
 
     def test_t02_legacy_headers_refuse_before_native_work(self):
         r1, r2 = fixture_pair()
@@ -761,6 +823,24 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         self.identity_refusal("reference.ann", "index_identity_mismatch")
         self.resource_gate_refusal("index")
 
+        inventory = self.work / "prefix-inventory"
+        inventory.mkdir()
+        prefix = inventory / "ref"
+        for suffix in self.api.INDEX_SUFFIXES:
+            Path(str(prefix) + suffix).write_bytes(b"constructed-member")
+        self.api._index_inventory(prefix)
+        self.failure("index_identity_mismatch", lambda: self.api._index_inventory(Path("relative-ref")))
+        alias = self.work / "prefix-alias"
+        alias.symlink_to(inventory, target_is_directory=True)
+        self.failure("index_identity_mismatch", lambda: self.api._index_inventory(alias / "ref"))
+        extra = inventory / "ref.unexpected"
+        extra.write_bytes(b"unadmitted-sidecar")
+        self.failure("index_identity_mismatch", lambda: self.api._index_inventory(prefix))
+        extra.unlink()
+        self.api._index_inventory(prefix)
+        self.assertEqual({item.name for item in inventory.iterdir()},
+                         {"ref" + suffix for suffix in self.api.INDEX_SUFFIXES})
+
     def test_t08a_wrong_read_group_refuses(self):
         r1, r2 = fixture_pair()
         snapshot = self.snapshot(r1, r2)
@@ -780,10 +860,77 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         self.identity_refusal("unexecuted-tool", "executor_identity_mismatch")
         self.resource_gate_refusal("executor")
 
+        # These tiny native controls attest runtime image collection only.
+        # They do not execute an aligner or qualify the scientific fixture.
+        guard = self.runtime_fixture()
+        libraries = list(copy.deepcopy(guard.libraries))
+        libraries[1]["sha256"] = "0" * 64
+        self.failure("executor_identity_mismatch", lambda: self.run_runtime_fixture(
+            self.api._RuntimeGuard(guard.loader_fd, guard.executable_fd, guard.executable,
+                                   tuple(libraries), guard.profile_digest), label="wrong-library"))
+        self.failure("executor_identity_mismatch", lambda: self.run_runtime_fixture(
+            self.api._RuntimeGuard(guard.loader_fd, guard.executable_fd, guard.executable,
+                                   guard.libraries[:1], guard.profile_digest), label="missing-library"))
+        profile = json.loads((ROOT / "resources/executor-profiles/bwa-mem2-2.3-sse41-samtools-1.25-v1.json").read_text())
+        extra = next(row for row in profile["runtime_libraries"] if row["soname"] == "libz.so.1")
+        self.failure("executor_identity_mismatch", lambda: self.run_runtime_fixture(
+            self.api._RuntimeGuard(guard.loader_fd, guard.executable_fd, guard.executable,
+                                   (*guard.libraries, extra), guard.profile_digest), label="extra-library"))
+
+        # Redirect only this owned child to a private altered libc image.
+        # Appended bytes leave its ELF segments readable but change identity.
+        system_libc = Path("/lib/x86_64-linux-gnu/libc.so.6").resolve(strict=True)
+        libc_bytes = system_libc.read_bytes()
+        admitted = next(row for row in guard.libraries if row["soname"] == "libc.so.6")
+        self.assertEqual(digest(libc_bytes), admitted["sha256"])
+        redirected_libraries = self.work / "redirected-libraries"
+        redirected_libraries.mkdir()
+        (redirected_libraries / "libc.so.6").write_bytes(libc_bytes + bytes((0,)))
+        original_bootstrap = self.api._NATIVE_BOOTSTRAP
+        marker = "os.execv(sys.argv[6],sys.argv[6:])\n"
+        self.assertEqual(original_bootstrap.count(marker), 1)
+        replacement = ("native=list(sys.argv[6:])\n"
+                       + "native[1:1]=['--library-path'," + ascii(str(redirected_libraries)) + "]\n"
+                       + "os.execv(native[0],native)\n")
+        redirected_bootstrap = original_bootstrap.replace(marker, replacement)
+        with patch.object(self.api, "_NATIVE_BOOTSTRAP", redirected_bootstrap):
+            self.failure("executor_identity_mismatch",
+                         lambda: self.run_runtime_fixture(guard, label="redirected-cohort"))
+        refusal_path = self.work / f"redirected-cohort-{self.counter}" / "child.stdout.receipt.json"
+        refusal = json.loads(refusal_path.read_text())
+        self.assertEqual(refusal["status"], "FAIL")
+        self.assertEqual(refusal["runtime_binding"]["status"], "FAIL")
+        self.assertFalse(refusal["runtime_binding"]["complete"])
+        self.assertEqual(refusal["bootstrap"]["code_sha256"], digest(redirected_bootstrap.encode("ascii")))
+        self.assertEqual(digest(system_libc.read_bytes()), admitted["sha256"])
+
+        # Proc numeric fields are ASCII; filenames need no ASCII restriction.
+        trace = self.api._RuntimeTrace(guard, time.monotonic() + 10)
+        self.addCleanup(trace.close)
+        maps = b"1000-2000 r--p 00000000 00:01 7 /tmp/unit-" + bytes((195, 169)) + b"\n"
+        with patch.object(self.api, "_open_read", return_value=io.BytesIO(maps)):
+            rows = trace._maps(12345)
+        self.assertEqual(rows[0][0:2], (0x1000, 0x2000))
+        self.assertEqual(rows[0][5].encode("ascii", "surrogateescape"),
+                         b"/tmp/unit-" + bytes((195, 169)))
+
     def test_t09b_owned_nonzero_exit_refuses(self):
         self.failure("native_execution_failed",
                      lambda: self.run_small("raise SystemExit(7)", self.small_limits()))
         self.assertTrue((self.work / "child.stderr").exists())
+
+        guard = self.runtime_fixture()
+        receipt, work = self.run_runtime_fixture(guard)
+        binding = receipt["runtime_binding"]
+        self.assertEqual(receipt["status"], "PASS")
+        self.assertTrue(binding["complete"])
+        self.assertTrue(binding["executable_observed"])
+        self.assertTrue(binding["initial_loader_observed"])
+        self.assertEqual(binding["required_libraries"], binding["observed_libraries"])
+        self.assertEqual(binding["remaining_tracees"], 0)
+        self.assertGreater(binding["mapping_events"], 0)
+        self.assertEqual((work / "child.stdout").read_bytes(), b"")
+        self.assertEqual((work / "child.stderr").read_bytes(), b"")
 
     def test_t10a_truncated_physical_bam_refuses(self):
         r1, r2 = fixture_pair()
@@ -1013,6 +1160,65 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         (transient / "link").symlink_to(transient / "retained")
         self.failure("resource_limit_exceeded", lambda: self.api._owned_size(transient))
 
+        # A visible cgroup namespace root may hide a tighter ancestor.
+        # Private filesystem trees model that boundary without changing cgroups.
+        hierarchy = self.work / "cgroup-tree"
+        hierarchy.mkdir()
+        (hierarchy / "cgroup.controllers").write_text("memory\n")
+        mount_line = f"1 0 0:1 / {hierarchy} rw - cgroup2 cgroup rw\n"
+        proc_values = {
+            "/proc/self/cgroup": "0::/\n",
+            "/proc/self/mountinfo": mount_line,
+            "/proc/meminfo": "MemAvailable: 134217728 kB\n",
+        }
+        original_read = Path.read_text
+
+        def hierarchy_read(path, *args, **kwargs):
+            value = proc_values.get(str(path))
+            if isinstance(value, BaseException):
+                raise value
+            return original_read(path, *args, **kwargs) if value is None else value
+
+        with patch.object(Path, "read_text", new=hierarchy_read):
+            for name, value in (("cgroup.type", "domain"), ("memory.max", "max"), ("memory.current", "0")):
+                (hierarchy / name).write_text(value)
+            self.failure("resource_unavailable", self.api._cgroup_memory_headroom)
+            for name in ("cgroup.type", "memory.max", "memory.current"):
+                (hierarchy / name).unlink()
+            self.assertEqual(self.api._cgroup_memory_headroom(), [])
+            proc_values["/proc/self/mountinfo"] = mount_line + mount_line.replace("1 0 ", "2 0 ", 1)
+            self.failure("resource_unavailable", self.api._cgroup_memory_headroom)
+            proc_values["/proc/self/mountinfo"] = mount_line.replace("0:1 / ", "0:1 /parent ", 1)
+            proc_values["/proc/self/cgroup"] = "0::/parent\n"
+            self.failure("resource_unavailable", self.api._cgroup_memory_headroom)
+            proc_values["/proc/self/mountinfo"] = mount_line
+            proc_values["/proc/self/cgroup"] = "0::/\n"
+            proc_values[str(hierarchy / "cgroup.controllers")] = PermissionError("Constructed unreadable hierarchy")
+            self.failure("resource_unavailable", self.api._cgroup_memory_headroom)
+            del proc_values[str(hierarchy / "cgroup.controllers")]
+
+            parent, leaf = hierarchy / "parent", hierarchy / "parent" / "leaf"
+            leaf.mkdir(parents=True)
+            for directory in (parent, leaf):
+                (directory / "cgroup.controllers").write_text("memory\n")
+                (directory / "cgroup.type").write_text("domain\n")
+                (directory / "memory.current").write_text("128\n")
+                (directory / "memory.max").write_text("max\n")
+                (directory / "cgroup.subtree_control").write_text("memory\n")
+            profiles = self.api._load_profiles()
+            budget = profiles["alignment"]["resource_budget"]
+            threshold = budget["min_mem_available_bytes"]
+            (parent / "memory.max").write_text(str(threshold + 128))
+            proc_values["/proc/self/cgroup"] = "0::/parent/leaf\n"
+            self.assertEqual(self.api._cgroup_memory_headroom(), [threshold])
+            capacity_work = self.work / "capacity-only"
+            capacity_work.mkdir()
+            disk = self.api.shutil.disk_usage(capacity_work)._replace(free=budget["min_disk_free_bytes"])
+            with patch.object(self.api.shutil, "disk_usage", return_value=disk):
+                self.api._capacity(capacity_work, profiles)
+                (parent / "memory.max").write_text(str(threshold + 127))
+                self.failure("resource_unavailable", lambda: self.api._capacity(capacity_work, profiles))
+
     def test_t14b_owned_child_deadline_kills_and_reaps(self):
         command = ("import os,signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);"
                    "print(os.getpid(),flush=True);os.write(1,b'x'*(512*1024));time.sleep(30)")
@@ -1084,6 +1290,142 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         self.assertEqual(startup_receipt["status"], "FAIL")
         self.assertEqual(startup_receipt["diagnostic"], "deadline_exceeded")
 
+        # An unavailable tracing primitive after a real exec cannot turn into
+        # an unverified success, and the stopped child must be reaped.
+        guard = self.runtime_fixture()
+        original_ptrace = self.api._RuntimeTrace._ptrace
+        original_popen = self.api.subprocess.Popen
+        child_pids = []
+
+        def deny_syscall_info(trace, request, tid, addr=0, data=0):
+            if request == 0x420E:
+                raise self.api._Failure("executor_unavailable")
+            return original_ptrace(trace, request, tid, addr, data)
+
+        def capture_child(*args, **kwargs):
+            proc = original_popen(*args, **kwargs)
+            child_pids.append(proc.pid)
+            return proc
+
+        # Constructor failure is a required-binding refusal before child creation.
+        with patch.object(self.api, "_RuntimeTrace",
+                          side_effect=self.api._Failure("executor_unavailable")), \
+                patch.object(self.api.subprocess, "Popen", side_effect=capture_child):
+            self.failure("executor_unavailable",
+                         lambda: self.run_runtime_fixture(guard, label="trace-constructor"))
+        self.assertEqual(child_pids, [])
+        constructor_path = self.work / f"trace-constructor-{self.counter}" / "child.stdout.receipt.json"
+        constructor_refusal = json.loads(constructor_path.read_text())
+        self.assertEqual(constructor_refusal["status"], "FAIL")
+        self.assertEqual(constructor_refusal["runtime_binding"]["status"], "FAIL")
+        self.assertFalse(constructor_refusal["runtime_binding"]["complete"])
+
+        with patch.object(self.api._RuntimeTrace, "_ptrace", deny_syscall_info), \
+                patch.object(self.api.subprocess, "Popen", side_effect=capture_child):
+            self.failure("executor_unavailable",
+                         lambda: self.run_runtime_fixture(guard, label="trace-unavailable"))
+        self.assertEqual(len(child_pids), 1)
+        for pid in child_pids:
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+        failure_path = self.work / f"trace-unavailable-{self.counter}" / "child.stdout.receipt.json"
+        refusal = json.loads(failure_path.read_text())
+        self.assertEqual(refusal["status"], "FAIL")
+        self.assertEqual(refusal["runtime_binding"]["status"], "FAIL")
+        self.assertFalse(refusal["runtime_binding"]["complete"])
+        self.assertEqual(refusal["runtime_binding"]["remaining_tracees"], 0)
+
+        # The complete startup image set is required before any clone.
+        # These controls construct the clone boundary; they do not claim
+        # that the tiny true command creates threads.
+        trace = self.api._RuntimeTrace(guard, time.monotonic() + 10)
+        self.addCleanup(trace.close)
+        trace.seen = set(trace.expected) - {"libc.so.6"}
+        self.failure("executor_identity_mismatch", lambda: trace._entry(12345, 56, (0, 0, 0, 0, 0, 0)))
+        self.assertFalse(trace.threaded)
+        trace.seen = set(trace.expected)
+        self.failure("executor_identity_mismatch",
+                     lambda: trace._entry(12345, 56, (0x00800000, 0, 0, 0, 0, 0)))
+        self.assertFalse(trace.threaded)
+        trace._entry(12345, 56, (0, 0, 0, 0, 0, 0))
+        self.assertTrue(trace.threaded)
+        self.failure("executor_identity_mismatch",
+                     lambda: trace._entry(12345, 9, (0, 4096, 5, 2, guard.executable_fd, 0)))
+        self.failure("executor_identity_mismatch",
+                     lambda: trace._entry(12345, 10, (4096, 4096, 5, 0, 0, 0)))
+        self.failure("executor_identity_mismatch",
+                     lambda: trace._entry(12345, 59, (0, 0, 0, 0, 0, 0)))
+
+        sleep_guard = self.runtime_fixture("sleep")
+        child_pids.clear()
+        with patch.object(self.api.subprocess, "Popen", side_effect=capture_child):
+            self.failure("deadline_exceeded",
+                         lambda: self.run_runtime_fixture(sleep_guard, label="traced-deadline",
+                                                          wall=1, arguments=("30",)))
+        self.assertEqual(len(child_pids), 1)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child_pids[0], 0)
+        failure_path = self.work / f"traced-deadline-{self.counter}" / "child.stdout.receipt.json"
+        refusal = json.loads(failure_path.read_text())
+        self.assertEqual(refusal["diagnostic"], "deadline_exceeded")
+        self.assertEqual(refusal["runtime_binding"]["remaining_tracees"], 0)
+        self.assertFalse(refusal["runtime_binding"]["complete"])
+
+        # Construct a queued clone event at cleanup. The child must be
+        # discovered and reaped even though ordinary draining never saw it.
+        cleanup = self.api._RuntimeTrace(guard, time.monotonic() + 10)
+        self.addCleanup(cleanup.close)
+        parent_tid, child_tid = 12345, 12346
+        cleanup.start(parent_tid)
+        cleanup.initial = True
+        queued = [
+            (parent_tid, (3 << 16) | (self.api.signal.SIGTRAP << 8) | 0x7f, None),
+            (child_tid, (self.api.signal.SIGSTOP << 8) | 0x7f, None),
+            (parent_tid, self.api.signal.SIGKILL, None),
+            (child_tid, self.api.signal.SIGKILL, None),
+        ]
+        killed = set()
+
+        def queued_wait(tid, options):
+            self.assertTrue(options & cleanup._WALL)
+            self.assertIn(tid, (-parent_tid, parent_tid, child_tid))
+            if tid != -parent_tid:
+                return (0, 0, None)
+            if not queued:
+                raise ChildProcessError
+            return queued.pop(0)
+
+        def cleanup_ptrace(request, tid, addr=0, data=0):
+            if request == 0x4201:
+                cleanup.ctypes.cast(data, cleanup.ctypes.POINTER(cleanup.ctypes.c_ulong)).contents.value = child_tid
+            return 0
+
+        with patch.object(self.api.os, "kill", side_effect=lambda tid, sig: killed.add(tid)), \
+                patch.object(self.api.os, "wait4", side_effect=queued_wait), \
+                patch.object(cleanup, "_ptrace", side_effect=cleanup_ptrace):
+            cleanup.kill_and_reap()
+        self.assertEqual(cleanup.tids, set())
+        self.assertEqual(killed, {parent_tid, child_tid})
+        self.assertFalse(queued)
+
+        # SIGKILL may erase the parent creation event. Scoped group reaping
+        # must still consume the otherwise unknown child's terminal status.
+        lost_event = self.api._RuntimeTrace(guard, time.monotonic() + 10)
+        self.addCleanup(lost_event.close)
+        lost_event.start(parent_tid)
+        queued.extend([(parent_tid, self.api.signal.SIGKILL, None),
+                       (child_tid, self.api.signal.SIGKILL, None)])
+        killed.clear()
+        with patch.object(self.api.os, "kill", side_effect=lambda tid, sig: killed.add(tid)), \
+                patch.object(self.api.os, "wait4", side_effect=queued_wait):
+            lost_event.kill_and_reap()
+        self.assertFalse(queued)
+        self.assertFalse(lost_event.tids)
+        self.assertEqual(lost_event.owned_tids, {parent_tid, child_tid})
+        for syscall in (109, 112):
+            self.failure("executor_identity_mismatch",
+                         lambda syscall=syscall: trace._entry(12345, syscall, (0, 0, 0, 0, 0, 0)))
+
     def test_t15_bai_accounting_and_indexed_stream_must_match(self):
         r1, r2 = fixture_pair()
         snapshot = self.snapshot(r1, r2)
@@ -1104,7 +1446,33 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         crossing = self.snapshot(cross_r1, cross_r2)
         crossing_paths, _ = self.vectors(record_vectors(cross_r1, cross_r2, [16300]))
         self.assertEqual(self.validate(crossing, crossing_paths)["primary"], 2)
-        wrong_leaf = bytearray(crossing_paths["bai_path"].read_bytes())
+        # Count candidate membership work, not elapsed time. Unrelated bins
+        # cannot turn each record query into a full index-map scan.
+        sparse_bai = crossing_paths["bai_path"].read_bytes()
+        count = struct.unpack_from("<I", sparse_bai, 8)[0]
+        unrelated = b"".join(struct.pack("<II", bid, 0) for bid in range(1000, 1064))
+        crowded_bai = sparse_bai[:8] + struct.pack("<I", count + 64) + unrelated + sparse_bai[12:]
+        crossing_paths["bai_path"].write_bytes(crowded_bai)
+        queries = []
+        original_candidates = self.api._containing_bins
+
+        class CountedCandidates(set):
+            def __contains__(self, value):
+                self.membership_checks += 1
+                return super().__contains__(value)
+
+        def counted_candidates(begin, end):
+            values = CountedCandidates(original_candidates(begin, end))
+            values.membership_checks = 0
+            queries.append(values)
+            return values
+
+        with patch.object(self.api, "_containing_bins", side_effect=counted_candidates):
+            self.assertEqual(self.validate(crossing, crossing_paths)["primary"], 2)
+        self.assertTrue(queries)
+        self.assertLessEqual(sum(values.membership_checks for values in queries), 6 * len(queries))
+        crossing_paths["bai_path"].write_bytes(sparse_bai)
+        wrong_leaf = bytearray(sparse_bai)
         self.assertEqual(struct.unpack_from("<I", wrong_leaf, 12)[0], 585)
         struct.pack_into("<I", wrong_leaf, 12, 4681)
         crossing_paths["bai_path"].write_bytes(wrong_leaf)
@@ -1240,89 +1608,111 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         self.assertEqual(replaced.to_dict()["canonical_payload"]["diagnostics"],
                          [{"code": "promotion_failed"}])
 
-        # Terminal I/O and the final size measurement are inside the acceptance
-        # deadline. A late refusal must replace both private success documents.
-        original_save = self.api._save_terminal
+        # Only a matching canonical result and final terminal digest constitute
+        # a committed success. Pending documents remain uncommitted evidence.
+        original_private_json = self.api._private_json
         original_owned_size = self.api._owned_size
-        for refusal_code in (None, "resource_limit_exceeded", "deadline_exceeded"):
+        original_unlink = Path.unlink
+        original_rename = self.api.os.rename
+
+        def committed_valid(workspace):
+            if not (workspace / "result.json").exists() or not (workspace / "terminal.json").exists():
+                return False
+            stored = json.loads((workspace / "result.json").read_text())
+            terminal = json.loads((workspace / "terminal.json").read_text())
+            return (stored["canonical_status"] == terminal["status"] == "VALID"
+                    and terminal["result_sha256"] == digest(canonical(stored)))
+
+        for mode in ("success", "optional_log_failure", "late_size", "late_deadline",
+                     "size_cleanup_denied", "deadline_cleanup_denied", "interrupted_commit",
+                     "canonical_refusal_failure"):
             clock = [time.monotonic()]
+            success_written = [False]
+            failures = {"optional": 0, "cleanup": 0, "commit": 0, "canonical": 0}
 
-            def delayed_terminal(workspace, result, started, **kwargs):
-                original_save(workspace, result, started, **kwargs)
-                if result.is_valid:
-                    clock[0] += 1801
+            def controlled_private_json(path, value, **kwargs):
+                if path.name == "promotion-refusal.json" and mode == "optional_log_failure":
+                    failures["optional"] += 1
+                    raise OSError("Constructed auxiliary log failure")
+                if (path.name == "result.json" and value.get("canonical_status") == "INVALID"
+                        and mode == "canonical_refusal_failure"):
+                    failures["canonical"] += 1
+                    raise OSError("Constructed canonical refusal persistence failure")
+                original_private_json(path, value, **kwargs)
+                if value.get("status") == "VALID":
+                    success_written[0] = True
+                    if mode in ("late_deadline", "deadline_cleanup_denied", "optional_log_failure",
+                                "canonical_refusal_failure"):
+                        clock[0] += 1801
 
-            def oversized_terminal(workspace):
-                if (workspace / "result.json").exists():
+            def controlled_owned_size(workspace, **kwargs):
+                size = original_owned_size(workspace, **kwargs)
+                if success_written[0] and mode in ("late_size", "size_cleanup_denied"):
                     return self.api.MAX_MUTABLE_BYTES + 1
-                return original_owned_size(workspace)
+                return size
 
-            with self.subTest(finalization=refusal_code), ExitStack() as stack:
+            def controlled_unlink(path, *args, **kwargs):
+                if (success_written[0] and mode in ("size_cleanup_denied", "deadline_cleanup_denied")
+                        and path.name in ("result.json", "terminal.json", "result.pending", "terminal.pending",
+                                          "result.json.replacement", "terminal.json.replacement")):
+                    failures["cleanup"] += 1
+                    raise PermissionError("Constructed cleanup denial")
+                return original_unlink(path, *args, **kwargs)
+
+            def controlled_rename(src, dst, *args, **kwargs):
+                if mode == "interrupted_commit" and Path(dst).name == "terminal.json":
+                    failures["commit"] += 1
+                    raise OSError("Constructed terminal seal failure")
+                return original_rename(src, dst, *args, **kwargs)
+
+            with self.subTest(finalization=mode), ExitStack() as stack:
                 stack.enter_context(patch.object(self.api, "_observe_resources", side_effect=observed_controls))
                 stack.enter_context(patch.object(self.api, "_command", side_effect=materialize_controls))
                 stack.enter_context(patch.object(self.api, "_capacity", return_value=None))
                 stack.enter_context(patch.object(self.api, "_verify_resources", return_value=None))
                 stack.enter_context(patch.object(self.api, "_run_native",
                                                 side_effect=AssertionError("No native unit execution")))
-                if refusal_code == "resource_limit_exceeded":
-                    stack.enter_context(patch.object(self.api, "_owned_size", side_effect=oversized_terminal))
-                elif refusal_code == "deadline_exceeded":
-                    stack.enter_context(patch.object(self.api.time, "monotonic", side_effect=lambda: clock[0]))
-                    stack.enter_context(patch.object(self.api, "_save_terminal", side_effect=delayed_terminal))
+                stack.enter_context(patch.object(self.api.time, "monotonic", side_effect=lambda: clock[0]))
+                stack.enter_context(patch.object(self.api, "_private_json", side_effect=controlled_private_json))
+                stack.enter_context(patch.object(self.api, "_owned_size", side_effect=controlled_owned_size))
+                stack.enter_context(patch.object(Path, "unlink", new=controlled_unlink))
+                stack.enter_context(patch.object(self.api.os, "rename", side_effect=controlled_rename))
                 finalized = self.api.align_paired_fastq(
                     r1, r2, bound_profile(r1, r2), execution_profile=execution_profile(),
                     resources=self.unused_resources())
             workspace = control_workspaces[-1]
             exported = finalized.to_dict()
-            self.assertEqual(json.loads((workspace / "result.json").read_text()), exported)
-            terminal = json.loads((workspace / "terminal.json").read_text())
-            self.assertEqual(terminal["status"], exported["canonical_status"])
-            self.assertEqual(terminal["result_sha256"], digest(finalized._canonical_json))
-            self.assertEqual(terminal["artifact_ids"], [item.artifact_id for item in finalized.artifacts])
-            self.assertFalse(list(workspace.glob("*.replacement")))
-            if refusal_code is None:
+            if mode == "success":
                 self.assertTrue(finalized.is_valid)
+                self.assertTrue(committed_valid(workspace))
                 self.assertEqual(finalized.artifacts, first.artifacts)
                 self.assertFalse((workspace / "promotion-refusal.json").exists())
+                self.assertFalse(list(workspace.glob("*.pending")))
             else:
                 self.assertFalse(finalized.is_valid)
                 self.assertEqual(finalized.artifacts, ())
-                self.assertEqual(exported["canonical_payload"]["diagnostics"], [{"code": refusal_code}])
-                self.assertEqual(json.loads((workspace / "promotion-refusal.json").read_text()), exported)
-
-        # A failed terminal write and failed recovery log must not retain VALID.
-        original_private_json = self.api._private_json
-        write_failures = {"terminal": 0, "recovery": 0}
-
-        def fail_terminal_and_recovery(path, value, **kwargs):
-            if path.name == "terminal.json" and value.get("status") == "VALID":
-                write_failures["terminal"] += 1
-                raise OSError("Constructed terminal write failure")
-            if path.name == "promotion-refusal.json":
-                write_failures["recovery"] += 1
-                raise OSError("Constructed recovery write failure")
-            return original_private_json(path, value, **kwargs)
-
-        with ExitStack() as stack:
-            stack.enter_context(patch.object(self.api, "_observe_resources", side_effect=observed_controls))
-            stack.enter_context(patch.object(self.api, "_command", side_effect=materialize_controls))
-            stack.enter_context(patch.object(self.api, "_capacity", return_value=None))
-            stack.enter_context(patch.object(self.api, "_verify_resources", return_value=None))
-            stack.enter_context(patch.object(self.api, "_run_native",
-                                            side_effect=AssertionError("No native unit execution")))
-            stack.enter_context(patch.object(self.api, "_private_json", side_effect=fail_terminal_and_recovery))
-            refused = self.api.align_paired_fastq(
-                r1, r2, bound_profile(r1, r2), execution_profile=execution_profile(),
-                resources=self.unused_resources())
-        self.assertEqual(write_failures, {"terminal": 1, "recovery": 1})
-        self.assertFalse(refused.is_valid)
-        self.assertEqual(refused.artifacts, ())
-        workspace = control_workspaces[-1]
-        self.assertFalse(list(workspace.glob("*.replacement")))
-        for document in workspace.glob("*.json"):
-            value = json.loads(document.read_text())
-            self.assertNotEqual(value.get("canonical_status"), "VALID", document.name)
-            self.assertNotEqual(value.get("status"), "VALID", document.name)
+                self.assertFalse(committed_valid(workspace))
+            if mode in ("size_cleanup_denied", "deadline_cleanup_denied"):
+                self.assertGreater(failures["cleanup"], 0)
+            elif mode == "canonical_refusal_failure":
+                self.assertEqual(failures["canonical"], 1)
+                self.assertEqual(exported["canonical_payload"]["diagnostics"], [{"code": "promotion_failed"}])
+            else:
+                self.assertEqual(json.loads((workspace / "result.json").read_text()), exported)
+                terminal = json.loads((workspace / "terminal.json").read_text())
+                self.assertEqual(terminal["status"], exported["canonical_status"])
+                self.assertEqual(terminal["result_sha256"], digest(finalized._canonical_json))
+                self.assertEqual(terminal["artifact_ids"], [item.artifact_id for item in finalized.artifacts])
+                if mode == "optional_log_failure":
+                    self.assertEqual(failures["optional"], 1)
+                    self.assertEqual(exported["canonical_payload"]["diagnostics"], [{"code": "deadline_exceeded"}])
+                elif mode == "late_size":
+                    self.assertEqual(exported["canonical_payload"]["diagnostics"], [{"code": "resource_limit_exceeded"}])
+                elif mode == "late_deadline":
+                    self.assertEqual(exported["canonical_payload"]["diagnostics"], [{"code": "deadline_exceeded"}])
+                elif mode == "interrupted_commit":
+                    self.assertEqual(failures["commit"], 1)
+                self.assertFalse(list(workspace.glob("*.replacement")))
 
 
 if __name__ == "__main__":

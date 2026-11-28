@@ -59,6 +59,15 @@
   "profile_id": "bwa-mem2-2.3-sse41-samtools-1.25-v1",
   "profile_version": "1.0.0",
   "replacement_policy": "A changed executable or loaded library requires a separately versioned and qualified profile; no automatic SIMD substitution.",
+  "runtime_binding": {
+    "concurrency": "The complete ELF closure is fixed before the first cloned thread or process. Later ELF mappings, executable mappings or permission gains, executable remaps and further exec calls are refused.",
+    "discovery": "Hash-bound ldd output locates candidate resources only; discovery-tool receipts do not assert the scientific executor runtime cohort.",
+    "evidence": "Each scientific command observes file-backed ELF mappings at syscall stops, binds actual open-file bytes to the exact per-executor library set, and verifies resulting mapping identities before continuation.",
+    "failure_policy": "Missing, additional, changed, unreadable or unobserved runtime images cannot produce a successful command receipt.",
+    "loader": "The admitted loader is invoked from sealed bytes with the sealed executor; executable and library versions remain unchanged.",
+    "method": "ptrace-syscall-image-binding-v1",
+    "platform_requirement": "Linux x86_64 with parent-child ptrace and PTRACE_GET_SYSCALL_INFO; unavailable or incomplete evidence refuses execution."
+  },
   "runtime_libraries": [
     {
       "sha256": "5fc0940888e9d2e1a00e66d6b1a559c36364ee867683652e1074fa576952cc3f",

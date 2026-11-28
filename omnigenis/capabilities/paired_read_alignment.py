@@ -60,14 +60,14 @@ PROFILE_FILES = {
     "execution": ("resources/execution-profiles/paired-fastq-alignment-v1.json",
                   "ccc2ede6da765ac766fb197960ab48fed594476c94d1a67b3cf8a5bb81683c85"),
     "executor": ("resources/executor-profiles/bwa-mem2-2.3-sse41-samtools-1.25-v1.json",
-                 "a763f3789f664a9b678adc14365b30fb2c7ba588a621c7d9cfe2002b4c9ebdbb"),
+                 "a18cb06129d977ede7a505d8ecf95f457ed4d6527c64a2f099c79434c2407605"),
     "reference": ("resources/reference-profiles/grch38-p14-ncbi-refseq-full-alignment-v1.json",
-                  "18cdfc62cf6d55bc0097e1a31a2429683009d57ba4981b74d0f7a4dfdcb425dd"),
+                  "5f3a6f48f5645a9780d2ba3cfaa6a90c4b5f01d555b4a6b89a8567cbf143ba01"),
     "bom": ("resources/scientific-resource-bom/grch38-p14-ncbi-refseq-full-alignment-v1.json",
             "96dfd057e19dbeb4480b705667ee047cd6cfe7b1b349159d67929c46c25d9d0e"),
 }
 SCHEMA_PATH = "schemas/paired-read-alignment-result.v1.schema.json"
-SCHEMA_SHA256 = "ee262dfea314ee3d728969dc05c007553d2c56cf01327d52c809c32fd8120e7e"
+SCHEMA_SHA256 = "16761b0c945e64f40ae0efe988685460563ba7539e19e68e1a522ddc740b7622"
 ARTIFACT_SCHEMA_SHA256 = "cbb32abed32b25392cc349f72cc9983d1e240b855c134c7f0dbaf3597db39d6a"
 _EXECUTION = {"schema_version": "1.0.0", "execution_profile_id": EXECUTION_PROFILE_ID,
               "executor_id": "omnigenis.local-paired-alignment", "executor_version": "1.0.0",
@@ -151,12 +151,17 @@ def _capture_json(value, maximum, code):
             _require(item.bit_length() <= 64, code)
         else:
             _require(kind is bool or item is None, code)
+    chunks, total = [], 0
+    encoder = json.JSONEncoder(sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                               allow_nan=False)
     try:
-        raw = _canonical(value)
+        for chunk in encoder.iterencode(value):
+            total += len(chunk)  # ensure_ascii makes character and byte counts equal.
+            _require(total <= maximum, code)
+            chunks.append(chunk.encode("ascii"))
     except (ValueError, TypeError, UnicodeError, RecursionError):
         raise _Failure(code) from None
-    _require(len(raw) <= maximum, code)
-    return raw
+    return b"".join(chunks)
 
 
 def _rss(pid=None):
@@ -582,13 +587,421 @@ _NATIVE_BOOTSTRAP = (
     "for name in ('SIGPIPE','SIGXFZ','SIGXFSZ'):\n"
     " value=getattr(signal,name,None)\n"
     " if value is not None:signal.signal(value,signal.SIG_DFL)\n"
-    "os.execv(sys.argv[5],sys.argv[5:])\n"
+    "if sys.argv[5]=='trace':\n"
+    " import ctypes\n"
+    " libc=ctypes.CDLL(None,use_errno=True)\n"
+    " libc.ptrace.restype=ctypes.c_long\n"
+    " libc.ptrace.argtypes=(ctypes.c_uint,ctypes.c_int,ctypes.c_void_p,ctypes.c_void_p)\n"
+    " if libc.ptrace(0,0,None,None)!=0:raise SystemExit(126)\n"
+    "os.execv(sys.argv[6],sys.argv[6:])\n"
 )
+
+
+
+@dataclass(frozen=True, repr=False)
+class _RuntimeGuard:
+    """Exact admitted images for one scientific executor command."""
+    loader_fd: int
+    executable_fd: int
+    executable: dict
+    libraries: tuple
+    profile_digest: str
+
+
+class _RuntimeTrace:
+    """Collect image identities at kernel stops, including brief commands."""
+    _WALL = 0x40000000
+    _OPTIONS = 1 | 2 | 4 | 8 | 16 | 0x100000
+    _ARCH = 0xC000003E
+
+    def __init__(self, guard, deadline):
+        import ctypes
+        _require(type(guard) is _RuntimeGuard, "executor_identity_mismatch")
+        self.guard, self.deadline, self.ctypes = guard, deadline, ctypes
+        self.libc = ctypes.CDLL(None, use_errno=True)
+        self.libc.ptrace.restype = ctypes.c_long
+        self.libc.ptrace.argtypes = (ctypes.c_uint, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+        self.required = {r["soname"]: r for r in guard.libraries}
+        _require(len(self.required) == len(guard.libraries)
+                 and "ld-linux-x86-64.so.2" in self.required, "executor_identity_mismatch")
+        self.expected = {**self.required, "executable": guard.executable}
+        self.images, self.pending, self.tids = {}, {}, set()
+        self.owned_tids = set()
+        self.new_tids, self.seen = set(), set()
+        self.leader, self.leader_exit, self.leader_usage = None, None, None
+        self.initial = self.threaded = self.complete = False
+        self.mapping_events = self.created_tracees = 0
+
+    def _ptrace(self, request, tid, addr=0, data=0):
+        self.ctypes.set_errno(0)
+        answer = self.libc.ptrace(request, tid, addr, data)
+        _require(answer != -1 or self.ctypes.get_errno() == 0, "executor_unavailable")
+        return answer
+
+    def _maps(self, tid):
+        with _open_read(Path(f"/proc/{tid}/maps"), 1048576, "executor_identity_mismatch") as stream:
+            raw = stream.read(1048577)
+        _require(len(raw) <= 1048576, "executor_identity_mismatch")
+        rows = []
+        for line in raw.decode("ascii", "surrogateescape").splitlines():
+            fields = line.split(None, 5)
+            _require(len(fields) >= 5, "executor_identity_mismatch")
+            span, perms, offset, device, inode = fields[:5]
+            lo, hi = (int(v, 16) for v in span.split("-"))
+            major, minor = (int(v, 16) for v in device.split(":"))
+            _require(lo < hi and len(perms) == 4, "executor_identity_mismatch")
+            rows.append((lo, hi, perms, int(offset, 16),
+                         (os.makedev(major, minor), int(inode)),
+                         fields[5] if len(fields) == 6 else ""))
+        return rows
+
+    def _hash_fd(self, fd):
+        before = _fingerprint(os.fstat(fd))
+        _require(stat.S_ISREG(os.fstat(fd).st_mode)
+                 and before[2] in {r["size_bytes"] for r in self.expected.values()},
+                 "executor_identity_mismatch")
+        h, offset = hashlib.sha256(), 0
+        while offset < before[2]:
+            _remaining(self.deadline)
+            part = os.pread(fd, min(1048576, before[2] - offset), offset)
+            _require(part, "executor_identity_mismatch")
+            h.update(part)
+            offset += len(part)
+        _require(_fingerprint(os.fstat(fd)) == before, "executor_identity_mismatch")
+        matches = [name for name, row in self.expected.items()
+                   if row["size_bytes"] == before[2] and row["sha256"] == h.hexdigest()]
+        _require(len(matches) == 1, "executor_identity_mismatch")
+        return before, matches[0]
+
+    def _image(self, tid, fd):
+        opened = os.open(f"/proc/{tid}/fd/{fd}", os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            st = os.fstat(opened)
+            _require(stat.S_ISREG(st.st_mode), "executor_identity_mismatch")
+            key, identity = (st.st_dev, st.st_ino), _fingerprint(st)
+            if key in self.images:
+                _require(self.images[key][1] == identity, "executor_identity_mismatch")
+                return key, identity, self.images[key][2]
+            if os.pread(opened, 4, 0) != b"\x7fELF":
+                return key, identity, None
+            _require(not self.threaded, "executor_identity_mismatch")
+            identity, name = self._hash_fd(opened)
+            _require(not any(row[2] == name for row in self.images.values()),
+                     "executor_identity_mismatch")
+            if name in ("executable", "ld-linux-x86-64.so.2"):
+                held = self.guard.executable_fd if name == "executable" else self.guard.loader_fd
+                held_stat = os.fstat(held)
+                _require(key == (held_stat.st_dev, held_stat.st_ino), "executor_identity_mismatch")
+            self.images[key] = (opened, identity, name)
+            opened = None
+            return key, identity, name
+        finally:
+            if opened is not None:
+                os.close(opened)
+
+    def _initial_maps(self, tid):
+        held = os.fstat(self.guard.loader_fd)
+        loader_key = (held.st_dev, held.st_ino)
+        fd = os.dup(self.guard.loader_fd)
+        try:
+            identity, name = self._hash_fd(fd)
+            _require(name == "ld-linux-x86-64.so.2", "executor_identity_mismatch")
+            self.images[loader_key] = (fd, identity, name)
+            fd = None
+            found = False
+            for _, _, perms, _, key, label in self._maps(tid):
+                if key[1]:
+                    _require(key == loader_key, "executor_identity_mismatch")
+                    found = True
+                elif "x" in perms:
+                    _require(label in ("[vdso]", "[vsyscall]"), "executor_identity_mismatch")
+            _require(found, "executor_identity_mismatch")
+            self.seen.add(name)
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    def _range(self, tid, start, length, *, key=None, offset=None, executable=False):
+        end, cursor = start + length, start
+        _require(0 < length and start < end <= 2**64, "executor_identity_mismatch")
+        for lo, hi, perms, file_offset, mapped_key, _ in self._maps(tid):
+            if hi <= cursor or lo >= end:
+                continue
+            _require(lo <= cursor, "executor_identity_mismatch")
+            if key is not None:
+                _require(mapped_key == key and file_offset + cursor - lo == offset + cursor - start,
+                         "executor_identity_mismatch")
+            if executable:
+                _require(mapped_key in self.images, "executor_identity_mismatch")
+            cursor = min(hi, end)
+            if cursor == end:
+                return
+        raise _Failure("executor_identity_mismatch")
+
+    def _audit_executable_maps(self, tid):
+        for _, _, perms, _, key, label in self._maps(tid):
+            if "x" in perms:
+                _require(key in self.images or
+                         (not key[1] and label in ("[vdso]", "[vsyscall]")),
+                         "executor_identity_mismatch")
+
+    def _freeze(self):
+        _require(self.seen == set(self.expected), "executor_identity_mismatch")
+        self.threaded = True
+
+    def _entry(self, tid, number, args):
+        _require(number < 0x40000000, "executor_identity_mismatch")
+        pending = (number, args, None)
+        if number in (59, 109, 112, 322):
+            raise _Failure("executor_identity_mismatch")
+        if number == 9:
+            address, length, prot, flags, fd, offset = args
+            if self.threaded:
+                _require(not prot & 4, "executor_identity_mismatch")
+            if flags & 0x20:
+                _require(not prot & 4, "executor_identity_mismatch")
+            else:
+                _require(fd < 2**31, "executor_identity_mismatch")
+                image = self._image(tid, fd)
+                _require(not (self.threaded and image[2] is not None),
+                         "executor_identity_mismatch")
+                if prot & 4:
+                    _require(image[2] is not None, "executor_identity_mismatch")
+                if self.threaded:
+                    _require(not prot & 2, "executor_identity_mismatch")
+                pending = (number, args, image)
+        elif number in (10, 329):
+            if args[2] & 4:
+                _require(not self.threaded, "executor_identity_mismatch")
+                self._range(tid, args[0], args[1], executable=True)
+        elif number == 25:
+            start, length = args[:2]
+            for lo, hi, perms, _, _, _ in self._maps(tid):
+                if lo < start + length and hi > start and "x" in perms:
+                    raise _Failure("executor_identity_mismatch")
+        elif number in (56, 57, 58, 435):
+            if number == 56:
+                flags = args[0]
+            elif number == 435:
+                _require(args[1] >= 8, "executor_identity_mismatch")
+                mem = os.open(f"/proc/{tid}/mem", os.O_RDONLY | os.O_CLOEXEC)
+                try:
+                    flags_raw = os.pread(mem, 8, args[0])
+                finally:
+                    os.close(mem)
+                _require(len(flags_raw) == 8, "executor_identity_mismatch")
+                flags = struct.unpack("<Q", flags_raw)[0]
+            else:
+                flags = 0
+            _require(not flags & (0x00800000 | 0x7E020000 | 0x00008000),
+                     "executor_identity_mismatch")
+            self._freeze()
+        self.pending[tid] = pending
+
+    def _exit(self, tid, result, failed):
+        pending = self.pending.pop(tid, None)
+        if pending is None:
+            return
+        number, args, image = pending
+        if failed:
+            return
+        if number == 9 and image is not None:
+            key, identity, name = image
+            self._range(tid, result, args[1], key=key, offset=args[5])
+            if name is not None:
+                _require(_fingerprint(os.fstat(self.images[key][0])) == identity,
+                         "executor_identity_mismatch")
+                self.seen.add(name)
+            self.mapping_events += 1
+        if number in (9, 10, 25, 329):
+            self._audit_executable_maps(tid)
+
+    def _status(self, tid, status, usage):
+        if os.WIFEXITED(status) or os.WIFSIGNALED(status):
+            self.tids.remove(tid)
+            self.pending.pop(tid, None)
+            code = os.waitstatus_to_exitcode(status)
+            if tid == self.leader:
+                self.leader_exit, self.leader_usage = code, usage
+            elif code:
+                raise _Failure("native_execution_failed")
+            return
+        _require(os.WIFSTOPPED(status), "executor_identity_mismatch")
+        sig, event = os.WSTOPSIG(status), status >> 16
+        delivered = 0
+        if not self.initial:
+            _require(tid == self.leader and sig == signal.SIGTRAP and not event,
+                     "executor_identity_mismatch")
+            self._ptrace(0x4200, tid, 0, self._OPTIONS)
+            _require(os.getpgid(tid) == self.leader, "executor_identity_mismatch")
+            self._initial_maps(tid)
+            self.initial = True
+        elif event in (1, 2, 3):
+            child = self.ctypes.c_ulong()
+            self._ptrace(0x4201, tid, 0, self.ctypes.byref(child))
+            duplicate = child.value in self.tids
+            _require(child.value > 0, "executor_identity_mismatch")
+            self.tids.add(child.value)
+            self.owned_tids.add(child.value)
+            self.new_tids.add(child.value)
+            self.created_tracees += 1
+            _require(not duplicate and len(self.tids) <= 256, "executor_identity_mismatch")
+        elif event:
+            raise _Failure("executor_identity_mismatch")
+        elif sig == (signal.SIGTRAP | 0x80):
+            info = self.ctypes.create_string_buffer(88)
+            n = self._ptrace(0x420E, tid, 88, self.ctypes.byref(info))
+            raw = info.raw
+            op, arch = struct.unpack_from("<B3xI", raw)
+            _require(arch == self._ARCH, "executor_identity_mismatch")
+            if op == 1:
+                _require(n >= 80, "executor_identity_mismatch")
+                number, *args = struct.unpack_from("<7Q", raw, 24)
+                self._entry(tid, number, tuple(args))
+            elif op == 2:
+                _require(n >= 33, "executor_identity_mismatch")
+                result, failed = struct.unpack_from("<qB", raw, 24)
+                self._exit(tid, result, failed)
+            else:
+                raise _Failure("executor_identity_mismatch")
+        elif tid in self.new_tids and sig == signal.SIGSTOP:
+            self.new_tids.remove(tid)
+            _require(os.getpgid(tid) == self.leader, "executor_identity_mismatch")
+            self._audit_executable_maps(tid)
+        elif sig in (signal.SIGSTOP, signal.SIGTSTP, signal.SIGTTIN, signal.SIGTTOU):
+            raise _Failure("executor_identity_mismatch")
+        else:
+            delivered = sig
+        self._ptrace(24, tid, 0, delivered)
+
+    def start(self, pid):
+        self.leader = pid
+        self.tids.add(pid)
+        self.owned_tids.add(pid)
+        self.created_tracees = 1
+
+    def drain(self):
+        events = 0
+        while events < 256:
+            progress = False
+            for tid in tuple(self.tids):
+                waited, status, usage = os.wait4(tid, os.WNOHANG | self._WALL)
+                if waited:
+                    self._status(waited, status, usage)
+                    progress = True
+                    events += 1
+            if not progress:
+                break
+        return events
+
+    def finish(self):
+        _require(self.initial and not self.tids and not self.new_tids
+                 and self.leader_exit == 0 and self.seen == set(self.expected),
+                 "executor_identity_mismatch")
+        for fd, identity, name in self.images.values():
+            observed, actual_name = self._hash_fd(fd)
+            _require(observed == identity and actual_name == name, "executor_identity_mismatch")
+        self.complete = True
+
+    def _cleanup_status(self, tid, status, usage):
+        if tid not in self.owned_tids:
+            self.owned_tids.add(tid)
+            self.created_tracees += 1
+        if os.WIFEXITED(status) or os.WIFSIGNALED(status):
+            self.tids.discard(tid)
+            if tid == self.leader:
+                self.leader_exit = os.waitstatus_to_exitcode(status)
+                self.leader_usage = usage
+            return
+        _require(os.WIFSTOPPED(status), "native_execution_failed")
+        self.tids.add(tid)
+        if status >> 16 in (1, 2, 3):
+            child = self.ctypes.c_ulong()
+            try:
+                self._ptrace(0x4201, tid, 0, self.ctypes.byref(child))
+            except _Failure:
+                # SIGKILL can invalidate a queued creation event. The scoped
+                # group wait below still discovers and reaps its child.
+                pass
+            else:
+                _require(child.value > 0, "native_execution_failed")
+                if child.value not in self.owned_tids:
+                    self.owned_tids.add(child.value)
+                    self.created_tracees += 1
+                self.tids.add(child.value)
+                self.new_tids.add(child.value)
+                try:
+                    os.kill(child.value, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        try:
+            os.kill(tid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    def kill_and_reap(self):
+        if self.leader is None:
+            return
+        for tid in tuple(self.tids):
+            try:
+                os.kill(tid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        end, group_empty = time.monotonic() + 5, False
+        while time.monotonic() < end:
+            progress = False
+            # The bootstrap owns a fresh session/process group. Native
+            # setpgid/setsid and untraced clones are refused before execution.
+            # This wait also finds a child whose creation event was lost when
+            # its parent received SIGKILL. Never consume an unrelated child.
+            try:
+                waited, status, usage = os.wait4(-self.leader, os.WNOHANG | self._WALL)
+            except ChildProcessError:
+                group_empty = True
+            else:
+                group_empty = False
+                if waited:
+                    self._cleanup_status(waited, status, usage)
+                    progress = True
+            for tid in tuple(self.tids):
+                try:
+                    waited, status, usage = os.wait4(tid, os.WNOHANG | self._WALL)
+                except ChildProcessError:
+                    self.tids.discard(tid)
+                    continue
+                if waited:
+                    self._cleanup_status(waited, status, usage)
+                    progress = True
+            if group_empty and not self.tids:
+                return
+            if not progress:
+                time.sleep(0.001)
+        raise _Failure("native_execution_failed")
+
+    def receipt(self):
+        return {"method": "ptrace-syscall-image-binding-v1",
+                "status": "PASS" if self.complete else "FAIL",
+                "profile_libraries_sha256": self.guard.profile_digest,
+                "required_libraries": sorted(self.required),
+                "observed_libraries": sorted(self.seen - {"executable"}),
+                "executable_observed": "executable" in self.seen,
+                "initial_loader_observed": self.initial,
+                "mapping_events": self.mapping_events,
+                "tracees_created": self.created_tracees,
+                "tracee_ids": sorted(self.owned_tids),
+                "remaining_tracees": len(self.tids),
+                "threaded_closure_frozen": self.threaded,
+                "complete": self.complete}
+
+    def close(self):
+        for fd, _, _ in self.images.values():
+            os.close(fd)
+        self.images.clear()
 
 
 def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _CommandLimits,
                 stdout_path: Path, stderr_path: Path, pass_fds: tuple[int, ...] = (),
-                index_view=None) -> dict:
+                index_view=None, runtime_guard=None, execution_role="LOCAL_CONTROL") -> dict:
     """Supervise one owned process group; any failed bound is a refusal."""
     _remaining(deadline)
     _require(type(argv) is list and argv and all(type(x) is str and "\0" not in x for x in argv),
@@ -616,15 +1029,39 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                "pass_fds": list(pass_fds),
                "bootstrap": {"interpreter": sys.executable, "version": platform.python_version(),
                              "flags": ["-I", "-S", "-B"], "code_sha256": _sha(_NATIVE_BOOTSTRAP.encode("ascii"))}}
+    _require(execution_role in ("LOCAL_CONTROL", "DISCOVERY_ONLY", "SCIENTIFIC_EXECUTOR"),
+             "executor_identity_mismatch")
+    _require(execution_role != "SCIENTIFIC_EXECUTOR" or type(runtime_guard) is _RuntimeGuard,
+             "executor_identity_mismatch")
+    execution_argv = argv
+    if runtime_guard is not None:
+        _require(type(runtime_guard) is _RuntimeGuard
+                 and argv[0] == f"/proc/self/fd/{runtime_guard.executable_fd}",
+                 "executor_identity_mismatch")
+        seals = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
+        for fd in (runtime_guard.loader_fd, runtime_guard.executable_fd):
+            _require(fcntl.fcntl(fd, fcntl.F_GET_SEALS) & seals == seals,
+                     "executor_identity_mismatch")
+        execution_argv = [f"/proc/self/fd/{runtime_guard.loader_fd}", "--argv0", argv[0],
+                          argv[0], *argv[1:]]
+        pass_fds = tuple(sorted(set((*pass_fds, runtime_guard.loader_fd, runtime_guard.executable_fd))))
+    receipt["execution_role"] = execution_role
+    receipt["pass_fds"] = list(pass_fds)
+    receipt["runtime_binding"] = (
+        {"status": "FAIL", "complete": False, "role": execution_role}
+        if runtime_guard is not None else {"status": "NOT_APPLICABLE", "role": execution_role})
     started = time.monotonic()
-    proc, usage, code = None, None, None
+    proc, usage, code, trace = None, None, None, None
     reaped, killed_at, last_disk = False, None, started
     last_usage, members = started - 0.025, []
 
     bootstrap_argv = [sys.executable, "-I", "-S", "-B", "-c", _NATIVE_BOOTSTRAP,
-                      str(cpu), str(limits.address_space_bytes), str(cpu_limit), str(limits.file_bytes), *argv]
+                      str(cpu), str(limits.address_space_bytes), str(cpu_limit), str(limits.file_bytes),
+                      "trace" if runtime_guard is not None else "plain", *execution_argv]
 
     try:
+        if runtime_guard is not None:
+            trace = _RuntimeTrace(runtime_guard, deadline)
         stdout_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         stderr_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with stdout_path.open("xb") as out, stderr_path.open("xb") as err, selectors.DefaultSelector() as selector:
@@ -633,6 +1070,8 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
             proc = subprocess.Popen(bootstrap_argv, cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False,
                                     start_new_session=True, pass_fds=pass_fds)
+            if trace is not None:
+                trace.start(proc.pid)
             for stream, target, name, maximum in (
                 (proc.stdout, out, "stdout_bytes", limits.stdout_bytes),
                 (proc.stderr, err, "stderr_bytes", limits.stderr_bytes),
@@ -640,7 +1079,9 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                 os.set_blocking(stream.fileno(), False)
                 selector.register(stream, selectors.EVENT_READ, (target, name, maximum))
             while True:
-                for key, _ in selector.select(timeout=0.025):
+                events = trace.drain() if trace is not None else 0
+                pause = (0 if events else 0.001) if trace is not None else 0.025
+                for key, _ in selector.select(timeout=pause):
                     part = os.read(key.fileobj.fileno(), 65536)
                     if not part:
                         selector.unregister(key.fileobj)
@@ -655,11 +1096,17 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                         code = code or "resource_limit_exceeded"
                 just_reaped = False
                 if not reaped:
-                    pid, wait_status, child_usage = os.wait4(proc.pid, os.WNOHANG)
-                    if pid:
-                        reaped, just_reaped, usage = True, True, child_usage
-                        proc.returncode = os.waitstatus_to_exitcode(wait_status)
-                        receipt["exit_code"] = proc.returncode
+                    if trace is not None:
+                        if trace.leader_exit is not None:
+                            reaped, just_reaped, usage = True, True, trace.leader_usage
+                            proc.returncode = trace.leader_exit
+                            receipt["exit_code"] = proc.returncode
+                    else:
+                        pid, wait_status, child_usage = os.wait4(proc.pid, os.WNOHANG)
+                        if pid:
+                            reaped, just_reaped, usage = True, True, child_usage
+                            proc.returncode = os.waitstatus_to_exitcode(wait_status)
+                            receipt["exit_code"] = proc.returncode
                 now = time.monotonic()
                 if now - last_usage >= 0.025 or just_reaped:
                     group_rss, group_cpu, members = _group_usage(proc.pid)
@@ -680,7 +1127,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     killed_at = time.monotonic()
                 if killed_at is not None and time.monotonic() - killed_at > 1:
                     _signal_group(proc.pid, signal.SIGKILL)
-                if reaped and not selector.get_map() and not members:
+                if reaped and not selector.get_map() and not members and (trace is None or not trace.tids):
                     break
                 if killed_at is not None and time.monotonic() - killed_at > 5:
                     raise _Failure(code or "native_execution_failed")
@@ -703,11 +1150,18 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
         _require(_owned_size(cwd, index_view=index_view) <= limits.disk_bytes
                  and shutil.disk_usage(cwd).free >= limits.free_disk_bytes, "resource_limit_exceeded")
         _remaining(deadline)
+        if trace is not None:
+            trace.finish()
         receipt["status"] = "PASS"
     except BaseException as error:
         if proc is not None:
             _signal_group(proc.pid, signal.SIGKILL)
-            if not reaped:
+            if trace is not None:
+                trace.kill_and_reap()
+                usage = trace.leader_usage
+                proc.returncode = trace.leader_exit
+                receipt["exit_code"] = proc.returncode
+            elif not reaped:
                 _, wait_status, usage = os.wait4(proc.pid, 0)
                 proc.returncode = os.waitstatus_to_exitcode(wait_status)
                 receipt["exit_code"] = proc.returncode
@@ -724,6 +1178,9 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
         raise _Failure("native_execution_failed") from None
     finally:
         receipt["wall_seconds"] = round(time.monotonic() - started, 6)
+        if trace is not None:
+            receipt["runtime_binding"] = trace.receipt()
+            trace.close()
         _private_json(stdout_path.with_name(stdout_path.name + ".receipt.json"), receipt)
     return receipt
 
@@ -737,12 +1194,15 @@ def _limits(profiles, kind, *, output=16777216, file_bytes=536870912):
 
 
 def _command(profiles, workspace, label, argv, deadline, kind="control",
-             stdout_path=None, output=16777216, file_bytes=536870912, pass_fds=(), index_view=None):
+             stdout_path=None, output=16777216, file_bytes=536870912, pass_fds=(), index_view=None,
+             runtime_guard=None):
     stdout_path = stdout_path or workspace / f"{label}.stdout"
     _run_native([str(x) for x in argv], cwd=workspace, deadline=deadline,
                 limits=_limits(profiles, kind, output=output, file_bytes=file_bytes),
                 stdout_path=stdout_path, stderr_path=workspace / f"{label}.stderr",
-                pass_fds=pass_fds, index_view=index_view)
+                pass_fds=pass_fds, index_view=index_view, runtime_guard=runtime_guard,
+                execution_role="DISCOVERY_ONLY" if label in ("bwa-libraries", "samtools-libraries")
+                else "SCIENTIFIC_EXECUTOR")
     return stdout_path
 
 
@@ -775,55 +1235,59 @@ def _sealed_copy(path, expected, deadline):
 
 def _cgroup_memory_headroom():
     """Read applicable unified-hierarchy limits; unexplained absence is a refusal."""
-    membership = Path("/proc/self/cgroup").read_text().splitlines()
-    _require(not any("memory" in line.split(":", 2)[1].split(",")
-                     for line in membership if not line.startswith("0::")), "resource_unavailable")
-    rows = [line.split(":", 2)[2] for line in membership if line.startswith("0::")]
-    _require(len(rows) == 1 and ".." not in Path(rows[0]).parts, "resource_unavailable")
-    mounts = []
-    for line in Path("/proc/self/mountinfo").read_text().splitlines():
-        left, right = line.split(" - ", 1)
-        if right.split()[0] == "cgroup2":
-            fields = left.split()
-            unescape = lambda text: re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), text)
-            mounts.append((Path(unescape(fields[3])), Path(unescape(fields[4]))))
-    _require(len(mounts) == 1, "resource_unavailable")
-    mount_root, top = mounts[0]
     try:
-        current = top / Path(rows[0]).relative_to(mount_root)
-    except ValueError:
-        raise _Failure("resource_unavailable") from None
-    ceilings = []
-    while True:
-        _require((current == top or top in current.parents) and current.is_dir(),
-                 "resource_unavailable")
-        # Successful enumeration and interface reads distinguish observed absence
-        # from inaccessible hierarchy state. No controller configuration is changed.
-        entries = set(os.listdir(current))
-        (current / "cgroup.controllers").read_text()
-        cap_path, used_path = current / "memory.max", current / "memory.current"
-        if "memory.max" in entries:
-            _require("memory.current" in entries, "resource_unavailable")
-            cap, used = cap_path.read_text().strip(), used_path.read_text().strip()
-            _require(used.isdigit() and (cap == "max" or cap.isdigit()), "resource_unavailable")
-            if cap != "max":
-                ceilings.append(int(cap) - int(used))
-        elif current == top:
-            # The kernel root has no memory.max/current. A subtree mount cannot
-            # use that exception: its actual inherited control must be readable.
-            _require(mount_root == Path("/") and "cgroup.type" not in entries
-                     and "memory.current" not in entries, "resource_unavailable")
-        else:
-            # A controller disabled for this parent's immediate children adds
-            # no child limit; applicable ancestor limits are still read below.
-            parent_controls = (current.parent / "cgroup.subtree_control").read_text().split()
-            _require("memory" not in parent_controls and "memory.current" not in entries
-                     and (current / "cgroup.type").read_text().strip() == "domain",
+        membership = Path("/proc/self/cgroup").read_text().splitlines()
+        _require(not any("memory" in line.split(":", 2)[1].split(",")
+                         for line in membership if not line.startswith("0::")), "resource_unavailable")
+        rows = [line.split(":", 2)[2] for line in membership if line.startswith("0::")]
+        _require(len(rows) == 1 and ".." not in Path(rows[0]).parts, "resource_unavailable")
+        mounts = []
+        for line in Path("/proc/self/mountinfo").read_text().splitlines():
+            left, right = line.split(" - ", 1)
+            if right.split()[0] == "cgroup2":
+                fields = left.split()
+                unescape = lambda text: re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), text)
+                mounts.append((Path(unescape(fields[3])), Path(unescape(fields[4]))))
+        _require(len(mounts) == 1, "resource_unavailable")
+        mount_root, top = mounts[0]
+        try:
+            current = top / Path(rows[0]).relative_to(mount_root)
+        except ValueError:
+            raise _Failure("resource_unavailable") from None
+        ceilings = []
+        while True:
+            _require((current == top or top in current.parents) and current.is_dir(),
                      "resource_unavailable")
-        if current == top:
-            break
-        current = current.parent
-    return ceilings
+            # Successful enumeration and interface reads distinguish observed absence
+            # from inaccessible hierarchy state. No controller configuration is changed.
+            entries = set(os.listdir(current))
+            (current / "cgroup.controllers").read_text()
+            cap_path, used_path = current / "memory.max", current / "memory.current"
+            if current == top:
+                # Namespace roots still expose the non-root interfaces. Only the
+                # genuine hierarchy root can prove that no ancestor is hidden.
+                _require(mount_root == Path("/")
+                         and not {"cgroup.type", "memory.max", "memory.current"} & entries,
+                         "resource_unavailable")
+            elif "memory.max" in entries:
+                _require("memory.current" in entries, "resource_unavailable")
+                cap, used = cap_path.read_text().strip(), used_path.read_text().strip()
+                _require(used.isdigit() and (cap == "max" or cap.isdigit()), "resource_unavailable")
+                if cap != "max":
+                    ceilings.append(int(cap) - int(used))
+            else:
+                # A controller disabled for this parent's immediate children adds
+                # no child limit; applicable ancestor limits are still read below.
+                parent_controls = (current.parent / "cgroup.subtree_control").read_text().split()
+                _require("memory" not in parent_controls and "memory.current" not in entries
+                         and (current / "cgroup.type").read_text().strip() == "domain",
+                         "resource_unavailable")
+            if current == top:
+                break
+            current = current.parent
+        return ceilings
+    except (OSError, ValueError, IndexError):
+        raise _Failure("resource_unavailable") from None
 
 
 def _capacity(workspace, profiles, *, index_view=None):
@@ -1033,11 +1497,13 @@ class _ObservedResources:
     index_prefix: Path
     executable_fds: tuple[int, int]
     index_view: _IndexView | None = None
+    runtime_guards: dict | None = None
 
     def close(self):
         if self.index_view is not None:
             self.index_view.close()
-        for fd in self.executable_fds:
+        runtime_fds = {guard.loader_fd for guard in (self.runtime_guards or {}).values()}
+        for fd in (*self.executable_fds, *runtime_fds):
             try:
                 os.close(fd)
             except OSError:
@@ -1082,7 +1548,7 @@ def _observe_resources(resources: AlignmentResources, workspace: Path, deadline:
                                                       deadline, "executor_identity_mismatch"),
                            "executor_identity_mismatch"))
         expected_libraries = {row["soname"]: row for row in executor["runtime_libraries"]}
-        found = {}
+        found, library_paths = {}, {}
         for name in ("bwa", "samtools"):
             fd = fds[0 if name == "bwa" else 1]
             output = _command(profiles, workspace, f"{name}-libraries",
@@ -1113,16 +1579,27 @@ def _observe_resources(resources: AlignmentResources, workspace: Path, deadline:
                 row = {"soname": soname, "size_bytes": observed["size_bytes"], "sha256": observed["sha256"]}
                 _require(soname not in found or found[soname] == row, "executor_identity_mismatch")
                 found[soname] = row
+                library_paths[soname] = resolved
                 identities.append((resolved, observed, "executor_identity_mismatch"))
             _require(sorted(names) == executor["runtime_library_sets"][name], "executor_identity_mismatch")
         libraries = [found[name] for name in sorted(found)]
         library_digest = _sha(_canonical(libraries))
         _require(libraries == executor["runtime_libraries"]
                  and library_digest == executor["runtime_libraries_sha256"], "executor_identity_mismatch")
+        loader_fd, _ = _sealed_copy(library_paths["ld-linux-x86-64.so.2"],
+                                    expected_libraries["ld-linux-x86-64.so.2"], deadline)
+        fds.append(loader_fd)
+        runtime_guards = {
+            name: _RuntimeGuard(loader_fd, fds[i], executor["executors"][name],
+                                tuple(expected_libraries[soname] for soname in executor["runtime_library_sets"][name]),
+                                library_digest)
+            for i, name in enumerate(("bwa", "samtools"))
+        }
         bwa_version = _command(profiles, workspace, "bwa-version", [f"/proc/self/fd/{fds[0]}", "version"],
-                               deadline, pass_fds=(fds[0],))
+                               deadline, pass_fds=(fds[0],), runtime_guard=runtime_guards["bwa"])
         sam_version = _command(profiles, workspace, "samtools-version",
-                               [f"/proc/self/fd/{fds[1]}", "--version"], deadline, pass_fds=(fds[1],))
+                               [f"/proc/self/fd/{fds[1]}", "--version"], deadline, pass_fds=(fds[1],),
+                               runtime_guard=runtime_guards["samtools"])
         _require(_read_bounded(bwa_version, 65536).decode("ascii").strip() == "2.2.1", "executor_identity_mismatch")
         version_text = _read_bounded(sam_version, 65536).decode("ascii")
         _require(re.search(r"^samtools 1\.25\s*$", version_text, re.M)
@@ -1174,7 +1651,7 @@ def _observe_resources(resources: AlignmentResources, workspace: Path, deadline:
             "runtime_libraries_sha256": library_digest,
         }
         return _ObservedResources(contigs, reference_binding, executor_binding,
-                                  tuple(identities), prefix, tuple(fds), index_view)
+                                  tuple(identities), prefix, tuple(fds[:2]), index_view, runtime_guards)
     except BaseException:
         if index_view is not None:
             index_view.close()
@@ -1197,7 +1674,8 @@ def _verify_resources(observed, deadline):
             actual = _verify_file_identity(path, expected["sha256"], expected["size_bytes"], deadline, code)
             _require(actual == expected, code)
     seals = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
-    for fd in observed.executable_fds:
+    runtime_fds = {guard.loader_fd for guard in (observed.runtime_guards or {}).values()}
+    for fd in (*observed.executable_fds, *runtime_fds):
         _require(fcntl.fcntl(fd, fcntl.F_GET_SEALS) & seals == seals, "executor_identity_mismatch")
 
 
@@ -2067,8 +2545,8 @@ def _validate_bai(path, contigs, blocks, spans, boundaries, no_coordinate, deadl
             for start, end, _, pos, width, flags, _ in placed:
                 _remaining(deadline)
                 matching = _containing_bins(pos, pos + width)
-                _require(any(a <= start and end <= b for bid, values in normal.items()
-                             if bid in matching for a, b in values), "index_validation_failed")
+                _require(any(a <= start and end <= b for bid in matching
+                             for a, b in normal.get(bid, ())), "index_validation_failed")
                 if not flags & 4:
                     last_window = (pos + width - 1) >> 14
                     _require(last_window < len(linear), "index_validation_failed")
@@ -2278,22 +2756,36 @@ def _workspace(resources):
         raise _Failure("resource_unavailable") from None
 
 
-def _save_terminal(workspace, result, started, *, replace=False):
-    """Private evidence is retained for both refusal and successful promotion."""
+def _save_terminal(workspace, result, started, *, replace=False, deadline=None, maximum=None):
+    """The final terminal digest seals success only after all acceptance checks."""
     _require(not replace or not result.is_valid, "promotion_failed")
-    if replace:
-        # Remove earlier success documents before any refusal write can fail.
-        for name in ("result.json", "terminal.json",
-                     "result.json.replacement", "terminal.json.replacement"):
-            (workspace / name).unlink(missing_ok=True)
-    _private_json(workspace / "result.json", result.to_dict())
-    _private_json(workspace / "terminal.json", {
+    if result.is_valid:
+        _require(deadline is not None and maximum is not None
+                 and not (workspace / "result.json").exists()
+                 and not (workspace / "terminal.json").exists(), "promotion_failed")
+        result_path, terminal_path = workspace / "result.pending", workspace / "terminal.pending"
+    else:
+        if replace:
+            # Remove the seal before replacing any canonical document.
+            for name in ("terminal.json", "result.json", "result.pending", "terminal.pending",
+                         "result.json.replacement", "terminal.json.replacement"):
+                (workspace / name).unlink(missing_ok=True)
+        result_path, terminal_path = workspace / "result.json", workspace / "terminal.json"
+    _private_json(result_path, result.to_dict())
+    _private_json(terminal_path, {
         "capability_id": CAPABILITY_ID,
         "status": result.to_dict()["canonical_status"],
         "wall_seconds": round(time.monotonic() - started, 6),
         "result_sha256": _sha(result._canonical_json),
         "artifact_ids": [artifact.artifact_id for artifact in result.artifacts],
     })
+    if result.is_valid:
+        _require(_owned_size(workspace) <= maximum, "resource_limit_exceeded")
+        _remaining(deadline)
+        os.rename(result_path, workspace / "result.json")
+        _remaining(deadline)
+        # No refusal-capable acceptance operation follows this commit point.
+        os.rename(terminal_path, workspace / "terminal.json")
 
 
 def align_paired_fastq(
@@ -2319,8 +2811,9 @@ def align_paired_fastq(
         profiles = _load_profiles()
         execution_json = _capture_json(execution_profile, 4096, "unsupported_execution_profile")
         _require(execution_json == _canonical(profiles["execution"]), "unsupported_execution_profile")
+        input_json = _capture_json(input_profile, 4096, "invalid_input_profile")
         workspace = _workspace(resources)
-        snapshot = _snapshot_inputs(r1, r2, input_profile, workspace, deadline)
+        snapshot = _snapshot_inputs(r1, r2, json.loads(input_json), workspace, deadline)
         read_group = _read_group(snapshot)
         observed = _observe_resources(resources, workspace, deadline, profiles)
         _verify_snapshot(snapshot, deadline)
@@ -2342,6 +2835,7 @@ def align_paired_fastq(
                 deadline, "alignment", stdout_path=native_sam, output=MAX_SAM_BYTES,
                 pass_fds=(bwa_fd, *snapshot.fds, *observed.index_view.fds),
                 index_view=observed.index_view,
+                runtime_guard=(observed.runtime_guards or {}).get("bwa"),
             )
         finally:
             observed.index_view.retire()
@@ -2353,6 +2847,7 @@ def align_paired_fastq(
             [samtools, *parameters["samtools_sort"], "-T", str(workspace / "sort-tmp"),
              "-o", str(bam_path), str(canonical_sam)], deadline, "sort",
             pass_fds=(samtools_fd,),
+            runtime_guard=(observed.runtime_guards or {}).get("samtools"),
         )
         _restore_sam_quality_sentinels(
             snapshot, contigs=observed.contigs, read_group=read_group,
@@ -2362,17 +2857,20 @@ def align_paired_fastq(
             profiles, workspace, "index",
             [samtools, *parameters["samtools_index"], str(bam_path), str(bai_path)],
             deadline, "decode", file_bytes=MAX_BAI_BYTES, pass_fds=(samtools_fd,),
+            runtime_guard=(observed.runtime_guards or {}).get("samtools"),
         )
         _command(
             profiles, workspace, "decode",
             [samtools, *parameters["samtools_view"], str(bam_path)], deadline, "decode",
             stdout_path=decoded_path, output=MAX_SAM_BYTES, pass_fds=(samtools_fd,),
+            runtime_guard=(observed.runtime_guards or {}).get("samtools"),
         )
         _command(
             profiles, workspace, "indexed",
             [samtools, *parameters["samtools_indexed_view"], str(bam_path), str(bai_path),
              *(name for name, _ in observed.contigs), "*"], deadline, "decode",
             stdout_path=indexed_path, output=MAX_SAM_BYTES, pass_fds=(samtools_fd,),
+            runtime_guard=(observed.runtime_guards or {}).get("samtools"),
         )
         bindings = {path: _bind_output(path, maximum, deadline) for path, maximum in (
             (native_sam, MAX_SAM_BYTES), (canonical_sam, MAX_SAM_BYTES),
@@ -2415,10 +2913,8 @@ def align_paired_fastq(
         result = _promote(bam_bytes, bai_bytes, accepted)
         _final_identity_readback(bindings, observed)
         _remaining(deadline)
-        _save_terminal(workspace, result, started)
-        _require(_owned_size(workspace) <= profiles["alignment"]["resource_budget"]["mutable_output_bytes"],
-                 "resource_limit_exceeded")
-        _remaining(deadline)
+        _save_terminal(workspace, result, started, deadline=deadline,
+                       maximum=profiles["alignment"]["resource_budget"]["mutable_output_bytes"])
         return result
     except _Failure as error:
         result = _refusal(error.code)
@@ -2433,11 +2929,17 @@ def align_paired_fastq(
             observed.close()
     if workspace is not None:
         try:
-            replace = (workspace / "result.json").exists() or (workspace / "terminal.json").exists()
+            replace = any((workspace / name).exists() for name in (
+                "result.json", "terminal.json", "result.pending", "terminal.pending"))
             _save_terminal(workspace, result, started, replace=replace)
-            if replace:
-                _private_json(workspace / "promotion-refusal.json", result.to_dict())
         except (OSError, _Failure):
             # Public refusal never becomes success because private storage failed.
             result = _refusal("promotion_failed")
+        else:
+            if replace:
+                try:
+                    _private_json(workspace / "promotion-refusal.json", result.to_dict())
+                except (OSError, _Failure):
+                    # Auxiliary logging cannot change a saved canonical refusal.
+                    pass
     return result

@@ -207,7 +207,7 @@
               "const": "bwa-mem2-2.3-sse41-samtools-1.25-v1"
             },
             "profile_sha256": {
-              "const": "a763f3789f664a9b678adc14365b30fb2c7ba588a621c7d9cfe2002b4c9ebdbb"
+              "const": "a18cb06129d977ede7a505d8ecf95f457ed4d6527c64a2f099c79434c2407605"
             },
             "runtime_libraries_sha256": {
               "const": "02e03638156a3107982f4efc5fd66b4ce7fdd5cd82a4ccb990e4a980c2932849"
@@ -341,7 +341,7 @@
               "const": "grch38-p14-ncbi-refseq-full-alignment-v1"
             },
             "profile_sha256": {
-              "const": "18cdfc62cf6d55bc0097e1a31a2429683009d57ba4981b74d0f7a4dfdcb425dd"
+              "const": "5f3a6f48f5645a9780d2ba3cfaa6a90c4b5f01d555b4a6b89a8567cbf143ba01"
             }
           },
           "required": [
