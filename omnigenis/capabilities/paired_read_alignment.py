@@ -71,7 +71,7 @@ PROFILE_FILES = {
             "96dfd057e19dbeb4480b705667ee047cd6cfe7b1b349159d67929c46c25d9d0e"),
 }
 SCHEMA_PATH = "schemas/paired-read-alignment-result.v1.schema.json"
-SCHEMA_SHA256 = "16761b0c945e64f40ae0efe988685460563ba7539e19e68e1a522ddc740b7622"
+SCHEMA_SHA256 = "02a8f3eba4a17ed33d44bca8f1cb9e202f2aedd3620dd1446e472e02993d3b39"
 ARTIFACT_SCHEMA_SHA256 = "cbb32abed32b25392cc349f72cc9983d1e240b855c134c7f0dbaf3597db39d6a"
 _EXECUTION = {"schema_version": "1.0.0", "execution_profile_id": EXECUTION_PROFILE_ID,
               "executor_id": "omnigenis.local-paired-alignment", "executor_version": "1.0.0",
@@ -598,11 +598,14 @@ def _group_usage(pgid):
         if not name.isdigit():
             continue
         try:
-            fields = Path(f"/proc/{name}/stat").read_text().rsplit(")", 1)[1].split()
+            pid = int(name)
+            if os.getpgid(pid) != pgid:
+                continue
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
             if int(fields[2]) != pgid:
                 continue
-            members.append(int(name))
-            rss += _rss(int(name))
+            members.append(pid)
+            rss += _rss(pid)
             cpu += (int(fields[11]) + int(fields[12])) / ticks
         except (FileNotFoundError, ProcessLookupError):
             continue
@@ -1240,6 +1243,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
         _remaining(deadline)
         if trace is not None:
             trace.finish()
+        _remaining(min(deadline, started + wall))
         receipt["status"] = "PASS"
     except BaseException as error:
         if proc is not None:
@@ -2587,12 +2591,22 @@ class _Accounting:
         return c
 
 
+def _bai_record_covered(bins, item):
+    """Check one record using only its candidate bins."""
+    start, end, _, pos, width, _, _ = item
+    matching = _containing_bins(pos, pos + width)
+    return any(a <= start and end <= b for bid in matching
+               for a, b in bins.get(bid, ()))
+
+
 def _validate_bai(path, contigs, blocks, spans, boundaries, no_coordinate, deadline):
     raw = _read_bounded(path, MAX_BAI_BYTES, "index_validation_failed")
     reader = _BinaryReader(raw)
     _require(reader.take(4) == b"BAI\x01" and reader.u32() == len(contigs), "index_validation_failed")
     by_ref = defaultdict(list)
+    span_starts, span_ends = {}, {}
     for item in spans:
+        span_starts[item[0]], span_ends[item[1]] = item, item
         if item[2] >= 0:
             by_ref[item[2]].append(item)
 
@@ -2623,12 +2637,24 @@ def _validate_bai(path, contigs, blocks, spans, boundaries, no_coordinate, deadl
                     begin, end = reader.u64(), reader.u64()
                     a, b = virtual(begin), virtual(end)
                     _require(begin < end and a < b, "index_validation_failed")
+                    first_record, last_record = span_starts.get(a), span_ends.get(b)
+                    _require(first_record is not None and last_record is not None
+                             and first_record[2] == last_record[2] == rid
+                             and bid in _containing_bins(first_record[3], first_record[3] + first_record[4])
+                             and bid in _containing_bins(last_record[3], last_record[3] + last_record[4]),
+                             "index_validation_failed")
                     chunks.append((a, b))
                 _require(chunks == sorted(chunks), "index_validation_failed")
                 normal[bid] = chunks
         count = reader.u32()
         _require(count <= 2**17 and count <= (length + 16383) // 16384, "index_validation_failed")
         linear = [reader.u64() for _ in range(count)]
+        # Match the pinned BAI loader: preserve leading zeros and fill later gaps
+        # from the right, leaving trailing zeros without a later offset unchanged.
+        first_nonzero = next((i for i, value in enumerate(linear) if value), len(linear))
+        for window in range(len(linear) - 1, first_nonzero, -1):
+            if linear[window - 1] == 0:
+                linear[window - 1] = linear[window]
         linear_positions = [virtual(value) if value else None for value in linear]
         nonzero = [value for value in linear_positions if value is not None]
         _require(nonzero == sorted(nonzero), "index_validation_failed")
@@ -2643,11 +2669,10 @@ def _validate_bai(path, contigs, blocks, spans, boundaries, no_coordinate, deadl
             _require(metadata[:2] == (first, last)
                      and metadata[:2] == (min(x[0] for x in chunks), max(x[1] for x in chunks))
                      and all(first <= x <= last for x in nonzero), "index_validation_failed")
-            for start, end, _, pos, width, flags, _ in placed:
+            for item in placed:
+                start, end, _, pos, width, flags, _ = item
                 _remaining(deadline)
-                matching = _containing_bins(pos, pos + width)
-                _require(any(a <= start and end <= b for bid in matching
-                             for a, b in normal.get(bid, ())), "index_validation_failed")
+                _require(_bai_record_covered(normal, item), "index_validation_failed")
                 if not flags & 4:
                     last_window = (pos + width - 1) >> 14
                     _require(last_window < len(linear), "index_validation_failed")
@@ -2939,7 +2964,10 @@ def align_paired_fastq(
                 runtime_guard=(observed.runtime_guards or {}).get("bwa"),
             )
             bindings = {native_sam: _bind_output(native_sam, MAX_SAM_BYTES, deadline)}
-        finally:
+        except BaseException:
+            observed.index_view.close()
+            raise
+        else:
             observed.index_view.retire()
         _verify_snapshot(snapshot, deadline)
         bindings[canonical_sam] = _normalize_sam_header(

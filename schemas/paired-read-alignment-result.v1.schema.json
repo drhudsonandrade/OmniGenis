@@ -18,11 +18,11 @@
               "const": true
             },
             "pairs": {
-              "minimum": 0,
+              "minimum": 1,
               "type": "integer"
             },
             "primary": {
-              "minimum": 0,
+              "minimum": 2,
               "type": "integer"
             },
             "primary_mapped": {

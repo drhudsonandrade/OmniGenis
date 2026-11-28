@@ -6,6 +6,7 @@ The physical encoders below follow the pinned SAM/BAM specification independentl
 of the capability implementation.
 """
 from collections import Counter
+from collections.abc import Mapping
 from contextlib import ExitStack
 import copy
 from dataclasses import fields, FrozenInstanceError
@@ -1378,6 +1379,60 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                          lambda: self.validate(snapshot, absent_paths))
 
     def test_t14a_owned_child_memory_exhaustion_refuses(self):
+        # Resource sampling reads usage only after establishing group ownership.
+        owned_pid, unrelated_pid, vanished_pid, pgid = 41001, 41002, 41003, 41000
+        fields = ["S"] + ["0"] * 12
+        fields[1], fields[2], fields[11], fields[12] = "1", str(pgid), "20", "30"
+        owned_stat = f"{owned_pid} (unit child) " + " ".join(fields)
+        for mode in ("unrelated_unreadable", "owned_stat_unreadable",
+                     "owned_rss_unreadable", "disappeared"):
+            with self.subTest(process_observation=mode):
+                reads, rss_queries, ownership_queries = [], [], []
+
+                def group_of(pid):
+                    ownership_queries.append(pid)
+                    if pid == vanished_pid:
+                        raise ProcessLookupError("Constructed disappeared process")
+                    self.assertIn(pid, (owned_pid, unrelated_pid))
+                    return pgid if pid == owned_pid else pgid + 1
+
+                def process_stat(path, *args, **kwargs):
+                    reads.append(str(path))
+                    if str(path) == f"/proc/{unrelated_pid}/stat":
+                        raise PermissionError("Constructed unrelated unreadable process")
+                    self.assertEqual(str(path), f"/proc/{owned_pid}/stat")
+                    if mode == "owned_stat_unreadable":
+                        raise PermissionError("Constructed owned stat refusal")
+                    if mode == "disappeared":
+                        raise FileNotFoundError("Constructed owned process disappearance")
+                    return owned_stat
+
+                def process_rss(pid):
+                    rss_queries.append(pid)
+                    self.assertEqual(pid, owned_pid)
+                    if mode == "owned_rss_unreadable":
+                        raise PermissionError("Constructed owned RSS refusal")
+                    return 4096
+
+                names = ([str(unrelated_pid), str(vanished_pid), str(owned_pid), "self"]
+                         if mode == "unrelated_unreadable" else [str(owned_pid)])
+                with patch.object(self.api.os, "listdir", return_value=names), \
+                        patch.object(self.api.os, "getpgid", side_effect=group_of), \
+                        patch.object(self.api.os, "sysconf", return_value=100), \
+                        patch.object(Path, "read_text", new=process_stat), \
+                        patch.object(self.api, "_rss", side_effect=process_rss):
+                    if mode.startswith("owned_"):
+                        with self.assertRaises(PermissionError):
+                            self.api._group_usage(pgid)
+                    else:
+                        observed = self.api._group_usage(pgid)
+                        self.assertEqual(observed, (0, 0.0, []) if mode == "disappeared"
+                                         else (4096, 0.5, [owned_pid]))
+                self.assertEqual(reads, [f"/proc/{owned_pid}/stat"])
+                self.assertIn(owned_pid, ownership_queries)
+                self.assertEqual(rss_queries, [] if mode in ("owned_stat_unreadable", "disappeared")
+                                 else [owned_pid])
+
         command = "import time;data=bytearray(96*1024*1024);print(len(data),flush=True);time.sleep(8)"
         self.failure("resource_limit_exceeded",
                      lambda: self.run_small(command, self.small_limits(rss=64 * 1024**2, wall=5)))
@@ -1514,8 +1569,104 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
             self.assertEqual(terminal["result_sha256"], digest(refused._canonical_json))
             self.assertEqual(terminal["artifact_ids"], [])
 
+        # A failed index retirement cannot replace an active command failure
+        # or cancellation. Retirement remains mandatory after command success.
+        for error in (self.api._Failure("deadline_exceeded"), KeyboardInterrupt(),
+                      SystemExit(9), None):
+            with self.subTest(index_retirement_after="success" if error is None else type(error).__name__):
+                observed_rows, command_labels, retirement_attempts = [], [], []
+
+                def retirement_resources(resources, workspace, deadline, profiles):
+                    prefix = workspace / "retirement-index"
+                    expected = {}
+                    for suffix in self.api.INDEX_SUFFIXES:
+                        data = b"constructed-index-member:" + suffix.encode("ascii")
+                        member = Path(str(prefix) + suffix)
+                        member.write_bytes(data)
+                        member.chmod(0o400)
+                        expected[suffix] = {"sha256": digest(data), "size_bytes": len(data)}
+                    view = self.api._bind_index_view(prefix, workspace, expected, deadline)
+                    executors = (os.memfd_create("unit-retirement-bwa"),
+                                 os.memfd_create("unit-retirement-samtools"))
+                    observed_rows.append((workspace, view, (*view.fds, view.parent_fd, *executors)))
+                    return self.api._ObservedResources(CONTIGS, {}, {}, (), prefix, executors, view)
+
+                def retirement_command(profiles, workspace, label, argv, deadline,
+                                       kind="control", stdout_path=None, **kwargs):
+                    command_labels.append(label)
+                    self.assertEqual(label, "alignment")
+                    if error is not None:
+                        raise error
+                    stdout_path.write_bytes(header(coordinate=False))
+                    return stdout_path
+
+                def deny_retirement(view):
+                    retirement_attempts.append(view)
+                    raise OSError("Constructed index retirement failure")
+
+                with ExitStack() as stack:
+                    stack.enter_context(patch.object(self.api, "_observe_resources",
+                                                     side_effect=retirement_resources))
+                    stack.enter_context(patch.object(self.api, "_command",
+                                                     side_effect=retirement_command))
+                    stack.enter_context(patch.object(self.api._IndexView, "retire",
+                                                     new=deny_retirement))
+                    stack.enter_context(patch.object(self.api, "_run_native",
+                                                     side_effect=AssertionError("No native unit execution")))
+                    normalization = stack.enter_context(patch.object(
+                        self.api, "_normalize_sam_header",
+                        side_effect=AssertionError("Retirement failure cannot reach normalization")))
+                    promotion = stack.enter_context(patch.object(
+                        self.api, "_promote",
+                        side_effect=AssertionError("Retirement failure cannot promote")))
+                    if isinstance(error, (KeyboardInterrupt, SystemExit)):
+                        with self.assertRaises(type(error)) as caught:
+                            self.api.align_paired_fastq(
+                                r1, r2, bound_profile(r1, r2), execution_profile=execution_profile(),
+                                resources=self.unused_resources())
+                        self.assertIs(caught.exception, error)
+                    else:
+                        refused = self.api.align_paired_fastq(
+                            r1, r2, bound_profile(r1, r2), execution_profile=execution_profile(),
+                            resources=self.unused_resources())
+                        self.assertFalse(refused.is_valid)
+                        self.assertEqual(refused.artifacts, ())
+                        diagnostic = "malformed_output" if error is None else "deadline_exceeded"
+                        self.assertEqual(refused.to_dict()["canonical_payload"]["diagnostics"],
+                                         [{"code": diagnostic}])
+                        workspace = observed_rows[0][0]
+                        self.assertEqual(json.loads((workspace / "result.json").read_text()),
+                                         refused.to_dict())
+                        self.assertEqual(json.loads((workspace / "terminal.json").read_text())["artifact_ids"], [])
+                normalization.assert_not_called()
+                promotion.assert_not_called()
+                self.assertEqual(command_labels, ["alignment"])
+                self.assertEqual(len(observed_rows), 1)
+                self.assertTrue(retirement_attempts)
+                self.assertTrue(observed_rows[0][1].closed)
+                for fd in observed_rows[0][2]:
+                    with self.assertRaises(OSError):
+                        os.fstat(fd)
+                view = observed_rows[0][1]
+                view.directory.chmod(0o700)
+                self.assertEqual({path.name for path in view.directory.iterdir()},
+                                 set(view.link_identities))
+                for name in view.link_identities:
+                    link = view.directory / name
+                    self.assertTrue(link.is_symlink())
+                    link.unlink()
+                view.directory.rmdir()
+
+        original_launch = self.api.subprocess.Popen
+        launched_pids = []
+
+        def capture_launch(*args, **kwargs):
+            proc = original_launch(*args, **kwargs)
+            launched_pids.append(proc.pid)
+            return proc
+
         command = ("import os,signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);"
-                   "print(os.getpid(),flush=True);os.write(1,b'x'*(512*1024));time.sleep(30)")
+                   "os.write(1,b'x'*(512*1024));time.sleep(30)")
         samples = []
         original_group_usage = self.api._group_usage
 
@@ -1534,7 +1685,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         started = time.monotonic()
         caller = threading.Thread(target=run_in_calling_thread, daemon=True)
         with patch.object(self.api, "_group_usage", side_effect=record_group_usage), \
-                patch.object(self.api.subprocess, "Popen", wraps=self.api.subprocess.Popen) as launches:
+                patch.object(self.api.subprocess, "Popen", side_effect=capture_launch) as launches:
             caller.start()
             caller.join(8)
         self.assertFalse(caller.is_alive())
@@ -1548,7 +1699,8 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         # Reaping forces the final sample; pipe reads cannot force earlier ones.
         for before, after in zip(samples, samples[1:-1]):
             self.assertGreaterEqual(after - before, 0.020)
-        pid = int((self.work / "child.stdout").read_text().splitlines()[0])
+        self.assertEqual(len(launched_pids), 1)
+        pid = launched_pids[0]
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
 
@@ -1556,9 +1708,9 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         # requested command, including when launch originates from a thread.
         bootstrap_work = self.work / "bootstrap-deadline"
         bootstrap_work.mkdir()
-        delayed = ("import os,time\nprint(os.getpid(),flush=True)\ntime.sleep(30)\n"
-                   + self.api._NATIVE_BOOTSTRAP)
+        delayed = "import time\ntime.sleep(30)\n" + self.api._NATIVE_BOOTSTRAP
         failures.clear()
+        launched_pids.clear()
 
         def run_delayed_bootstrap():
             try:
@@ -1570,14 +1722,18 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 failures.append(error)
 
         caller = threading.Thread(target=run_delayed_bootstrap, daemon=True)
-        with patch.object(self.api, "_NATIVE_BOOTSTRAP", delayed):
+        with patch.object(self.api, "_NATIVE_BOOTSTRAP", delayed), \
+                patch.object(self.api.subprocess, "Popen", side_effect=capture_launch) as startup_launches:
             caller.start()
             caller.join(8)
         self.assertFalse(caller.is_alive())
         self.assertEqual(len(failures), 1)
         self.assertIsInstance(failures[0], self.api._Failure)
         self.assertEqual(failures[0].code, "deadline_exceeded")
-        startup_pid = int((bootstrap_work / "startup.stdout").read_text().strip())
+        self.assertEqual(startup_launches.call_count, 1)
+        self.assertEqual(len(launched_pids), 1)
+        self.assertEqual((bootstrap_work / "startup.stdout").read_bytes(), b"")
+        startup_pid = launched_pids[0]
         with self.assertRaises(ProcessLookupError):
             os.kill(startup_pid, 0)
         startup_receipt = json.loads((bootstrap_work / "startup.stdout.receipt.json").read_text())
@@ -1628,6 +1784,55 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         self.assertEqual(refusal["runtime_binding"]["status"], "FAIL")
         self.assertFalse(refusal["runtime_binding"]["complete"])
         self.assertEqual(refusal["runtime_binding"]["remaining_tracees"], 0)
+
+        # Final image verification is part of the command's effective deadline.
+        # The clock changes only after the real verifier has completed.
+        original_finish = self.api._RuntimeTrace.finish
+        original_monotonic = time.monotonic
+        for mode, command_wall, shared_wall, advance in (
+                ("command_deadline", 5, 30, 6.0),
+                ("shared_deadline", 60, 30, 31.0),
+                ("within_budget", 5, 30, 0.0)):
+            with self.subTest(final_runtime_verification=mode):
+                work = self.work / ("post-verification-" + mode)
+                work.mkdir()
+                clock_offset, completed = [0.0], []
+                child_pids.clear()
+
+                def finish_then_advance(trace):
+                    original_finish(trace)
+                    completed.append(trace)
+                    clock_offset[0] = advance
+
+                def controlled_monotonic():
+                    return original_monotonic() + clock_offset[0]
+
+                shared_deadline = original_monotonic() + shared_wall
+                with patch.object(self.api._RuntimeTrace, "finish", new=finish_then_advance), \
+                        patch.object(self.api.time, "monotonic", side_effect=controlled_monotonic), \
+                        patch.object(self.api.subprocess, "Popen", side_effect=capture_child):
+                    def run_verified():
+                        return self.api._run_native(
+                            [f"/proc/self/fd/{guard.executable_fd}"], cwd=work,
+                            deadline=shared_deadline, limits=self.small_limits(wall=command_wall),
+                            stdout_path=work / "command.stdout", stderr_path=work / "command.stderr",
+                            runtime_guard=guard, execution_role="SCIENTIFIC_EXECUTOR")
+
+                    if mode == "within_budget":
+                        receipt = run_verified()
+                        self.assertEqual(receipt["status"], "PASS")
+                    else:
+                        self.failure("deadline_exceeded", run_verified)
+                self.assertEqual(len(completed), 1)
+                self.assertEqual(len(child_pids), 1)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child_pids[0], 0)
+                saved = json.loads((work / "command.stdout.receipt.json").read_text())
+                self.assertEqual(saved["status"], "PASS" if mode == "within_budget" else "FAIL")
+                self.assertTrue(saved["runtime_binding"]["complete"])
+                self.assertEqual(saved["runtime_binding"]["remaining_tracees"], 0)
+                if mode != "within_budget":
+                    self.assertEqual(saved["diagnostic"], "deadline_exceeded")
 
         # The complete startup image set is required before any clone.
         # These controls construct the clone boundary; they do not claim
@@ -1734,43 +1939,167 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         paths["indexed_path"].write_bytes(b"".join(lines[:first_record] + lines[first_record + 1:]))
         self.failure("index_validation_failed", lambda: self.validate(snapshot, paths))
 
+        def index_sections(raw):
+            self.assertEqual(raw[:8], b"BAI\x01" + struct.pack("<I", 1))
+            offset, bins = 12, {}
+            for _ in range(struct.unpack_from("<I", raw, 8)[0]):
+                bid, count = struct.unpack_from("<II", raw, offset)
+                bins[bid] = (offset, count)
+                offset += 8 + 16 * count
+            count = struct.unpack_from("<I", raw, offset)[0]
+            linear_start = offset + 4
+            linear = list(struct.unpack_from("<" + "Q" * count, raw, linear_start))
+            return bins, linear_start, linear
+
+        # A redundant chunk must not disguise a false genomic-bin assignment.
+        one_r1, one_r2 = make_pair_at([600])
+        one_snapshot = self.snapshot(one_r1, one_r2)
+        one_paths, _ = self.vectors(record_vectors(one_r1, one_r2, [600]))
+        one_bai = one_paths["bai_path"].read_bytes()
+        bins, _, _ = index_sections(one_bai)
+        self.assertEqual(set(bins), {4681, 37450})
+        leaf_offset, chunk_count = bins[4681]
+        self.assertGreater(chunk_count, 0)
+        first_chunk = one_bai[leaf_offset + 8:leaf_offset + 24]
+        wrong_assignment = (one_bai[:8]
+                            + struct.pack("<I", len(bins) + 1)
+                            + struct.pack("<II", 4682, 1) + first_chunk
+                            + one_bai[12:])
+        with self.subTest(bin_assignment="redundant_wrong_bin"):
+            one_paths["bai_path"].write_bytes(wrong_assignment)
+            try:
+                self.failure("index_validation_failed",
+                             lambda: self.validate(one_snapshot, one_paths))
+            finally:
+                one_paths["bai_path"].write_bytes(one_bai)
+        with self.subTest(bin_assignment="allowed_ancestor"):
+            promoted = bytearray(one_bai)
+            struct.pack_into("<I", promoted, leaf_offset, 585)
+            one_paths["bai_path"].write_bytes(promoted)
+            try:
+                self.assertEqual(self.validate(one_snapshot, one_paths)["primary"], 2)
+            finally:
+                one_paths["bai_path"].write_bytes(one_bai)
+
+        # A zero interior linear offset is loaded from the next nonzero entry.
+        occupied_starts = [600, 17000, 33000]
+        occupied_r1, occupied_r2 = make_pair_at(occupied_starts)
+        occupied_snapshot = self.snapshot(occupied_r1, occupied_r2)
+        occupied_paths, _ = self.vectors(record_vectors(occupied_r1, occupied_r2, occupied_starts))
+        occupied_bai = occupied_paths["bai_path"].read_bytes()
+        _, linear_start, linear = index_sections(occupied_bai)
+        self.assertEqual(len(linear), 3)
+        self.assertTrue(0 < linear[0] < linear[1] < linear[2])
+        with self.subTest(linear_offsets="occupied_interior_zero"):
+            missing = bytearray(occupied_bai)
+            struct.pack_into("<Q", missing, linear_start + 8, 0)
+            occupied_paths["bai_path"].write_bytes(missing)
+            try:
+                self.failure("index_validation_failed",
+                             lambda: self.validate(occupied_snapshot, occupied_paths))
+            finally:
+                occupied_paths["bai_path"].write_bytes(occupied_bai)
+
+        # Leading zero and empty interior windows remain admissible.
+        sparse_starts = [17000, 49500]
+        sparse_r1, sparse_r2 = make_pair_at(sparse_starts)
+        sparse_snapshot = self.snapshot(sparse_r1, sparse_r2)
+        sparse_paths, _ = self.vectors(record_vectors(sparse_r1, sparse_r2, sparse_starts))
+        _, _, sparse_linear = index_sections(sparse_paths["bai_path"].read_bytes())
+        self.assertEqual(len(sparse_linear), 4)
+        self.assertEqual((sparse_linear[0], sparse_linear[2]), (0, 0))
+        self.assertTrue(0 < sparse_linear[1] < sparse_linear[3])
+        with self.subTest(linear_offsets="safe_sparse_windows"):
+            self.assertEqual(self.validate(sparse_snapshot, sparse_paths)["primary"], 4)
+
         # A chunk in an intersecting leaf is insufficient for a record spanning
         # both sides of that leaf: a narrow query on the other side would miss it.
         cross_r1, cross_r2 = make_pair_at([16300])
         crossing = self.snapshot(cross_r1, cross_r2)
         crossing_paths, _ = self.vectors(record_vectors(cross_r1, cross_r2, [16300]))
         self.assertEqual(self.validate(crossing, crossing_paths)["primary"], 2)
-        # Count candidate membership work, not elapsed time. Unrelated bins
-        # cannot turn each record query into a full index-map scan.
         sparse_bai = crossing_paths["bai_path"].read_bytes()
-        count = struct.unpack_from("<I", sparse_bai, 8)[0]
-        unrelated = b"".join(struct.pack("<II", bid, 0) for bid in range(1000, 1064))
-        crowded_bai = sparse_bai[:8] + struct.pack("<I", count + 64) + unrelated + sparse_bai[12:]
-        crossing_paths["bai_path"].write_bytes(crowded_bai)
-        queries = []
-        original_candidates = self.api._containing_bins
-
-        class CountedCandidates(set):
-            def __contains__(self, value):
-                self.membership_checks += 1
-                return super().__contains__(value)
-
-        def counted_candidates(begin, end):
-            values = CountedCandidates(original_candidates(begin, end))
-            values.membership_checks = 0
-            queries.append(values)
-            return values
-
-        with patch.object(self.api, "_containing_bins", side_effect=counted_candidates):
-            self.assertEqual(self.validate(crossing, crossing_paths)["primary"], 2)
-        self.assertTrue(queries)
-        self.assertLessEqual(sum(values.membership_checks for values in queries), 6 * len(queries))
-        crossing_paths["bai_path"].write_bytes(sparse_bai)
         wrong_leaf = bytearray(sparse_bai)
         self.assertEqual(struct.unpack_from("<I", wrong_leaf, 12)[0], 585)
         struct.pack_into("<I", wrong_leaf, 12, 4681)
         crossing_paths["bai_path"].write_bytes(wrong_leaf)
-        self.failure("index_validation_failed", lambda: self.validate(crossing, crossing_paths))
+        try:
+            self.failure("index_validation_failed", lambda: self.validate(crossing, crossing_paths))
+        finally:
+            crossing_paths["bai_path"].write_bytes(sparse_bai)
+
+        # Count access to the actual parsed map at the per-record boundary.
+        # The required once-per-index parsing and metadata scan is outside it.
+        count = struct.unpack_from("<I", sparse_bai, 8)[0]
+        unrelated = b"".join(struct.pack("<II", bid, 0) for bid in range(1000, 1064))
+        crowded_bai = sparse_bai[:8] + struct.pack("<I", count + 64) + unrelated + sparse_bai[12:]
+        crossing_paths["bai_path"].write_bytes(crowded_bai)
+        record_covered = self.api._bai_record_covered
+
+        class CountedBins(Mapping):
+            def __init__(self, values):
+                self.values_by_bin = values
+                self.iterated = []
+                self.lookups = []
+
+            def __len__(self):
+                return len(self.values_by_bin)
+
+            def __iter__(self):
+                for bid in self.values_by_bin:
+                    self.iterated.append(bid)
+                    yield bid
+
+            def __getitem__(self, bid):
+                self.lookups.append(bid)
+                return self.values_by_bin[bid]
+
+            def get(self, bid, default=None):
+                self.lookups.append(bid)
+                return self.values_by_bin.get(bid, default)
+
+        observed_maps = []
+
+        def counted_coverage(bins, item):
+            observed = CountedBins(bins)
+            observed_maps.append((observed, item))
+            return record_covered(observed, item)
+
+        def require_candidate_access(rows):
+            self.assertEqual(len(rows), 2)
+            for observed, item in rows:
+                expected = {reg2bin(item[3], item[3] + item[4])}
+                bid = next(iter(expected))
+                while bid:
+                    bid = (bid - 1) >> 3
+                    expected.add(bid)
+                self.assertEqual(observed.iterated, [])
+                self.assertGreater(len(observed.lookups), 0)
+                self.assertLessEqual(len(observed.lookups), 6)
+                self.assertLessEqual(set(observed.lookups), expected)
+
+        with patch.object(self.api, "_bai_record_covered", side_effect=counted_coverage):
+            self.assertEqual(self.validate(crossing, crossing_paths)["primary"], 2)
+        require_candidate_access(observed_maps)
+
+        # A full-map intersection can return the right answer while doing
+        # excessive work. This controlled alternative must be detected.
+        scanned_maps = []
+
+        def scanned_coverage(bins, item):
+            observed = CountedBins(bins)
+            scanned_maps.append((observed, item))
+            candidates = self.api._containing_bins(item[3], item[3] + item[4])
+            matching = set(observed).intersection(candidates)
+            return any(begin <= item[0] and item[1] <= end
+                       for bid in matching for begin, end in observed.get(bid, ()))
+
+        with patch.object(self.api, "_bai_record_covered", side_effect=scanned_coverage):
+            self.assertEqual(self.validate(crossing, crossing_paths)["primary"], 2)
+        self.assertTrue(all(len(observed.iterated) >= 64 for observed, _ in scanned_maps))
+        with self.assertRaises(AssertionError):
+            require_candidate_access(scanned_maps)
+        crossing_paths["bai_path"].write_bytes(sparse_bai)
 
     def test_t16_atomic_schema_refusal_determinism_and_invariance(self):
         r1, r2 = fixture_pair()
@@ -1809,6 +2138,12 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 invalid_digest["canonical_payload"]["accepted_alignment"][binding][field] = "0" * 64
                 self.failure("output_schema_failed",
                              lambda value=invalid_digest: self.api._validate_export(value))
+        for field in ("pairs", "primary"):
+            with self.subTest(empty_accounting=field):
+                invalid_export = first.to_dict()
+                invalid_export["canonical_payload"]["accepted_alignment"]["accounting"][field] = 0
+                self.failure("output_schema_failed",
+                             lambda value=invalid_export: self.api._validate_export(value))
         self.api._validate_export(self.api._refusal("promotion_failed").to_dict())
         wrong_parent = copy.deepcopy(accepted)
         wrong_parent["bai_artifact"]["parent_artifact_ids"] = ["bam:sha256:" + "0" * 64]
