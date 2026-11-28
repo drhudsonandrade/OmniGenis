@@ -162,26 +162,38 @@
                   "minItems": 6,
                   "prefixItems": [
                     {
+                      "maxLength": 80,
+                      "minLength": 80,
                       "pattern": "^fastq-r1:sha256:[0-9a-f]{64}$",
                       "type": "string"
                     },
                     {
+                      "maxLength": 80,
+                      "minLength": 80,
                       "pattern": "^fastq-r2:sha256:[0-9a-f]{64}$",
                       "type": "string"
                     },
                     {
+                      "maxLength": 85,
+                      "minLength": 85,
                       "pattern": "^input-profile:sha256:[0-9a-f]{64}$",
                       "type": "string"
                     },
                     {
+                      "maxLength": 82,
+                      "minLength": 82,
                       "pattern": "^parameters:sha256:[0-9a-f]{64}$",
                       "type": "string"
                     },
                     {
+                      "maxLength": 89,
+                      "minLength": 89,
                       "pattern": "^reference-binding:sha256:[0-9a-f]{64}$",
                       "type": "string"
                     },
                     {
+                      "maxLength": 88,
+                      "minLength": 88,
                       "pattern": "^executor-binding:sha256:[0-9a-f]{64}$",
                       "type": "string"
                     }

@@ -263,11 +263,11 @@ def encode_bam_and_bai(records, contigs=CONTIGS, read_group=RG):
             else:
                 mapped += 1
                 end = reference_end(row)
-                for window in range(row["pos"] >> 14, ((max(row["pos"] + 1, end) - 1) >> 14) + 1):
-                    while len(linear) <= window:
-                        linear.append(0)
-                    if not linear[window] or offsets[0] < linear[window]:
-                        linear[window] = offsets[0]
+            for window in range(row["pos"] >> 14, ((max(row["pos"] + 1, end) - 1) >> 14) + 1):
+                while len(linear) <= window:
+                    linear.append(0)
+                if not linear[window] or offsets[0] < linear[window]:
+                    linear[window] = offsets[0]
             bins.setdefault(reg2bin(row["pos"], end), []).append(offsets)
         if ref_offsets:
             bins[37450] = [(ref_offsets[0][0], ref_offsets[-1][1]), (mapped, placed_unmapped)]
@@ -1257,13 +1257,17 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         # Missing values for a different source quality must never be substituted.
         plus_one, plus_two = one.replace(b"\n*\n", b"\n+\n"), two.replace(b"\n*\n", b"\n+\n")
         plus_snapshot = self.snapshot(plus_one, plus_two)
-        untouched = converted_paths["bam_path"].read_bytes()
+        non_phred_paths, _ = self.vectors(missing_records)
+        untouched = non_phred_paths["bam_path"].read_bytes()
+        self.assertNotEqual(gzip.decompress(untouched),
+                            gzip.decompress(converted_paths["bam_path"].read_bytes()))
         self.failure("primary_accounting_mismatch", lambda: self.api._restore_sam_quality_sentinels(
             plus_snapshot, contigs=CONTIGS, read_group=RG,
-            sam_path=converted_paths["sam_path"], bam_path=converted_paths["bam_path"],
+            sam_path=non_phred_paths["sam_path"], bam_path=non_phred_paths["bam_path"],
             deadline=time.monotonic() + 30,
         ))
-        self.assertEqual(converted_paths["bam_path"].read_bytes(), untouched)
+        self.assertEqual(non_phred_paths["bam_path"].read_bytes(), untouched)
+        self.assertFalse((non_phred_paths["bam_path"].parent / "alignment-quality.tmp.bam").exists())
         # An unexpected BAM value is not covered by native-SAM occurrence proof.
         tampered = copy.deepcopy(missing_records)
         tampered[0]["seq"] = b"C" if tampered[0]["seq"] != b"C" else b"A"
@@ -1684,7 +1688,8 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
 
         def constructed_command(error=None, *, abort=None, worker_exit=False,
                                 cleanup_error=None, signal_error=None, close_error=None,
-                                empty_tracked=False, traced=True):
+                                empty_tracked=False, traced=True, wait_mode="timeout",
+                                wait_error=None):
             self.counter += 1
             work = self.work / ("constructed-supervision-" + str(self.counter))
             work.mkdir()
@@ -1693,7 +1698,8 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
             trace = SimpleNamespace(
                 leader=None, leader_exit=None, leader_usage=None, complete=False,
                 tids=set(), owned_tids=set(), pending={})
-            state = SimpleNamespace(trace=trace, stages=[], waits=[], launches=0)
+            state = SimpleNamespace(trace=trace, stages=[], waits=[], wait_times=[],
+                                    sleep_delays=[], launches=0)
             clock, drains = [100.0], [0]
 
             def start(child):
@@ -1739,9 +1745,21 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
             def wait(child, options):
                 self.assertEqual(child, pid)
                 state.waits.append(options)
+                state.wait_times.append(clock[0])
                 if len(state.waits) == 1:
                     raise error
+                if wait_error is not None:
+                    raise wait_error
+                if wait_mode == "reaped" and len(state.waits) >= 3:
+                    return pid, self.api.signal.SIGKILL, usage
                 return 0, 0, None
+
+            def cleanup_sleep(delay):
+                self.assertGreater(delay, 0)
+                self.assertLessEqual(delay, 0.01)
+                state.sleep_delays.append(delay)
+                # Constructed scheduling delay; no child or real sleep is created.
+                clock[0] += 1.0
 
             trace.start, trace.drain, trace.kill_and_reap, trace.close = start, drain, kill_and_reap, close
             trace.finish = lambda: setattr(trace, "complete", True)
@@ -1766,6 +1784,8 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                         stack.enter_context(patch.object(self.api, "_signal_group", side_effect=signal_group))
                         stack.enter_context(patch.object(self.api.os, "wait4", side_effect=wait))
                         stack.enter_context(patch.object(self.api.time, "monotonic", side_effect=lambda: clock[0]))
+                        if not traced:
+                            stack.enter_context(patch.object(self.api.time, "sleep", side_effect=cleanup_sleep))
                         stack.enter_context(patch.object(
                             self.api, "_group_usage",
                             return_value=(512 * 1024**2 if abort == "resource_limit_exceeded" else 0, 0.0, [])))
@@ -1859,20 +1879,83 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 self.assertEqual(saved["cleanup_failure"]["reaping_verified"], "kill_and_reap" not in stages)
                 self.assertEqual(saved["cleanup_failure"]["remaining_tracee_ids"], sorted(state.trace.tids))
 
-        with self.subTest(untraced_signal_failure="nonblocking_wait_only"):
-            error = self.api._Failure("deadline_exceeded")
-            invoke, work, state = constructed_command(
-                error, traced=False, signal_error=OSError(5, "Constructed signal failure"))
-            with self.assertRaises(self.api._Failure) as caught:
-                invoke()
-            self.assertIs(caught.exception, error)
-            self.assertEqual(state.waits, [os.WNOHANG, os.WNOHANG])
-            saved = json.loads((work / "command.stdout.receipt.json").read_text())
-            self.assertEqual(saved["status"], "FAIL")
-            self.assertEqual(saved["diagnostic"], "deadline_exceeded")
-            self.assertEqual(saved["cleanup_failure"]["unreaped_leader_pid"], 42001)
-            self.assertFalse(saved["cleanup_failure"]["reaping_verified"])
-            self.assertIsNone(saved["cleanup_failure"]["remaining_tracee_ids"])
+        # The untraced branch is shared by discovery and local controls.
+        # No signal outcome permits a blocking or unbounded leader wait.
+        for signal_error in (None, OSError(5, "Constructed signal failure"),
+                             self.api._Failure("native_execution_failed")):
+            for error in (self.api._Failure("deadline_exceeded"),
+                          self.api._Failure("resource_limit_exceeded"),
+                          KeyboardInterrupt(), SystemExit(9)):
+                for wait_mode in ("timeout", "reaped"):
+                    with self.subTest(untraced_signal=type(signal_error).__name__,
+                                      original_failure=type(error).__name__,
+                                      original_diagnostic=getattr(error, "code", None),
+                                      leader_wait=wait_mode):
+                        invoke, work, state = constructed_command(
+                            error, traced=False, signal_error=signal_error, wait_mode=wait_mode)
+                        with self.assertRaises(type(error)) as caught:
+                            invoke()
+                        self.assertIs(caught.exception, error)
+                        self.assertEqual(state.launches, 1)
+                        self.assertGreaterEqual(len(state.waits), 3)
+                        self.assertTrue(all(options == os.WNOHANG for options in state.waits))
+                        saved = json.loads((work / "command.stdout.receipt.json").read_text())
+                        self.assertEqual(saved["status"], "FAIL")
+                        self.assertEqual(saved["diagnostic"],
+                                         error.code if isinstance(error, self.api._Failure)
+                                         else "native_execution_failed")
+                        self.assertEqual(saved["runtime_binding"]["status"], "NOT_APPLICABLE")
+                        expected_stages = ["signal_group"] if signal_error is not None else []
+                        if wait_mode == "timeout":
+                            self.assertEqual(state.wait_times[-1] - state.wait_times[1], 5.0)
+                            self.assertEqual(len(state.waits), 7)
+                            self.assertEqual(len(state.sleep_delays), 5)
+                            expected_stages.append("leader_wait")
+                            self.assertIsNone(saved["exit_code"])
+                        else:
+                            self.assertEqual(len(state.waits), 3)
+                            self.assertEqual(state.wait_times[-1] - state.wait_times[1], 1.0)
+                            self.assertEqual(state.sleep_delays, [0.01])
+                            self.assertEqual(saved["exit_code"], -self.api.signal.SIGKILL)
+                        if expected_stages:
+                            cleanup = saved["cleanup_failure"]
+                            self.assertEqual(cleanup["status"], "FAIL")
+                            self.assertEqual([row["stage"] for row in cleanup["errors"]], expected_stages)
+                            self.assertEqual(cleanup["unreaped_leader_pid"],
+                                             42001 if wait_mode == "timeout" else None)
+                            self.assertFalse(cleanup["reaping_verified"])
+                            self.assertIsNone(cleanup["remaining_tracee_ids"])
+                            self.assertIsNone(cleanup["remaining_tracees"])
+                            if wait_mode == "timeout":
+                                self.assertEqual(cleanup["errors"][-1], {
+                                    "stage": "leader_wait", "exception_type": "_Failure",
+                                    "diagnostic": "native_execution_failed", "errno": None,
+                                })
+                        else:
+                            self.assertNotIn("cleanup_failure", saved)
+
+        for wait_error in (OSError(5, "Constructed wait failure"),
+                           self.api._Failure("native_execution_failed")):
+            with self.subTest(untraced_wait_error=type(wait_error).__name__):
+                error = self.api._Failure("deadline_exceeded")
+                invoke, work, state = constructed_command(error, traced=False, wait_error=wait_error)
+                with self.assertRaises(self.api._Failure) as caught:
+                    invoke()
+                self.assertIs(caught.exception, error)
+                self.assertEqual(state.waits, [os.WNOHANG, os.WNOHANG])
+                self.assertEqual(state.sleep_delays, [])
+                saved = json.loads((work / "command.stdout.receipt.json").read_text())
+                self.assertEqual(saved["status"], "FAIL")
+                self.assertEqual(saved["diagnostic"], "deadline_exceeded")
+                cleanup = saved["cleanup_failure"]
+                self.assertFalse(cleanup["reaping_verified"])
+                self.assertEqual(cleanup["unreaped_leader_pid"], 42001)
+                self.assertIsNone(cleanup["remaining_tracee_ids"])
+                self.assertEqual(cleanup["errors"], [{
+                    "stage": "leader_wait", "exception_type": type(wait_error).__name__,
+                    "diagnostic": "native_execution_failed",
+                    "errno": wait_error.errno if isinstance(wait_error, OSError) else None,
+                }])
 
         for close_error in (OSError(5, "Constructed close failure"),
                             self.api._Failure("native_execution_failed"), None):
@@ -2075,6 +2158,143 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         startup_receipt = json.loads((bootstrap_work / "startup.stdout.receipt.json").read_text())
         self.assertEqual(startup_receipt["status"], "FAIL")
         self.assertEqual(startup_receipt["diagnostic"], "deadline_exceeded")
+
+        # Observe a real same-group descendant before the deadline and after
+        # product cleanup. Fixture cleanup must not make these assertions pass.
+        with self.subTest(live_descendant_timeout=True):
+            import ctypes
+
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.prctl.restype = ctypes.c_int
+            libc.prctl.argtypes = (ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong,
+                                  ctypes.c_ulong, ctypes.c_ulong)
+            previous_subreaper = ctypes.c_int()
+            self.assertEqual(libc.prctl(37, ctypes.addressof(previous_subreaper), 0, 0, 0), 0)
+            self.assertIn(previous_subreaper.value, (0, 1))
+            self.counter += 1
+            group_work = self.work / f"live-descendant-{self.counter}"
+            group_work.mkdir()
+            group_pids_path = group_work / "pids.json"
+            descendant_reaped_path = group_work / "descendant-reaped.json"
+            group_processes, group_failures = [], []
+            descendant_caller = None
+            subreaper_set = False
+            descendant_code = (
+                "import os,signal,time;"
+                "signal.signal(signal.SIGTERM,signal.SIG_DFL);"
+                "print(os.getpid(),flush=True);time.sleep(30)")
+            group_command = "\n".join((
+                "import json,os,signal,subprocess,sys,time",
+                "child=None",
+                "def publish(path,value):",
+                "    with open(path+'.pending','x',encoding='ascii') as stream:",
+                "        json.dump(value,stream,sort_keys=True)",
+                "        stream.flush();os.fsync(stream.fileno())",
+                "    os.replace(path+'.pending',path)",
+                "def reap_on_term(signum,frame):",
+                "    if child is not None:",
+                "        code=child.wait(timeout=1)",
+                "        publish(sys.argv[2],{'pid':child.pid,'returncode':code})",
+                "    raise SystemExit(0)",
+                "signal.signal(signal.SIGTERM,reap_on_term)",
+                "child=subprocess.Popen([sys.executable,'-I','-B','-c',sys.argv[3]],",
+                "                       stdin=subprocess.DEVNULL,stdout=subprocess.PIPE)",
+                "observed=int(child.stdout.readline())",
+                "child.stdout.close()",
+                "assert observed==child.pid and os.getpgid(child.pid)==os.getpgrp()",
+                "publish(sys.argv[1],{'leader':os.getpid(),'descendant':observed,",
+                "                     'pgid':os.getpgrp(),'ready_monotonic':time.monotonic()})",
+                "time.sleep(30)",
+            ))
+
+            def capture_group_launch(*args, **kwargs):
+                proc = original_launch(*args, **kwargs)
+                group_processes.append(proc)
+                return proc
+
+            def run_descendant_group():
+                try:
+                    self.api._run_native(
+                        [sys.executable, "-I", "-B", "-c", group_command,
+                         str(group_pids_path), str(descendant_reaped_path), descendant_code],
+                        cwd=group_work, deadline=group_started + 5,
+                        limits=self.small_limits(wall=3),
+                        stdout_path=group_work / "group.stdout",
+                        stderr_path=group_work / "group.stderr")
+                except BaseException as error:
+                    group_failures.append(error)
+
+            try:
+                # This setting is local to the test process. It lets the safety
+                # cleanup reap an orphan if the product path fails unexpectedly.
+                self.assertEqual(libc.prctl(36, 1, 0, 0, 0), 0)
+                subreaper_set = True
+                group_started = time.monotonic()
+                descendant_caller = threading.Thread(target=run_descendant_group, daemon=True)
+                with patch.object(self.api.subprocess, "Popen", side_effect=capture_group_launch):
+                    descendant_caller.start()
+                    ready_deadline = group_started + 2
+                    while (not group_pids_path.exists() and descendant_caller.is_alive()
+                           and time.monotonic() < ready_deadline):
+                        time.sleep(0.01)
+                    self.assertTrue(group_pids_path.exists())
+                    observed_pids = json.loads(group_pids_path.read_text())
+                    self.assertEqual(len(group_processes), 1)
+                    leader_pid = group_processes[0].pid
+                    descendant_pid = observed_pids["descendant"]
+                    self.assertEqual(observed_pids["leader"], leader_pid)
+                    self.assertEqual(observed_pids["pgid"], leader_pid)
+                    self.assertNotEqual(descendant_pid, leader_pid)
+                    self.assertGreater(descendant_pid, 0)
+                    self.assertLess(observed_pids["ready_monotonic"], group_started + 3)
+                    self.assertLess(time.monotonic(), group_started + 3)
+                    self.assertEqual(os.getpgid(descendant_pid), leader_pid)
+                    os.kill(descendant_pid, 0)
+                    descendant_caller.join(8)
+                self.assertFalse(descendant_caller.is_alive())
+                self.assertLess(time.monotonic() - group_started, 10)
+                self.assertEqual(len(group_failures), 1)
+                self.assertIsInstance(group_failures[0], self.api._Failure)
+                self.assertEqual(group_failures[0].code, "deadline_exceeded")
+                reaped_child = json.loads(descendant_reaped_path.read_text())
+                self.assertEqual(reaped_child, {"pid": descendant_pid,
+                                                "returncode": -self.api.signal.SIGTERM})
+                for exited_pid in (leader_pid, descendant_pid):
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(exited_pid, 0)
+                group_receipt = json.loads((group_work / "group.stdout.receipt.json").read_text())
+                self.assertEqual(group_receipt["status"], "FAIL")
+                self.assertEqual(group_receipt["diagnostic"], "deadline_exceeded")
+            finally:
+                try:
+                    for proc in group_processes:
+                        try:
+                            os.killpg(proc.pid, self.api.signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    if descendant_caller is not None and descendant_caller.ident is not None:
+                        descendant_caller.join(2)
+                    for proc in group_processes:
+                        cleanup_deadline = time.monotonic() + 2
+                        group_reaped = False
+                        while time.monotonic() < cleanup_deadline:
+                            try:
+                                waited, _ = os.waitpid(-proc.pid, os.WNOHANG)
+                            except ChildProcessError:
+                                group_reaped = True
+                                break
+                            if not waited:
+                                time.sleep(0.01)
+                        self.assertTrue(group_reaped, "Owned live-control group was not fully reaped")
+                    if descendant_caller is not None and descendant_caller.ident is not None:
+                        descendant_caller.join(1)
+                        self.assertFalse(descendant_caller.is_alive())
+                finally:
+                    if subreaper_set:
+                        self.assertEqual(libc.prctl(36, previous_subreaper.value, 0, 0, 0), 0)
+                        restored_subreaper = ctypes.c_int()
+                        self.assertEqual(libc.prctl(37, ctypes.addressof(restored_subreaper), 0, 0, 0), 0)
+                        self.assertEqual(restored_subreaper.value, previous_subreaper.value)
 
         # An unavailable tracing primitive after a real exec cannot turn into
         # an unverified success, and the stopped child must be reaped.
@@ -2372,6 +2592,42 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         with self.subTest(linear_offsets="safe_sparse_windows"):
             self.assertEqual(self.validate(sparse_snapshot, sparse_paths)["primary"], 4)
 
+        # A placed unmapped record must not be skipped by a later linear offset.
+        # The first pair anchors window zero; the second pair shares a coordinate
+        # in window one, with the unmapped first mate before its mapped mate.
+        placed_starts = [600, 17000]
+        placed_r1, placed_r2 = make_pair_at(placed_starts)
+        placed_snapshot = self.snapshot(placed_r1, placed_r2)
+        placed_records = record_vectors(placed_r1, placed_r2, placed_starts)
+        placed_records[2].update(flag=101, pos=17000, mapq=0, cigar=[],
+                                 next_pos=17000, tlen=0)
+        placed_records[3].update(flag=153, pos=17000, next_pos=17000, tlen=0)
+        placed_paths, _ = self.vectors(placed_records)
+        placed_bai = placed_paths["bai_path"].read_bytes()
+        placed_bins, placed_linear_start, placed_linear = index_sections(placed_bai)
+        placed_leaf_offset, placed_chunks = placed_bins[reg2bin(17000, 17001)]
+        self.assertEqual(placed_chunks, 2)
+        unmapped_start, unmapped_end, mapped_start, _ = struct.unpack_from(
+            "<QQQQ", placed_bai, placed_leaf_offset + 8)
+        self.assertLess(unmapped_start, mapped_start)
+        self.assertEqual(unmapped_end, mapped_start)
+        self.assertEqual(len(placed_linear), 2)
+        self.assertLess(placed_linear[0], unmapped_start)
+        self.assertEqual(placed_linear[1], unmapped_start)
+        with self.subTest(linear_offsets="placed_unmapped_earlier_offset"):
+            placed_counts = self.validate(placed_snapshot, placed_paths)
+            self.assertEqual((placed_counts["primary_mapped"], placed_counts["primary_unmapped"],
+                              placed_counts["no_coordinate"]), (3, 1, 0))
+        with self.subTest(linear_offsets="placed_unmapped_skipped_by_mapped_mate"):
+            too_late = bytearray(placed_bai)
+            struct.pack_into("<Q", too_late, placed_linear_start + 8, mapped_start)
+            placed_paths["bai_path"].write_bytes(too_late)
+            try:
+                self.failure("index_validation_failed",
+                             lambda: self.validate(placed_snapshot, placed_paths))
+            finally:
+                placed_paths["bai_path"].write_bytes(placed_bai)
+
         # A chunk in an intersecting leaf is insufficient for a record spanning
         # both sides of that leaf: a narrow query on the other side would miss it.
         cross_r1, cross_r2 = make_pair_at([16300])
@@ -2489,6 +2745,15 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         parent_ids[0], parent_ids[1] = parent_ids[1], parent_ids[0]
         for invalid_export in (invalid_parent, duplicate_kind, reversed_refs, wrong_roles, reversed_parents):
             self.failure("output_schema_failed", lambda value=invalid_export: self.api._validate_export(value))
+        for parent_index, role in enumerate(("fastq-r1", "fastq-r2", "input-profile",
+                                              "parameters", "reference-binding", "executor-binding")):
+            with self.subTest(parent_id_suffix="LF", parent_role=role):
+                invalid_export = first.to_dict()
+                parents = invalid_export["canonical_payload"]["accepted_alignment"]["bam_artifact"][
+                    "parent_artifact_ids"]
+                parents[parent_index] += "\n"
+                self.failure("output_schema_failed",
+                             lambda value=invalid_export: self.api._validate_export(value))
         for binding, field in (("executor_binding", "profile_sha256"),
                                ("executor_binding", "runtime_libraries_sha256"),
                                ("reference_binding", "profile_sha256"),
@@ -2657,6 +2922,91 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
             return (stored["canonical_status"] == terminal["status"] == "VALID"
                     and terminal["result_sha256"] == digest(canonical(stored)))
 
+        # Refusal persistence is best effort after an initiating failure.
+        # A partial result without a terminal seal is never saved success.
+        for initial_code in ("deadline_exceeded", "resource_limit_exceeded"):
+            for write_name in ("result.json", "terminal.json"):
+                for storage_error in (OSError(30, "Constructed read-only workspace"),
+                                      self.api._Failure("resource_limit_exceeded")):
+                    with self.subTest(refusal_storage=write_name,
+                                      storage_failure=type(storage_error).__name__,
+                                      initiating_diagnostic=initial_code):
+                        refusal_workspaces, failed_writes = [], []
+
+                        def refuse_before_execution(resources, workspace, deadline, profiles):
+                            refusal_workspaces.append(workspace)
+                            raise self.api._Failure(initial_code)
+
+                        def fail_refusal_write(path, value, **kwargs):
+                            if path.name == write_name:
+                                failed_writes.append(path.name)
+                                raise storage_error
+                            return original_private_json(path, value, **kwargs)
+
+                        with patch.object(self.api, "_observe_resources", side_effect=refuse_before_execution), \
+                                patch.object(self.api, "_private_json", side_effect=fail_refusal_write), \
+                                patch.object(self.api, "_run_native",
+                                             side_effect=AssertionError("No native unit execution")), \
+                                patch.object(self.api, "_promote",
+                                             side_effect=AssertionError("Refusal must not promote")) as promotion:
+                            refused = self.api.align_paired_fastq(
+                                r1, r2, bound_profile(r1, r2), execution_profile=execution_profile(),
+                                resources=self.unused_resources())
+                        self.assertEqual(len(refusal_workspaces), 1)
+                        self.assertEqual(failed_writes, [write_name])
+                        self.assertFalse(refused.is_valid)
+                        self.assertEqual(refused.artifacts, ())
+                        self.assertEqual(refused.to_dict(), self.api._refusal(initial_code).to_dict())
+                        promotion.assert_not_called()
+                        workspace = refusal_workspaces[0]
+                        self.assertFalse((workspace / "terminal.json").exists())
+                        self.assertFalse(committed_valid(workspace))
+                        self.assertFalse((workspace / "promotion-refusal.json").exists())
+                        if write_name == "result.json":
+                            self.assertFalse((workspace / "result.json").exists())
+                        else:
+                            self.assertEqual(json.loads((workspace / "result.json").read_text()), refused.to_dict())
+
+        # Persistence remains mandatory on the success path for both exception classes.
+        for write_name in ("result.pending", "terminal.pending"):
+            for storage_error in (OSError(30, "Constructed success storage failure"),
+                                  self.api._Failure("resource_limit_exceeded")):
+                with self.subTest(success_storage=write_name,
+                                  storage_failure=type(storage_error).__name__):
+                    failed_writes = []
+
+                    def fail_success_write(path, value, **kwargs):
+                        if path.name == write_name:
+                            failed_writes.append(path.name)
+                            raise storage_error
+                        return original_private_json(path, value, **kwargs)
+
+                    with ExitStack() as stack:
+                        stack.enter_context(patch.object(self.api, "_observe_resources", side_effect=observed_controls))
+                        stack.enter_context(patch.object(self.api, "_command", side_effect=materialize_controls))
+                        stack.enter_context(patch.object(self.api, "_capacity", return_value=None))
+                        stack.enter_context(patch.object(self.api, "_verify_resources", return_value=None))
+                        stack.enter_context(patch.object(self.api, "_run_native",
+                                                        side_effect=AssertionError("No native unit execution")))
+                        stack.enter_context(patch.object(self.api, "_private_json", side_effect=fail_success_write))
+                        refused = self.api.align_paired_fastq(
+                            r1, r2, bound_profile(r1, r2), execution_profile=execution_profile(),
+                            resources=self.unused_resources())
+                    self.assertEqual(failed_writes, [write_name])
+                    self.assertFalse(refused.is_valid)
+                    self.assertEqual(refused.artifacts, ())
+                    expected_code = (storage_error.code if isinstance(storage_error, self.api._Failure)
+                                     else "malformed_output")
+                    self.assertEqual(refused.to_dict(), self.api._refusal(expected_code).to_dict())
+                    workspace = control_workspaces[-1]
+                    self.assertFalse(committed_valid(workspace))
+                    self.assertEqual(json.loads((workspace / "result.json").read_text()), refused.to_dict())
+                    terminal = json.loads((workspace / "terminal.json").read_text())
+                    self.assertEqual(terminal["status"], "INVALID")
+                    self.assertEqual(terminal["result_sha256"], digest(refused._canonical_json))
+                    self.assertEqual(terminal["artifact_ids"], [])
+                    self.assertFalse(list(workspace.glob("*.pending")))
+
         for mode in ("success", "optional_log_failure", "late_size", "late_deadline",
                      "size_cleanup_denied", "deadline_cleanup_denied", "interrupted_commit",
                      "canonical_refusal_failure"):
@@ -2730,7 +3080,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 self.assertGreater(failures["cleanup"], 0)
             elif mode == "canonical_refusal_failure":
                 self.assertEqual(failures["canonical"], 1)
-                self.assertEqual(exported["canonical_payload"]["diagnostics"], [{"code": "promotion_failed"}])
+                self.assertEqual(exported["canonical_payload"]["diagnostics"], [{"code": "deadline_exceeded"}])
             else:
                 self.assertEqual(json.loads((workspace / "result.json").read_text()), exported)
                 terminal = json.loads((workspace / "terminal.json").read_text())

@@ -71,7 +71,7 @@ PROFILE_FILES = {
             "96dfd057e19dbeb4480b705667ee047cd6cfe7b1b349159d67929c46c25d9d0e"),
 }
 SCHEMA_PATH = "schemas/paired-read-alignment-result.v1.schema.json"
-SCHEMA_SHA256 = "bd8ff7b7092ca82fa44e53dcd4200be54a1567be1c3d9d4eafa00abe9981e14c"
+SCHEMA_SHA256 = "b1c99fa37681e8ef63e3e370d017321bde2ca3b97585a16172684ee24377cf42"
 ARTIFACT_SCHEMA_SHA256 = "cbb32abed32b25392cc349f72cc9983d1e240b855c134c7f0dbaf3597db39d6a"
 _EXECUTION = {"schema_version": "1.0.0", "execution_profile_id": EXECUTION_PROFILE_ID,
               "executor_id": "omnigenis.local-paired-alignment", "executor_version": "1.0.0",
@@ -1259,11 +1259,9 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
         diagnostic = code or (error.code if isinstance(error, _Failure) else "native_execution_failed")
         receipt["diagnostic"] = diagnostic
         if proc is not None:
-            group_signal_failed = False
             try:
                 _signal_group(proc.pid, signal.SIGKILL)
             except (OSError, _Failure) as cleanup_error:
-                group_signal_failed = True
                 note_cleanup_failure("signal_group", cleanup_error)
             if trace is not None:
                 try:
@@ -1278,16 +1276,19 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                 receipt["exit_code"] = proc.returncode
             elif not reaped:
                 try:
-                    # A failed group signal cannot justify blocking on a live child.
-                    waited, wait_status, child_usage = os.wait4(
-                        proc.pid, os.WNOHANG if group_signal_failed else 0)
+                    cleanup_deadline = time.monotonic() + 5
+                    while True:
+                        waited, wait_status, child_usage = os.wait4(proc.pid, os.WNOHANG)
+                        if waited:
+                            reaped, usage = True, child_usage
+                            proc.returncode = os.waitstatus_to_exitcode(wait_status)
+                            receipt["exit_code"] = proc.returncode
+                            break
+                        if time.monotonic() >= cleanup_deadline:
+                            raise _Failure("native_execution_failed")
+                        time.sleep(0.01)
                 except (OSError, _Failure) as cleanup_error:
                     note_cleanup_failure("leader_wait", cleanup_error)
-                else:
-                    if waited:
-                        reaped, usage = True, child_usage
-                        proc.returncode = os.waitstatus_to_exitcode(wait_status)
-                        receipt["exit_code"] = proc.returncode
             if usage is not None:
                 receipt["final_maxrss_bytes"] = int(usage.ru_maxrss) * 1024
                 receipt["user_seconds"], receipt["system_seconds"] = usage.ru_utime, usage.ru_stime
@@ -2699,15 +2700,15 @@ def _validate_bai(path, contigs, blocks, spans, boundaries, no_coordinate, deadl
                      and metadata[:2] == (min(x[0] for x in chunks), max(x[1] for x in chunks))
                      and all(first <= x <= last for x in nonzero), "index_validation_failed")
             for item in placed:
-                start, end, _, pos, width, flags, _ = item
+                start, _, _, pos, width, _, _ = item
                 _remaining(deadline)
                 _require(_bai_record_covered(normal, item), "index_validation_failed")
-                if not flags & 4:
-                    last_window = (pos + width - 1) >> 14
-                    _require(last_window < len(linear), "index_validation_failed")
-                    for window in range(pos >> 14, last_window + 1):
-                        _require(linear_positions[window] is None or linear_positions[window] <= start,
-                                 "index_validation_failed")
+                # Placed unmapped records also have one-base index spans.
+                last_window = (pos + width - 1) >> 14
+                _require(last_window < len(linear), "index_validation_failed")
+                for window in range(pos >> 14, last_window + 1):
+                    _require(linear_positions[window] is None or linear_positions[window] <= start,
+                             "index_validation_failed")
         else:
             _require(not normal and metadata is None and count == 0, "index_validation_failed")
     remaining = len(raw) - reader.pos
@@ -3099,8 +3100,8 @@ def align_paired_fastq(
                 "result.json", "terminal.json", "result.pending", "terminal.pending"))
             _save_terminal(workspace, result, started, replace=replace)
         except (OSError, _Failure):
-            # Public refusal never becomes success because private storage failed.
-            result = _refusal("promotion_failed")
+            # Preserve the initiating refusal; failed storage does not imply a saved terminal.
+            pass
         else:
             if replace:
                 try:
