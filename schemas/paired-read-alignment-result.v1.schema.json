@@ -180,6 +180,7 @@
                       "type": "string"
                     },
                     {
+                      "const": "parameters:sha256:888df2f55b0bbb1bbfbddcf0e967acf5e1db5d47714f5488f33754558ee5d2fc",
                       "maxLength": 82,
                       "minLength": 82,
                       "pattern": "^parameters:sha256:[0-9a-f]{64}$",

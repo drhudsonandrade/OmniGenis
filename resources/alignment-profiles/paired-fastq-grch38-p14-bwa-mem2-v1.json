@@ -116,7 +116,7 @@
   "resource_budget": {
     "adapter": {
       "rss_bytes": 536870912,
-      "wall_seconds": 1800
+      "wall_seconds": 3600
     },
     "alignment": {
       "address_space_bytes": 51539607552,

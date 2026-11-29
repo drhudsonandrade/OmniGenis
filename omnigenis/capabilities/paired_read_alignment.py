@@ -60,7 +60,7 @@ INDEX_SUFFIXES = (".0123", ".amb", ".ann", ".bwt.2bit.64", ".pac")
 CANONICAL_PG = b"@PG\tID:bwa-mem2\tPN:bwa-mem2\tVN:2.2.1"
 PROFILE_FILES = {
     "alignment": ("resources/alignment-profiles/paired-fastq-grch38-p14-bwa-mem2-v1.json",
-                  "0d90dbe83ada515e94bf12925032085ec97772799047a4e5c72f180187367335"),
+                  "1e9c3e2f9b58b451d7361ea3ba793ef4f381e19e60c2530e0a7c7d535f3467a5"),
     "execution": ("resources/execution-profiles/paired-fastq-alignment-v1.json",
                   "ccc2ede6da765ac766fb197960ab48fed594476c94d1a67b3cf8a5bb81683c85"),
     "executor": ("resources/executor-profiles/bwa-mem2-2.3-sse41-samtools-1.25-v1.json",
@@ -71,7 +71,7 @@ PROFILE_FILES = {
             "96dfd057e19dbeb4480b705667ee047cd6cfe7b1b349159d67929c46c25d9d0e"),
 }
 SCHEMA_PATH = "schemas/paired-read-alignment-result.v1.schema.json"
-SCHEMA_SHA256 = "4568338570c871faecb4bed19ff32bea02593fb29986635d6a0f0022adf78c97"
+SCHEMA_SHA256 = "12531d5e43fe0420a22ed37db6b8a77ad50be8e7bb94405dc525c735c9395e6e"
 ARTIFACT_SCHEMA_SHA256 = "cbb32abed32b25392cc349f72cc9983d1e240b855c134c7f0dbaf3597db39d6a"
 _EXECUTION = {"schema_version": "1.0.0", "execution_profile_id": EXECUTION_PROFILE_ID,
               "executor_id": "omnigenis.local-paired-alignment", "executor_version": "1.0.0",
@@ -383,6 +383,12 @@ def _validate_export(payload):
                 nodes.extend(node.values())
             elif type(node) is list:
                 nodes.extend(node)
+        from importlib import metadata
+        try:
+            validator_version = metadata.version("jsonschema")
+        except Exception:
+            raise _Failure("resource_unavailable") from None
+        _require(validator_version == "4.10.3", "resource_unavailable")
         from jsonschema import Draft202012Validator
         Draft202012Validator.check_schema(schema)
         Draft202012Validator(schema).validate(payload)
@@ -1752,6 +1758,7 @@ def _observe_resources(resources: AlignmentResources, workspace: Path, deadline:
         expected_libraries = {row["soname"]: row for row in executor["runtime_libraries"]}
         found, library_paths = {}, {}
         ldd_fd, ldd_identity = _sealed_copy(ldd, lp, deadline, script=True)
+        discovery_failed = False
         try:
             identities.append((ldd, ldd_identity, "executor_identity_mismatch"))
             for name in ("bwa", "samtools"):
@@ -1788,8 +1795,15 @@ def _observe_resources(resources: AlignmentResources, workspace: Path, deadline:
                     library_paths[soname] = resolved
                     identities.append((resolved, observed, "executor_identity_mismatch"))
                 _require(sorted(names) == executor["runtime_library_sets"][name], "executor_identity_mismatch")
+        except BaseException:
+            discovery_failed = True
+            raise
         finally:
-            os.close(ldd_fd)
+            try:
+                os.close(ldd_fd)
+            except BaseException:
+                if not discovery_failed:
+                    raise
         libraries = [found[name] for name in sorted(found)]
         library_digest = _sha(_canonical(libraries))
         _require(libraries == executor["runtime_libraries"]
@@ -1862,9 +1876,15 @@ def _observe_resources(resources: AlignmentResources, workspace: Path, deadline:
                                   tuple(identities), prefix, tuple(fds[:2]), index_view, runtime_guards)
     except BaseException:
         if index_view is not None:
-            index_view.close()
+            try:
+                index_view.close()
+            except BaseException:
+                pass
         for fd in fds:
-            os.close(fd)
+            try:
+                os.close(fd)
+            except BaseException:
+                pass
         raise
 
 
@@ -2035,12 +2055,16 @@ def _cigar_ops(raw):
         return ()
     _require(len(raw) <= MAX_RECORD_BYTES and raw.isascii(), "malformed_output")
     text = raw.decode("ascii")
-    parts = _CIGAR.findall(text)
-    _require(parts and "".join(n + op for n, op in parts) == text, "malformed_output")
     operations = []
-    for n, op in parts:
+    cursor = 0
+    while cursor < len(text):
+        match = _CIGAR.match(text, cursor)
+        _require(match is not None, "malformed_output")
+        n, op = match.groups()
         length = _integer(n.encode(), 1, 2**28 - 1)
         operations.append((length, op))
+        cursor = match.end()
+    _require(operations, "malformed_output")
     return tuple(operations)
 
 
@@ -2623,30 +2647,42 @@ def _restore_sam_quality_sentinels(snapshot, *, contigs, read_group, sam_path, b
         initiating_failure = error
         raise
     finally:
-        physical.close()
+        cleanup_failures = []
+        try:
+            physical.close()
+        except BaseException as cleanup_error:
+            cleanup_failures.append(("physical_close", cleanup_error))
         if created:
             try:
                 temporary.unlink(missing_ok=True)
-            except OSError as cleanup_error:
-                if initiating_failure is None:
-                    raise
-                cleanup_receipt = {
-                    "status": "FAIL",
-                    "operation": "restore_sam_quality_sentinels",
-                    "initiating_exception_type": type(initiating_failure).__name__,
-                    "initiating_diagnostic": (
-                        initiating_failure.code if isinstance(initiating_failure, _Failure) else None),
-                    "cleanup_failure": {
-                        "stage": "temporary_unlink",
-                        "exception_type": type(cleanup_error).__name__,
-                        "errno": cleanup_error.errno,
-                    },
-                    "temporary_name": temporary.name,
+            except BaseException as cleanup_error:
+                cleanup_failures.append(("temporary_unlink", cleanup_error))
+        if cleanup_failures:
+            if initiating_failure is None:
+                raise cleanup_failures[0][1]
+            cleanup_details = [
+                {
+                    "stage": stage,
+                    "exception_type": type(error).__name__,
+                    "errno": error.errno if isinstance(error, OSError) else None,
                 }
-                try:
-                    _private_json(temporary.with_name("alignment-quality.cleanup.json"), cleanup_receipt)
-                except (OSError, _Failure):
-                    pass
+                for stage, error in cleanup_failures
+            ]
+            cleanup_receipt = {
+                "status": "FAIL",
+                "operation": "restore_sam_quality_sentinels",
+                "initiating_exception_type": type(initiating_failure).__name__,
+                "initiating_diagnostic": (
+                    initiating_failure.code if isinstance(initiating_failure, _Failure) else None),
+                "cleanup_failure": cleanup_details[0],
+                "temporary_name": temporary.name,
+            }
+            if len(cleanup_details) > 1:
+                cleanup_receipt["additional_cleanup_failures"] = cleanup_details[1:]
+            try:
+                _private_json(temporary.with_name("alignment-quality.cleanup.json"), cleanup_receipt)
+            except BaseException:
+                pass
 
 
 class _Accounting:
@@ -3007,7 +3043,11 @@ def _workspace(resources):
 
 
 def _save_terminal(workspace, result, started, *, replace=False, deadline=None, maximum=None):
-    """The final terminal digest seals success only after all acceptance checks."""
+    """Seal success after all acceptance checks and deadline admission.
+
+    The final seal rename may finish after the cutoff. Its successful completion
+    is final; no refusal-capable acceptance check follows it.
+    """
     _require(not replace or not result.is_valid, "promotion_failed")
     if result.is_valid:
         _require(deadline is not None and maximum is not None
@@ -3034,6 +3074,7 @@ def _save_terminal(workspace, result, started, *, replace=False, deadline=None, 
         _remaining(deadline)
         os.rename(result_path, workspace / "result.json")
         _remaining(deadline)
+        # Admit the final seal before cutoff; successful completion may occur later.
         # No refusal-capable acceptance operation follows this commit point.
         os.rename(terminal_path, workspace / "terminal.json")
 
@@ -3042,7 +3083,7 @@ def align_paired_fastq(
     r1: bytes, r2: bytes, input_profile: dict[str, object], *,
     execution_profile: dict[str, object],
     resources: AlignmentResources,
-    timeout_seconds: int = 1800,
+    timeout_seconds: int = 3600,
 ) -> PairedReadAlignmentResult:
     """Run the single explicitly selected local profile.
 
@@ -3050,12 +3091,14 @@ def align_paired_fastq(
     consumes sealed copies of those exact bytes. Resource acquisition, index
     construction, alternate executors and default-route activation are absent.
     Private command/SAM evidence remains in a unique caller-owned work directory.
+    One shared deadline covers all work and the result rename. Only an admitted
+    final terminal-seal rename may finish after the cutoff and still return VALID.
     """
     started = time.monotonic()
     workspace, snapshot, observed = None, None, None
     result = None
     try:
-        _require(type(timeout_seconds) is int and 1 <= timeout_seconds <= 1800, "deadline_exceeded")
+        _require(type(timeout_seconds) is int and 1 <= timeout_seconds <= 3600, "deadline_exceeded")
         deadline = started + timeout_seconds
         _remaining(deadline)
         profiles = _load_profiles()
