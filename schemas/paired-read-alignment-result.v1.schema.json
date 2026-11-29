@@ -301,6 +301,7 @@
           "type": "integer"
         },
         "parameter_profile_sha256": {
+          "const": "888df2f55b0bbb1bbfbddcf0e967acf5e1db5d47714f5488f33754558ee5d2fc",
           "maxLength": 64,
           "minLength": 64,
           "pattern": "^[0-9a-f]{64}$",

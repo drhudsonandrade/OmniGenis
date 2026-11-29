@@ -71,7 +71,7 @@ PROFILE_FILES = {
             "96dfd057e19dbeb4480b705667ee047cd6cfe7b1b349159d67929c46c25d9d0e"),
 }
 SCHEMA_PATH = "schemas/paired-read-alignment-result.v1.schema.json"
-SCHEMA_SHA256 = "b1c99fa37681e8ef63e3e370d017321bde2ca3b97585a16172684ee24377cf42"
+SCHEMA_SHA256 = "4568338570c871faecb4bed19ff32bea02593fb29986635d6a0f0022adf78c97"
 ARTIFACT_SCHEMA_SHA256 = "cbb32abed32b25392cc349f72cc9983d1e240b855c134c7f0dbaf3597db39d6a"
 _EXECUTION = {"schema_version": "1.0.0", "execution_profile_id": EXECUTION_PROFILE_ID,
               "executor_id": "omnigenis.local-paired-alignment", "executor_version": "1.0.0",
@@ -395,6 +395,8 @@ def _validate_export(payload):
                 Draft202012Validator(artifact_schema).validate(accepted[key])
     except _Failure:
         raise
+    except ImportError:
+        raise _Failure("resource_unavailable") from None
     except Exception:
         raise _Failure("output_schema_failed") from None
 
@@ -404,8 +406,8 @@ def _refusal(code):
     payload = _payload(code=code)
     try:
         _validate_export(payload)
-    except _Failure:
-        payload = _payload(code="output_schema_failed")
+    except _Failure as validation_failure:
+        payload = _payload(code=validation_failure.code)
     return PairedReadAlignmentResult(_canonical(payload), ())
 
 
@@ -464,7 +466,11 @@ def _snapshot_inputs(r1: bytes, r2: bytes, input_profile: dict,
     try:
         for name in ("alignment-input-r1", "alignment-input-r2"):
             fds.append(os.memfd_create(name, os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING))
-        with paths[0].open("xb") as left, paths[1].open("xb") as right:
+        files, snapshot_failed = [], False
+        try:
+            files.append(paths[0].open("xb"))
+            files.append(paths[1].open("xb"))
+            left, right = files
             os.chmod(paths[0], 0o600)
             os.chmod(paths[1], 0o600)
             streams = (_Tee(r1, left, fds[0], deadline), _Tee(r2, right, fds[1], deadline))
@@ -472,13 +478,26 @@ def _snapshot_inputs(r1: bytes, r2: bytes, input_profile: dict,
             for stream in streams:
                 if stream.failure is not None:
                     raise stream.failure
+            if not intake.is_valid:
+                native_code = intake.to_dict()["canonical_payload"]["diagnostics"][0]["code"]
+                raise _Failure("invalid_input_profile" if native_code == "invalid_profile" else "input_intake_refused")
             left.flush()
             right.flush()
             os.fsync(left.fileno())
             os.fsync(right.fileno())
-        if not intake.is_valid:
-            native_code = intake.to_dict()["canonical_payload"]["diagnostics"][0]["code"]
-            raise _Failure("invalid_input_profile" if native_code == "invalid_profile" else "input_intake_refused")
+        except BaseException:
+            snapshot_failed = True
+            raise
+        finally:
+            close_error = None
+            for stream in reversed(files):
+                try:
+                    stream.close()
+                except BaseException as error:
+                    if close_error is None:
+                        close_error = error
+            if not snapshot_failed and close_error is not None:
+                raise close_error
         accepted = intake.to_dict()["canonical_payload"]["accepted_pair"]
         _require(accepted["input_profile_sha256"] == _sha(profile_json), "input_identity_changed")
         seals = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
@@ -518,7 +537,10 @@ def _snapshot_inputs(r1: bytes, r2: bytes, input_profile: dict,
                               tuple(row for pair in zip(*ordered) for row in pair))
     except BaseException:
         for fd in fds:
-            os.close(fd)
+            try:
+                os.close(fd)
+            except BaseException:
+                pass
         raise
 
 
@@ -987,16 +1009,18 @@ class _RuntimeTrace:
         except ProcessLookupError:
             pass
 
-    def kill_and_reap(self):
+    def kill_and_reap(self, cleanup_deadline=None):
         if self.leader is None:
             return
+        end = time.monotonic() + 5 if cleanup_deadline is None else cleanup_deadline
+        _require(type(end) in (int, float) and math.isfinite(end), "native_execution_failed")
         for tid in tuple(self.tids):
             try:
                 os.kill(tid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-        end, group_empty = time.monotonic() + 5, False
-        while time.monotonic() < end:
+        group_empty = False
+        while True:
             progress = False
             # The bootstrap owns a fresh session/process group. Native
             # setpgid/setsid and untraced clones are refused before execution.
@@ -1022,6 +1046,8 @@ class _RuntimeTrace:
                     progress = True
             if group_empty and not self.tids:
                 return
+            if time.monotonic() >= end:
+                break
             if not progress:
                 time.sleep(0.001)
         raise _Failure("native_execution_failed")
@@ -1151,6 +1177,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
     reaped, killed_at, last_disk = False, None, started
     last_usage, members = started - 0.025, []
     cleanup_errors, trace_reaping_verified = [], False
+    cleanup_deadline = None
     remaining_group_member_ids, group_exit_verified = None, False
 
     def note_cleanup_failure(stage, error):
@@ -1228,13 +1255,14 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                         code = code or "resource_limit_exceeded"
                     last_disk = time.monotonic()
                 if code and killed_at is None:
-                    _signal_group(proc.pid, signal.SIGTERM)
                     killed_at = time.monotonic()
+                    cleanup_deadline = killed_at + 5
+                    _signal_group(proc.pid, signal.SIGTERM)
                 if killed_at is not None and time.monotonic() - killed_at > 1:
                     _signal_group(proc.pid, signal.SIGKILL)
                 if reaped and not selector.get_map() and not members and (trace is None or not trace.tids):
                     break
-                if killed_at is not None and time.monotonic() - killed_at > 5:
+                if cleanup_deadline is not None and time.monotonic() >= cleanup_deadline:
                     raise _Failure(code or "native_execution_failed")
             out.flush()
             err.flush()
@@ -1263,13 +1291,15 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
         diagnostic = code or (error.code if isinstance(error, _Failure) else "native_execution_failed")
         receipt["diagnostic"] = diagnostic
         if proc is not None:
+            if cleanup_deadline is None:
+                cleanup_deadline = time.monotonic() + 5
             try:
                 _signal_group(proc.pid, signal.SIGKILL)
             except (OSError, _Failure) as cleanup_error:
                 note_cleanup_failure("signal_group", cleanup_error)
             if trace is not None:
                 try:
-                    trace.kill_and_reap()
+                    trace.kill_and_reap(cleanup_deadline)
                 except (OSError, _Failure) as cleanup_error:
                     note_cleanup_failure("kill_and_reap", cleanup_error)
                 else:
@@ -1279,17 +1309,20 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                 reaped = proc.returncode is not None
                 receipt["exit_code"] = proc.returncode
             else:
-                cleanup_deadline = time.monotonic() + 5
-                wait_leader, observe_group = not reaped, True
+                wait_leader, wait_children, observe_group = not reaped, True, True
                 while True:
-                    if wait_leader:
+                    if wait_children:
                         try:
-                            waited, wait_status, child_usage = os.wait4(proc.pid, os.WNOHANG)
+                            waited, wait_status, child_usage = os.wait4(-proc.pid, os.WNOHANG)
+                        except ChildProcessError as cleanup_error:
+                            if wait_leader:
+                                note_cleanup_failure("leader_wait", cleanup_error)
+                                wait_leader = False
                         except (OSError, _Failure) as cleanup_error:
-                            note_cleanup_failure("leader_wait", cleanup_error)
-                            wait_leader = False
+                            note_cleanup_failure("group_child_wait", cleanup_error)
+                            wait_children = wait_leader = False
                         else:
-                            if waited:
+                            if waited == proc.pid:
                                 reaped, usage = True, child_usage
                                 proc.returncode = os.waitstatus_to_exitcode(wait_status)
                                 receipt["exit_code"] = proc.returncode
@@ -3028,6 +3061,8 @@ def align_paired_fastq(
         profiles = _load_profiles()
         execution_json = _capture_json(execution_profile, 4096, "unsupported_execution_profile")
         _require(execution_json == _canonical(profiles["execution"]), "unsupported_execution_profile")
+        # Check schema validation before capturing inputs or creating a workspace.
+        _validate_export(_payload(code="resource_unavailable"))
         input_json = _capture_input_profile(input_profile)
         workspace = _workspace(resources)
         snapshot = _snapshot_inputs(r1, r2, json.loads(input_json), workspace, deadline)
