@@ -322,6 +322,8 @@ def constructed_accepted(snapshot, r1, r2, paths, accounting):
         "bwa_sha256": executor["executors"]["bwa"]["sha256"],
         "samtools_sha256": executor["executors"]["samtools"]["sha256"],
         "runtime_libraries_sha256": executor["runtime_libraries_sha256"],
+        "zlib_compile_version": zlib.ZLIB_VERSION,
+        "zlib_runtime_version": zlib.ZLIB_RUNTIME_VERSION,
     }
     parameter_digest = digest(canonical(alignment["parameters"]))
     profile = bound_profile(r1, r2)
@@ -455,6 +457,74 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         )
 
     def test_t01_intake_positive_and_opt_in_entry(self):
+
+        # Raw-descriptor ownership survives setup failure until a reader exists.
+        reader_path = self.work / "owned-read-setup.txt"
+        reader_path.write_bytes(b"owned reader bytes\n")
+        real_open, real_fstat = os.open, os.fstat
+        real_fdopen, real_close = os.fdopen, os.close
+        for setup, initiating, close_fault in (
+                ("fstat", self.api._Failure("deadline_exceeded"), True),
+                ("fdopen", KeyboardInterrupt(), True),
+                ("fdopen", OSError(5, "Constructed reader setup failure"), False)):
+            with self.subTest(owned_reader_setup=setup, initiating=type(initiating).__name__):
+                captured, close_attempts, owned = [], [], set()
+                secondary = OSError(5, "Constructed setup cleanup failure")
+
+                def capture_open(path, *args, **kwargs):
+                    fd = real_open(path, *args, **kwargs)
+                    if Path(path) == reader_path:
+                        captured.append(fd)
+                        owned.add(fd)
+                    return fd
+
+                def setup_fstat(fd):
+                    if setup == "fstat" and fd in owned:
+                        raise initiating
+                    return real_fstat(fd)
+
+                def setup_fdopen(fd, *args, **kwargs):
+                    if setup == "fdopen" and fd in owned:
+                        raise initiating
+                    return real_fdopen(fd, *args, **kwargs)
+
+                def owned_close(fd):
+                    if fd not in owned:
+                        return real_close(fd)
+                    close_attempts.append(fd)
+                    real_close(fd)
+                    owned.remove(fd)
+                    if close_fault:
+                        raise secondary
+
+                try:
+                    with patch.object(self.api.os, "open", side_effect=capture_open), \
+                            patch.object(self.api.os, "fstat", side_effect=setup_fstat), \
+                            patch.object(self.api.os, "fdopen", side_effect=setup_fdopen), \
+                            patch.object(self.api.os, "close", side_effect=owned_close):
+                        expected = self.api._Failure if isinstance(initiating, OSError) else type(initiating)
+                        with self.assertRaises(expected) as caught:
+                            self.api._open_read(reader_path, 128, "resource_unavailable")
+                    if isinstance(initiating, OSError):
+                        self.assertEqual(caught.exception.code, "resource_unavailable")
+                    else:
+                        self.assertIs(caught.exception, initiating)
+                    self.assertEqual(len(captured), 1)
+                    self.assertEqual(close_attempts, captured)
+                    self.assertEqual(owned, set())
+                    with self.assertRaises(OSError):
+                        real_fstat(captured[0])
+                finally:
+                    for fd in tuple(owned):
+                        real_close(fd)
+                        owned.remove(fd)
+        with self.api._open_read(reader_path, 128, "resource_unavailable") as opened_reader:
+            self.assertEqual(opened_reader.read(), b"owned reader bytes\n")
+            reader_fd = opened_reader.fileno()
+            real_fstat(reader_fd)
+        with self.assertRaises(OSError):
+            real_fstat(reader_fd)
+
         self.assertTrue(callable(self.api.align_paired_fastq))
         self.assertEqual(tuple(inspect.signature(self.api.align_paired_fastq).parameters),
                          ("r1", "r2", "input_profile", "execution_profile", "resources", "timeout_seconds"))
@@ -722,6 +792,7 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
                 close_work.mkdir()
                 close_paths = (close_work / "input-r1.fastq", close_work / "input-r2.fastq")
                 opened, descriptors, file_attempts, fd_attempts = [], [], [], []
+                owned_descriptors = set()
                 file_errors = {path: OSError(28, "Constructed snapshot close failure")
                                for path in close_paths}
                 fd_error = OSError(5, "Constructed memfd close failure")
@@ -754,12 +825,14 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
                 def capture_descriptor(*args, **kwargs):
                     fd = original_memfd_create(*args, **kwargs)
                     descriptors.append(fd)
+                    owned_descriptors.add(fd)
                     return fd
 
                 def close_descriptor(fd):
                     if fd in descriptors:
                         fd_attempts.append(fd)
                     original_close(fd)
+                    owned_descriptors.discard(fd)
                     if descriptors and fd == descriptors[0]:
                         raise fd_error
 
@@ -791,17 +864,18 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
                     self.assertTrue(all(stream.closed for stream in opened))
                     self.assertEqual(len(descriptors), 2)
                     self.assertCountEqual(fd_attempts, descriptors)
+                    self.assertEqual(owned_descriptors, set())
                     for fd in descriptors:
                         with self.assertRaises(OSError):
                             os.fstat(fd)
                 finally:
                     for stream in opened:
                         stream.close()
-                    for fd in descriptors:
+                    for fd in tuple(owned_descriptors):
                         try:
                             original_close(fd)
-                        except OSError:
-                            pass
+                        finally:
+                            owned_descriptors.discard(fd)
 
     def test_t02_legacy_headers_refuse_before_native_work(self):
         r1, r2 = fixture_pair()
@@ -1531,6 +1605,137 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
         self.assertNotEqual(original_quality, original_quality[::-1])
         self.assertEqual(records[1]["qual"], original_quality[::-1])
         paths, _ = self.vectors(records)
+
+        # Paired validation readers must both close without replacing the cause.
+        real_bgzf_reader, real_iter_sam = self.api._BgzfReader, self.api._iter_sam
+        real_bam_header = self.api._bam_header
+        for initial_kind, physical_fault in (
+                ("deadline_exceeded", True), ("KeyboardInterrupt", True),
+                (None, True), (None, False)):
+            with self.subTest(validation_reader_cleanup=initial_kind, physical_fault=physical_fault):
+                initiating = (KeyboardInterrupt() if initial_kind == "KeyboardInterrupt"
+                              else self.api._Failure(initial_kind) if initial_kind else None)
+                physical_error = OSError(5, "Constructed validation physical-close failure")
+                native_error = OSError(5, "Constructed validation native-close failure")
+                close_attempts, physical_readers, native_readers = [], [], []
+                owned_readers = {}
+
+                class ValidationPhysical:
+                    def __init__(reader, raw):
+                        reader.raw = raw
+
+                    def __getattr__(reader, name):
+                        return getattr(reader.raw, name)
+
+                    def close(reader):
+                        close_attempts.append("physical")
+                        reader.raw.close()
+                        owned_readers.pop(id(reader.raw), None)
+                        if physical_fault:
+                            raise physical_error
+
+                class ValidationNative:
+                    def __init__(reader, raw):
+                        reader.raw = raw
+
+                    def __iter__(reader):
+                        return reader
+
+                    def __next__(reader):
+                        return next(reader.raw)
+
+                    def close(reader):
+                        close_attempts.append("native")
+                        reader.raw.close()
+                        owned_readers.pop(id(reader.raw), None)
+                        raise native_error
+
+                def physical_reader(*args, **kwargs):
+                    raw = real_bgzf_reader(*args, **kwargs)
+                    physical_readers.append(raw)
+                    owned_readers[id(raw)] = raw
+                    return ValidationPhysical(raw)
+
+                def native_reader(path, *args, **kwargs):
+                    raw = real_iter_sam(path, *args, **kwargs)
+                    if path == paths["decoded_path"]:
+                        native_readers.append(raw)
+                        owned_readers[id(raw)] = raw
+                        return ValidationNative(raw)
+                    return raw
+
+                def validation_header(*args, **kwargs):
+                    if initiating is not None:
+                        raise initiating
+                    return real_bam_header(*args, **kwargs)
+
+                try:
+                    with patch.object(self.api, "_BgzfReader", side_effect=physical_reader), \
+                            patch.object(self.api, "_iter_sam", side_effect=native_reader), \
+                            patch.object(self.api, "_bam_header", side_effect=validation_header):
+                        expected = initiating if initiating is not None else (
+                            physical_error if physical_fault else native_error)
+                        with self.assertRaises(type(expected)) as caught:
+                            self.validate(snapshot, paths)
+                    self.assertIs(caught.exception, expected)
+                    self.assertEqual(close_attempts, ["physical", "native"])
+                    self.assertEqual(len(physical_readers), 1)
+                    self.assertEqual(len(native_readers), 1)
+                    self.assertTrue(physical_readers[0].stream.closed)
+                    self.assertIsNone(native_readers[0].gi_frame)
+                    self.assertEqual(owned_readers, {})
+                finally:
+                    for key, raw in tuple(owned_readers.items()):
+                        raw.close()
+                        owned_readers.pop(key, None)
+
+        # A constructor failure after _open_read transfers ownership must close
+        # that real stream and the native generator acquired before construction.
+        constructor_error = self.api._Failure("deadline_exceeded")
+        constructor_streams, constructor_fds, constructor_native, constructor_faults = [], [], [], []
+        original_open_read, original_fstat = self.api._open_read, self.api.os.fstat
+
+        def capture_constructor_stream(path, *args, **kwargs):
+            stream = original_open_read(path, *args, **kwargs)
+            if Path(path) == paths["bam_path"]:
+                constructor_streams.append(stream)
+                constructor_fds.append(stream.fileno())
+            return stream
+
+        def fail_constructor_fstat(fd):
+            if fd in constructor_fds:
+                constructor_faults.append(fd)
+                raise constructor_error
+            return original_fstat(fd)
+
+        def capture_constructor_native(path, *args, **kwargs):
+            stream = real_iter_sam(path, *args, **kwargs)
+            if path == paths["decoded_path"]:
+                constructor_native.append(stream)
+            return stream
+
+        try:
+            with patch.object(self.api, "_open_read", side_effect=capture_constructor_stream), \
+                    patch.object(self.api.os, "fstat", side_effect=fail_constructor_fstat), \
+                    patch.object(self.api, "_iter_sam", side_effect=capture_constructor_native):
+                with self.assertRaises(self.api._Failure) as caught:
+                    self.validate(snapshot, paths)
+            self.assertIs(caught.exception, constructor_error)
+            self.assertEqual(len(constructor_streams), 1)
+            self.assertEqual(constructor_faults, constructor_fds)
+            self.assertTrue(constructor_streams[0].closed)
+            self.assertEqual(len(constructor_native), 1)
+            self.assertIsNone(constructor_native[0].gi_frame)
+            with self.assertRaises(OSError):
+                original_fstat(constructor_fds[0])
+        finally:
+            for stream in constructor_streams:
+                if not stream.closed:
+                    stream.close()
+            for stream in constructor_native:
+                if stream.gi_frame is not None:
+                    stream.close()
+
         self.assertTrue(self.validate(snapshot, paths)["orientation_restored_multiplicity_equal_FASTQ"])
         records[1]["qual"] = original_quality
         wrong, _ = self.vectors(records)
@@ -1725,6 +1930,39 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
                     temporary_path.unlink(missing_ok=True)
 
     def test_t13b_constructed_secondary_and_hard_clipped_supplementary(self):
+
+        # Reject query overflow during token consumption, before retaining the run.
+        maximum_read = self.api.MAX_READ_BASES
+        self.assertEqual(maximum_read, 1000)
+        self.assertEqual(self.api._cigar_ops(str(maximum_read).encode() + b"M"),
+                         ((maximum_read, "M"),))
+        self.failure("record_out_of_bounds",
+                     lambda: self.api._cigar_ops(b"1M" * (maximum_read + 1)))
+        for query_operation in (b"I", b"S", b"=", b"X"):
+            with self.subTest(cigar_query_overflow=query_operation):
+                self.failure("record_out_of_bounds", lambda op=query_operation: self.api._cigar_ops(
+                    str(maximum_read).encode() + b"M1" + op))
+        self.assertEqual(self.api._cigar_ops(b"*"), ())
+
+        # Non-query runs retain the same cutoff and cannot postpone all checks.
+        parser_clock = [100.0]
+        parser_cutoff = 101.0
+        integer_calls = []
+        real_integer = self.api._integer
+
+        def expire_during_cigar(*args, **kwargs):
+            integer_calls.append(args[0])
+            if len(integer_calls) == 32:
+                parser_clock[0] = parser_cutoff + 1
+            return real_integer(*args, **kwargs)
+
+        with patch.object(self.api, "time", SimpleNamespace(monotonic=lambda: parser_clock[0])), \
+                patch.object(self.api, "_integer", side_effect=expire_during_cigar):
+            self.failure("deadline_exceeded", lambda: self.api._cigar_ops(
+                b"1H" * 4096, deadline=parser_cutoff))
+        self.assertGreaterEqual(len(integer_calls), 32)
+        self.assertLess(len(integer_calls), 4096)
+
         left, right = fixture_pair()
         r1 = b"\n".join(left.split(b"\n")[:4]) + b"\n"
         r2 = b"\n".join(right.split(b"\n")[:4]) + b"\n"
@@ -1744,6 +1982,12 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
         both["flag"] |= 2048
         records = [records[0], secondary, both, records[1], supplementary]
         paths, _ = self.vectors(records)
+        stream_cutoff = time.monotonic() + 30
+        with patch.object(self.api, "_cigar_ops", wraps=self.api._cigar_ops) as parsed_cigars:
+            list(self.api._iter_sam(paths["sam_path"], CONTIGS, RG, stream_cutoff))
+        self.assertTrue(parsed_cigars.call_args_list)
+        self.assertTrue(all(call.kwargs.get("deadline") == stream_cutoff
+                            for call in parsed_cigars.call_args_list))
         accounting = self.validate(snapshot, paths)
         self.assertEqual(accounting["primary"], 2)
         self.assertEqual(accounting["secondary"], 2)
@@ -2075,6 +2319,99 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 self.failure("resource_unavailable", lambda: self.api._capacity(capacity_work, profiles))
 
     def test_t14b_owned_child_deadline_kills_and_reaps(self):
+
+        # Each actual owned runtime-image descriptor gets one close attempt.
+        trace_owner = object.__new__(self.api._RuntimeTrace)
+        trace_fds = [os.open(os.devnull, os.O_RDONLY) for _ in range(2)]
+        trace_owner.images = {str(index): (fd, None, None) for index, fd in enumerate(trace_fds)}
+        trace_owned, trace_closes = set(trace_fds), []
+        real_trace_close = os.close
+        first_close_error = OSError(5, "Constructed first runtime-image close failure")
+
+        def close_trace_image(fd):
+            if fd not in trace_owned:
+                return real_trace_close(fd)
+            trace_closes.append(fd)
+            real_trace_close(fd)
+            trace_owned.remove(fd)
+            if fd == trace_fds[0]:
+                raise first_close_error
+
+        try:
+            with patch.object(self.api.os, "close", side_effect=close_trace_image):
+                with self.assertRaises(OSError) as caught:
+                    trace_owner.close()
+            self.assertIs(caught.exception, first_close_error)
+            self.assertEqual(trace_closes, trace_fds)
+            self.assertEqual(trace_owner.images, {})
+            self.assertEqual(trace_owned, set())
+            for fd in trace_fds:
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
+        finally:
+            for fd in tuple(trace_owned):
+                real_trace_close(fd)
+                trace_owned.remove(fd)
+
+
+        # Output setup can consume either the shared or the command allowance.
+        for deadline_kind in ("shared", "command"):
+            with self.subTest(expired_native_admission=deadline_kind):
+                admission_clock = [100.0]
+                shared_cutoff = 101.0 if deadline_kind == "shared" else 110.0
+                command_wall = 5 if deadline_kind == "shared" else 1
+                self.counter += 1
+                admission_work = self.work / ("expired-admission-" + str(self.counter))
+                admission_work.mkdir()
+                out_path, err_path = admission_work / "command.stdout", admission_work / "command.stderr"
+                real_path_open = Path.open
+
+                def expire_output_setup(path, *args, **kwargs):
+                    stream = real_path_open(path, *args, **kwargs)
+                    if path == err_path:
+                        admission_clock[0] = 102.0
+                    return stream
+
+                with patch.object(self.api, "time", SimpleNamespace(
+                        monotonic=lambda: admission_clock[0], sleep=time.sleep)), \
+                        patch.object(Path, "open", new=expire_output_setup), \
+                        patch.object(self.api.subprocess, "Popen",
+                                     side_effect=AssertionError("Expired admission must not launch")) as launch:
+                    self.failure("deadline_exceeded", lambda: self.api._run_native(
+                        [sys.executable, "-I", "-B", "-c", "pass"], cwd=admission_work,
+                        deadline=shared_cutoff, limits=self.small_limits(wall=command_wall),
+                        stdout_path=out_path, stderr_path=err_path))
+                launch.assert_not_called()
+                admission_receipt = json.loads((admission_work / "command.stdout.receipt.json").read_text())
+                self.assertEqual(admission_receipt["status"], "FAIL")
+                self.assertEqual(admission_receipt["diagnostic"], "deadline_exceeded")
+                self.assertIsNone(admission_receipt["exit_code"])
+
+        # Exercise the actual bootstrap before exec and its environment boundary.
+        # These bounded Python controls do not run a scientific executor.
+        deadline_key = "OMNIGENIS_NATIVE_DEADLINE"
+        self.assertEqual(self.api._NATIVE_BOOTSTRAP.count("os.execv(sys.argv[6],sys.argv[6:])\n"), 1)
+        bootstrap_control = (
+            "import json,os;print(json.dumps({'deadline_present':"
+            + repr(deadline_key) + " in os.environ},sort_keys=True))")
+        for expired in (True, False):
+            with self.subTest(bootstrap_admission_expired=expired):
+                cutoff = time.monotonic() - 1 if expired else time.monotonic() + 10
+                bootstrap_environment = {
+                    "PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C", "TZ": "UTC",
+                    deadline_key: repr(cutoff)}
+                bootstrap_probe = self.api.subprocess.run(
+                    [sys.executable, "-I", "-S", "-B", "-c", self.api._NATIVE_BOOTSTRAP,
+                     str(min(os.sched_getaffinity(0))), str(512 * 1024**2), "5", str(1024**2),
+                     "plain", sys.executable, "-I", "-B", "-c", bootstrap_control],
+                    env=bootstrap_environment, capture_output=True, text=True, timeout=5, check=False)
+                self.assertEqual(bootstrap_probe.stderr, "")
+                self.assertEqual(bootstrap_probe.returncode, 124 if expired else 0)
+                if expired:
+                    self.assertEqual(bootstrap_probe.stdout, "")
+                else:
+                    self.assertEqual(json.loads(bootstrap_probe.stdout), {"deadline_present": False})
+
         original_private_json = self.api._private_json
         receipt_fault = [OSError("Constructed command receipt failure")]
 
@@ -2669,7 +3006,14 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     with self.assertRaises(type(close_error)) as caught:
                         invoke()
                     self.assertIs(caught.exception, close_error)
-                    self.assertFalse((work / "command.stdout.receipt.json").exists())
+                    saved = json.loads((work / "command.stdout.receipt.json").read_text())
+                    self.assertEqual(saved["status"], "FAIL")
+                    self.assertEqual(saved["diagnostic"], "native_execution_failed")
+                    self.assertEqual(saved["cleanup_failure"]["errors"], [{
+                        "stage": "trace_close", "exception_type": type(close_error).__name__,
+                        "diagnostic": "native_execution_failed",
+                        "errno": close_error.errno if isinstance(close_error, OSError) else None,
+                    }])
                 self.assertEqual(state.launches, 1)
 
         # A failed index retirement cannot replace an active command failure
@@ -2761,12 +3105,88 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 view.directory.rmdir()
 
         original_launch = self.api.subprocess.Popen
-        launched_pids = []
+        launched_pids, launched_processes = [], []
+        launch_lock = threading.Lock()
+        captured_reaped = set()
+        capture_closed = threading.Event()
+        retired_live_launch = RuntimeError("Constructed live leader retired after fixture closure")
+        live_clock = time.monotonic
+
+        def captured_wait4(pid, options):
+            with launch_lock:
+                try:
+                    observed = original_wait4(pid, options)
+                except ChildProcessError:
+                    captured_reaped.add(abs(pid))
+                    raise
+                if observed[0]:
+                    captured_reaped.add(observed[0])
+                return observed
 
         def capture_launch(*args, **kwargs):
             proc = original_launch(*args, **kwargs)
-            launched_pids.append(proc.pid)
+            with launch_lock:
+                launched_pids.append(proc.pid)
+                launched_processes.append(proc)
+                closed = capture_closed.is_set()
+                if closed:
+                    try:
+                        os.killpg(proc.pid, self.api.signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            if closed:
+                # A late fixture registration never returns a reaped process.
+                end = live_clock() + 2
+                while live_clock() < end:
+                    try:
+                        waited, status, _ = captured_wait4(proc.pid, os.WNOHANG)
+                    except ChildProcessError:
+                        break
+                    if waited:
+                        proc.returncode = os.waitstatus_to_exitcode(status)
+                        break
+                    time.sleep(0.01)
+                raise retired_live_launch
             return proc
+
+        def cleanup_live_leader(caller):
+            # Called only after the supervisor assertions, including on failure.
+            # Reaping under the same lock prevents signaling a PID after its
+            # observed ownership ended. A late callback retires its own launch.
+            capture_closed.set()
+            end = live_clock() + 3
+            while True:
+                with launch_lock:
+                    for proc in tuple(launched_processes):
+                        if proc.pid in captured_reaped:
+                            continue
+                        try:
+                            os.killpg(proc.pid, self.api.signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        try:
+                            waited, status, _ = original_wait4(proc.pid, os.WNOHANG)
+                        except ChildProcessError:
+                            captured_reaped.add(proc.pid)
+                        else:
+                            if waited:
+                                captured_reaped.add(waited)
+                                proc.returncode = os.waitstatus_to_exitcode(status)
+                    pending = [p.pid for p in launched_processes if p.pid not in captured_reaped]
+                alive = caller.ident is not None and caller.is_alive()
+                if not pending and not alive:
+                    break
+                remaining = end - live_clock()
+                if remaining <= 0:
+                    break
+                if alive:
+                    caller.join(min(0.05, remaining))
+                else:
+                    time.sleep(min(0.01, remaining))
+            self.assertFalse(caller.is_alive(), "Live leader caller exceeded bounded fixture cleanup")
+            with launch_lock:
+                self.assertTrue(all(p.pid in captured_reaped for p in launched_processes),
+                                "Live leader remained owned after bounded fixture cleanup")
 
         command = ("import os,signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);"
                    "os.write(1,b'x'*(512*1024));time.sleep(30)")
@@ -2786,7 +3206,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
             self.assertEqual(len(launched_pids), 1)
             self.assertIn(pid, (launched_pids[0], -launched_pids[0]))
             self.assertEqual(options, os.WNOHANG)
-            observed = original_wait4(pid, options)
+            observed = captured_wait4(pid, options)
             if observed[0]:
                 self.assertEqual(observed[0], launched_pids[0])
                 reaped_pids.append(observed[0])
@@ -2819,30 +3239,34 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 patch.object(self.api, "_group_usage", side_effect=record_group_usage) as usage_calls, \
                 patch.object(self.api.os, "wait4", side_effect=observe_wait4), \
                 patch.object(self.api.subprocess, "Popen", side_effect=capture_launch) as launches:
-            caller.start()
-            caller.join(8)
-        self.assertFalse(caller.is_alive())
-        self.assertEqual(len(failures), 1)
-        self.assertIsInstance(failures[0], self.api._Failure)
-        self.assertEqual(failures[0].code, "deadline_exceeded")
-        self.assertEqual(launches.call_count, 1)
-        self.assertNotIn("preexec_fn", launches.call_args.kwargs)
-        self.assertLess(time.monotonic() - started, 8)
-        self.assertGreaterEqual(len(samples), 2)
-        self.assertGreaterEqual(len(post_reap_samples), 1)
-        self.assertEqual(callback_jitter, [0.010])
-        self.assertEqual(usage_calls.call_count, len(sample_phases))
-        self.assertEqual(sample_phases,
-                         ["periodic"] * len(samples) + ["post_reap"] * len(post_reap_samples))
-        # Actual leader reaping separates periodic supervision from forced
-        # final/cleanup observations; no cadence sample is dropped by position.
-        for before, after in zip(samples, samples[1:]):
-            self.assertGreaterEqual(after - before, 0.020)
-        self.assertEqual(len(launched_pids), 1)
-        self.assertEqual(reaped_pids, launched_pids)
-        pid = launched_pids[0]
-        with self.assertRaises(ProcessLookupError):
-            os.kill(pid, 0)
+            try:
+                caller.start()
+                caller.join(8)
+                self.assertFalse(caller.is_alive())
+                self.assertEqual(len(failures), 1)
+                self.assertIsInstance(failures[0], self.api._Failure)
+                self.assertEqual(failures[0].code, "deadline_exceeded")
+                self.assertEqual(launches.call_count, 1)
+                self.assertNotIn("preexec_fn", launches.call_args.kwargs)
+                self.assertLess(time.monotonic() - started, 8)
+                self.assertGreaterEqual(len(samples), 2)
+                self.assertGreaterEqual(len(post_reap_samples), 1)
+                self.assertEqual(callback_jitter, [0.010])
+                self.assertEqual(usage_calls.call_count, len(sample_phases))
+                self.assertEqual(sample_phases,
+                                 ["periodic"] * len(samples) + ["post_reap"] * len(post_reap_samples))
+                # Actual leader reaping separates periodic supervision from forced
+                # final/cleanup observations; no cadence sample is dropped by position.
+                for before, after in zip(samples, samples[1:]):
+                    self.assertGreaterEqual(after - before, 0.020)
+                self.assertEqual(len(launched_pids), 1)
+                self.assertEqual(reaped_pids, launched_pids)
+                pid = launched_pids[0]
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+
+            finally:
+                cleanup_live_leader(caller)
 
         # Supervision must already be active before the bootstrap execs the
         # requested command, including when launch originates from a thread.
@@ -2851,6 +3275,9 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
         delayed = "import time\ntime.sleep(30)\n" + self.api._NATIVE_BOOTSTRAP
         failures.clear()
         launched_pids.clear()
+        launched_processes.clear()
+        captured_reaped.clear()
+        capture_closed.clear()
 
         def run_delayed_bootstrap():
             try:
@@ -2863,22 +3290,27 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
 
         caller = threading.Thread(target=run_delayed_bootstrap, daemon=True)
         with patch.object(self.api, "_NATIVE_BOOTSTRAP", delayed), \
-                patch.object(self.api.subprocess, "Popen", side_effect=capture_launch) as startup_launches:
-            caller.start()
-            caller.join(8)
-        self.assertFalse(caller.is_alive())
-        self.assertEqual(len(failures), 1)
-        self.assertIsInstance(failures[0], self.api._Failure)
-        self.assertEqual(failures[0].code, "deadline_exceeded")
-        self.assertEqual(startup_launches.call_count, 1)
-        self.assertEqual(len(launched_pids), 1)
-        self.assertEqual((bootstrap_work / "startup.stdout").read_bytes(), b"")
-        startup_pid = launched_pids[0]
-        with self.assertRaises(ProcessLookupError):
-            os.kill(startup_pid, 0)
-        startup_receipt = json.loads((bootstrap_work / "startup.stdout.receipt.json").read_text())
-        self.assertEqual(startup_receipt["status"], "FAIL")
-        self.assertEqual(startup_receipt["diagnostic"], "deadline_exceeded")
+                patch.object(self.api.subprocess, "Popen", side_effect=capture_launch) as startup_launches, \
+                patch.object(self.api.os, "wait4", side_effect=captured_wait4):
+            try:
+                caller.start()
+                caller.join(8)
+                self.assertFalse(caller.is_alive())
+                self.assertEqual(len(failures), 1)
+                self.assertIsInstance(failures[0], self.api._Failure)
+                self.assertEqual(failures[0].code, "deadline_exceeded")
+                self.assertEqual(startup_launches.call_count, 1)
+                self.assertEqual(len(launched_pids), 1)
+                self.assertEqual((bootstrap_work / "startup.stdout").read_bytes(), b"")
+                startup_pid = launched_pids[0]
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(startup_pid, 0)
+                startup_receipt = json.loads((bootstrap_work / "startup.stdout.receipt.json").read_text())
+                self.assertEqual(startup_receipt["status"], "FAIL")
+                self.assertEqual(startup_receipt["diagnostic"], "deadline_exceeded")
+
+            finally:
+                cleanup_live_leader(caller)
 
         # Observe a real same-group descendant before arming the timeout and
         # after product cleanup. Fixture cleanup cannot satisfy the product proof.
@@ -2904,6 +3336,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 terminal_observations = []
                 registration_lock = threading.Lock()
                 registration_done = threading.Event()
+                pid_captured = threading.Event()
                 release_registration = threading.Event()
                 shutdown_started = threading.Event()
                 late_retirements, registration_expired = [], []
@@ -2974,6 +3407,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     proc = original_launch(*args, **kwargs)
                     with registration_lock:
                         created_pids.append(proc.pid)
+                        pid_captured.set()
                     if late_registration and not release_registration.wait(10):
                         registration_expired.append(proc.pid)
                     with registration_lock:
@@ -3035,10 +3469,12 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                         descendant_caller.start()
                         ready_deadline = group_started + 8
                         while descendant_caller.is_alive() and time.monotonic() < ready_deadline:
-                            if group_pids_path.exists() and (late_registration or registration_done.is_set()):
+                            if (group_pids_path.exists() and pid_captured.is_set()
+                                    and (late_registration or registration_done.is_set())):
                                 break
                             time.sleep(0.01)
                         self.assertTrue(group_pids_path.exists(), "Owned group did not finish bounded startup")
+                        self.assertTrue(pid_captured.is_set(), "Owned PID capture did not finish bounded startup")
                         observed_pids = json.loads(group_pids_path.read_text())
                         with registration_lock:
                             self.assertEqual(len(created_pids), 1)
@@ -3635,6 +4071,40 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
         self.failure("output_schema_failed",
                      lambda: self.api._validate_export(wrong_parameter_digest))
         self.api._validate_export(first.to_dict())
+        # Stored manifests must bind each artifact's own ID to its own digest,
+        # even when the standalone structural schema still accepts the values.
+        for artifact_key in ("bam_artifact", "bai_artifact"):
+            with self.subTest(stored_artifact_digest=artifact_key):
+                invalid_export = first.to_dict()
+                artifact = invalid_export["canonical_payload"]["accepted_alignment"][artifact_key]
+                original_id = artifact["artifact_id"]
+                artifact["sha256"] = ("0" if artifact["sha256"] != "0" * 64 else "1") * 64
+                self.assertEqual(artifact["artifact_id"], original_id)
+                standalone_validator.validate(invalid_export)
+                self.failure("output_schema_failed",
+                             lambda value=invalid_export: self.api._validate_export(value))
+
+        for field, actual in (("zlib_compile_version", zlib.ZLIB_VERSION),
+                              ("zlib_runtime_version", zlib.ZLIB_RUNTIME_VERSION)):
+            self.assertEqual(accepted["executor_binding"][field], actual)
+            for malformed in (None, "", "x" * 65, "bad version"):
+                with self.subTest(zlib_field=field, malformed=malformed):
+                    invalid_export = first.to_dict()
+                    binding = invalid_export["canonical_payload"]["accepted_alignment"]["executor_binding"]
+                    if malformed is None:
+                        del binding[field]
+                    else:
+                        binding[field] = malformed
+                    with self.assertRaises(ValidationError):
+                        standalone_validator.validate(invalid_export)
+                    self.failure("output_schema_failed",
+                                 lambda value=invalid_export: self.api._validate_export(value))
+            wrong_runtime = copy.deepcopy(accepted)
+            wrong_runtime["executor_binding"][field] = "0" if actual != "0" else "1"
+            wrong_runtime["bam_artifact"]["parent_artifact_ids"][5] = (
+                "executor-binding:sha256:" + digest(canonical(wrong_runtime["executor_binding"])))
+            self.failure("promotion_failed",
+                         lambda value=wrong_runtime: self.api._promote(bam, bai, value))
         wrong_parameter_parent = first.to_dict()
         parent_binding = wrong_parameter_parent["canonical_payload"]["accepted_alignment"]
         original_parameter_digest = parent_binding["parameter_profile_sha256"]
@@ -3776,6 +4246,174 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
             else:
                 raise AssertionError("Unexpected unit command boundary")
             return output
+
+        # Real owners must all retire before a success seal. Inject failures
+        # after closing actual descriptors, and inspect ownership before any
+        # fixture fallback can conceal a product cleanup omission.
+        real_snapshot_inputs = self.api._snapshot_inputs
+        real_snapshot_close = self.api._InputSnapshot.close
+        real_observed_close = self.api._ObservedResources.close
+        real_save_terminal = self.api._save_terminal
+        real_refusal = self.api._refusal
+        real_close = self.api.os.close
+        for owner_case, fault_role, initial_kind in (
+                ("success", None, None),
+                ("snapshot_close", "snapshot", None),
+                ("executor_close", "executor", None),
+                ("loader_close", "loader", None),
+                ("deadline_with_index_close", "index", "failure"),
+                ("keyboard_with_snapshot_close", "snapshot", "keyboard"),
+                ("system_exit_with_loader_close", "loader", "system_exit"),
+                ("deadline_during_close", None, None)):
+            with self.subTest(real_owner_cleanup=owner_case):
+                owned_fds, fd_roles, owner_objects = set(), {}, {}
+                close_attempts, owner_attempts, valid_seals, refusal_errors = [], [], [], []
+                injected = [False]
+                clock = [time.monotonic()]
+                cleanup_error = OSError("Constructed real owner close failure")
+                initiating = (self.api._Failure("deadline_exceeded") if initial_kind == "failure"
+                              else KeyboardInterrupt("Constructed owner cancellation")
+                              if initial_kind == "keyboard" else SystemExit(29)
+                              if initial_kind == "system_exit" else None)
+
+                def retain_fds(role, descriptors):
+                    for fd in descriptors:
+                        self.assertNotIn(fd, owned_fds)
+                        owned_fds.add(fd)
+                        fd_roles[fd] = role
+
+                def own_snapshot(*args, **kwargs):
+                    value = real_snapshot_inputs(*args, **kwargs)
+                    owner_objects["snapshot"] = value
+                    retain_fds("snapshot", value.fds)
+                    return value
+
+                def own_observation(resources, workspace, deadline, profiles):
+                    value = observed_controls(resources, workspace, deadline, profiles)
+                    owner_objects["observed"] = value
+                    owner_objects["index"] = value.index_view
+                    retain_fds("index", (*value.index_view.fds, value.index_view.parent_fd))
+                    retain_fds("executor", value.executable_fds)
+                    loader_fd = os.memfd_create("unit-owned-loader")
+                    retain_fds("loader", (loader_fd,))
+                    # Both executor guards share one actual loader descriptor;
+                    # cleanup must close that owner once, without alias retries.
+                    value.runtime_guards = {
+                        name: self.api._RuntimeGuard(loader_fd, fd, {}, (), "0" * 64)
+                        for name, fd in zip(("bwa", "samtools"), value.executable_fds)
+                    }
+                    return value
+
+                def close_owned_fd(fd):
+                    if fd not in owned_fds:
+                        return real_close(fd)
+                    role = fd_roles[fd]
+                    close_attempts.append(fd)
+                    real_close(fd)
+                    owned_fds.remove(fd)
+                    if owner_case == "deadline_during_close" and role == "loader":
+                        clock[0] += shared_deadline_seconds + 1
+                    if role == fault_role and not injected[0]:
+                        injected[0] = True
+                        raise cleanup_error
+
+                def close_snapshot(owner):
+                    if owner is owner_objects.get("snapshot"):
+                        owner_attempts.append("snapshot")
+                    return real_snapshot_close(owner)
+
+                def close_observed(owner):
+                    if owner is owner_objects.get("observed"):
+                        owner_attempts.append("observed")
+                    return real_observed_close(owner)
+
+                def owner_command(*args, **kwargs):
+                    if initiating is not None:
+                        raise initiating
+                    return materialize_controls(*args, **kwargs)
+
+                def observe_refusal(code):
+                    active = sys.exc_info()[1]
+                    if active is not None:
+                        refusal_errors.append(active)
+                    return real_refusal(code)
+
+                def observe_seal(workspace, result, started, **kwargs):
+                    if result.is_valid:
+                        self.assertEqual(owner_attempts, ["snapshot", "observed"])
+                        self.assertFalse(owned_fds)
+                        self.assertEqual(owner_objects["snapshot"].fds, ())
+                        self.assertTrue(owner_objects["index"].closed)
+                        self.assertEqual(owner_objects["observed"].executable_fds, ())
+                        self.assertIsNone(owner_objects["observed"].runtime_guards)
+                        valid_seals.append(workspace)
+                    return real_save_terminal(workspace, result, started, **kwargs)
+
+                try:
+                    with ExitStack() as stack:
+                        stack.enter_context(patch.object(self.api, "_snapshot_inputs", side_effect=own_snapshot))
+                        stack.enter_context(patch.object(self.api, "_observe_resources", side_effect=own_observation))
+                        stack.enter_context(patch.object(self.api, "_command", side_effect=owner_command))
+                        stack.enter_context(patch.object(self.api, "_capacity", return_value=None))
+                        stack.enter_context(patch.object(self.api, "_verify_resources", return_value=None))
+                        stack.enter_context(patch.object(self.api, "_run_native",
+                                                        side_effect=AssertionError("No native unit execution")))
+                        stack.enter_context(patch.object(self.api.os, "close", side_effect=close_owned_fd))
+                        stack.enter_context(patch.object(self.api._InputSnapshot, "close", new=close_snapshot))
+                        stack.enter_context(patch.object(self.api._ObservedResources, "close", new=close_observed))
+                        stack.enter_context(patch.object(self.api, "_refusal", side_effect=observe_refusal))
+                        stack.enter_context(patch.object(self.api, "_save_terminal", side_effect=observe_seal))
+                        stack.enter_context(patch.object(self.api.time, "monotonic", side_effect=lambda: clock[0]))
+                        if initial_kind in ("keyboard", "system_exit"):
+                            with self.assertRaises(type(initiating)) as raised:
+                                self.api.align_paired_fastq(
+                                    r1, r2, bound_profile(r1, r2), execution_profile=execution_profile(),
+                                    resources=self.unused_resources())
+                            self.assertIs(raised.exception, initiating)
+                        else:
+                            owner_result = self.api.align_paired_fastq(
+                                r1, r2, bound_profile(r1, r2), execution_profile=execution_profile(),
+                                resources=self.unused_resources())
+                    self.assertEqual(owner_attempts, ["snapshot", "observed"])
+                    self.assertCountEqual(close_attempts, fd_roles)
+                    self.assertEqual(len(close_attempts), len(set(close_attempts)))
+                    self.assertFalse(owned_fds)
+                    self.assertEqual(owner_objects["snapshot"].fds, ())
+                    self.assertTrue(owner_objects["index"].closed)
+                    self.assertIsNone(owner_objects["observed"].index_view)
+                    self.assertEqual(owner_objects["observed"].executable_fds, ())
+                    self.assertIsNone(owner_objects["observed"].runtime_guards)
+                    for fd in fd_roles:
+                        with self.assertRaises(OSError):
+                            os.fstat(fd)
+                    self.assertEqual(injected[0], fault_role is not None)
+                    if initial_kind == "failure":
+                        self.assertTrue(any(error is initiating for error in refusal_errors))
+                    if initiating is not None:
+                        self.assertTrue(getattr(initiating, "__notes__", []))
+                        self.assertLessEqual(len(initiating.__notes__), 8)
+                    if owner_case == "success":
+                        self.assertTrue(owner_result.is_valid)
+                        self.assertEqual(valid_seals, [control_workspaces[-1]])
+                    else:
+                        self.assertEqual(valid_seals, [])
+                        self.assertFalse((control_workspaces[-1] / "terminal.pending").exists())
+                        if initial_kind not in ("keyboard", "system_exit"):
+                            self.assertFalse(owner_result.is_valid)
+                            expected_code = ("deadline_exceeded" if initial_kind == "failure"
+                                             or owner_case == "deadline_during_close" else "malformed_output")
+                            self.assertEqual(owner_result.to_dict()["canonical_payload"]["diagnostics"],
+                                             [{"code": expected_code}])
+                            self.assertEqual(owner_result.artifacts, ())
+                finally:
+                    for fd in tuple(owned_fds):
+                        try:
+                            real_close(fd)
+                        finally:
+                            owned_fds.discard(fd)
+
+        # Isolate the retained replaced-output oracle from the owner-cleanup runs.
+        calls.clear()
 
         def replace_after_validation(observed, deadline):
             promoted_path = observed.index_prefix.parent / "alignment.bam"
@@ -4017,6 +4655,9 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 self.assertFalse(committed_valid(workspace))
             if mode in ("size_cleanup_denied", "deadline_cleanup_denied"):
                 self.assertGreater(failures["cleanup"], 0)
+                expected_code = ("resource_limit_exceeded" if mode == "size_cleanup_denied"
+                                 else "deadline_exceeded")
+                self.assertEqual(exported["canonical_payload"]["diagnostics"], [{"code": expected_code}])
             elif mode == "canonical_refusal_failure":
                 self.assertEqual(failures["canonical"], 1)
                 self.assertEqual(exported["canonical_payload"]["diagnostics"], [{"code": "deadline_exceeded"}])
@@ -4037,6 +4678,82 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     self.assertEqual(failures["commit"], 1)
                 self.assertFalse(list(workspace.glob("*.replacement")))
 
+
+        # Denial of one uncommitted pending file must not prevent attempts
+        # on the other owned pending files or replace the initiating diagnostic.
+        rollback_clock = [time.monotonic()]
+        rollback_attempts, denied_pending = [], []
+        rollback_workspace = None
+
+        def expire_after_pending(path, value, **kwargs):
+            original_private_json(path, value, **kwargs)
+            if value.get("status") == "VALID":
+                rollback_clock[0] += shared_deadline_seconds + 1
+
+        def deny_one_pending(path, *args, **kwargs):
+            if path.name in ("terminal.json", "result.json", "result.pending", "terminal.pending",
+                              "result.json.replacement", "terminal.json.replacement"):
+                rollback_attempts.append(path.name)
+            if path.name == "result.pending":
+                denied_pending.append(path.name)
+                raise PermissionError("Constructed one-file pending denial")
+            return original_unlink(path, *args, **kwargs)
+
+        try:
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(self.api, "_observe_resources", side_effect=observed_controls))
+                stack.enter_context(patch.object(self.api, "_command", side_effect=materialize_controls))
+                stack.enter_context(patch.object(self.api, "_capacity", return_value=None))
+                stack.enter_context(patch.object(self.api, "_verify_resources", return_value=None))
+                stack.enter_context(patch.object(self.api, "_run_native",
+                                                side_effect=AssertionError("No native unit execution")))
+                stack.enter_context(patch.object(self.api.time, "monotonic",
+                                                side_effect=lambda: rollback_clock[0]))
+                stack.enter_context(patch.object(self.api, "_private_json", side_effect=expire_after_pending))
+                stack.enter_context(patch.object(Path, "unlink", new=deny_one_pending))
+                rollback_result = self.api.align_paired_fastq(
+                    r1, r2, bound_profile(r1, r2), execution_profile=execution_profile(),
+                    resources=self.unused_resources())
+            rollback_workspace = control_workspaces[-1]
+            self.assertFalse(rollback_result.is_valid)
+            self.assertEqual(rollback_result.artifacts, ())
+            self.assertEqual(rollback_result.to_dict()["canonical_payload"]["diagnostics"],
+                             [{"code": "deadline_exceeded"}])
+            self.assertEqual(denied_pending, ["result.pending"])
+            self.assertEqual(rollback_attempts, [
+                "terminal.json", "result.json", "result.pending", "terminal.pending",
+                "result.json.replacement", "terminal.json.replacement"])
+            self.assertTrue((rollback_workspace / "result.pending").exists())
+            self.assertFalse((rollback_workspace / "terminal.pending").exists())
+            self.assertFalse((rollback_workspace / "terminal.json").exists())
+            self.assertFalse(committed_valid(rollback_workspace))
+        finally:
+            if rollback_workspace is not None:
+                original_unlink(rollback_workspace / "result.pending", missing_ok=True)
+
+        # Canonical replacement cannot start if removal of an existing final
+        # seal is denied. The prior pair must remain byte-identical.
+        sealed_workspace = self.work / "owned-seal-refusal"
+        sealed_workspace.mkdir()
+        seal_started = time.monotonic()
+        real_save_terminal(sealed_workspace, first, seal_started,
+                           deadline=seal_started + 30, maximum=self.api.MAX_MUTABLE_BYTES)
+        sealed_before = {name: (sealed_workspace / name).read_bytes()
+                         for name in ("result.json", "terminal.json")}
+        seal_unlinks = []
+
+        def deny_existing_seal(path, *args, **kwargs):
+            seal_unlinks.append(path.name)
+            if path == sealed_workspace / "terminal.json":
+                raise PermissionError("Constructed existing seal denial")
+            return original_unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", new=deny_existing_seal), self.assertRaises(PermissionError):
+            real_save_terminal(sealed_workspace, self.api._refusal("deadline_exceeded"),
+                               seal_started, replace=True)
+        self.assertEqual(seal_unlinks, ["terminal.json"])
+        self.assertEqual({name: (sealed_workspace / name).read_bytes() for name in sealed_before},
+                         sealed_before)
 
         # Only the final seal rename admitted within the shared allowance may
         # complete after its cutoff. Earlier expiry still produces one refusal.

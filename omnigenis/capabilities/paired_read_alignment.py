@@ -71,7 +71,7 @@ PROFILE_FILES = {
             "96dfd057e19dbeb4480b705667ee047cd6cfe7b1b349159d67929c46c25d9d0e"),
 }
 SCHEMA_PATH = "schemas/paired-read-alignment-result.v1.schema.json"
-SCHEMA_SHA256 = "12531d5e43fe0420a22ed37db6b8a77ad50be8e7bb94405dc525c735c9395e6e"
+SCHEMA_SHA256 = "e9cfd75176cb6edde6e7c348e2118a89d8ce3f55e0258eb9c79af960b237a140"
 ARTIFACT_SCHEMA_SHA256 = "cbb32abed32b25392cc349f72cc9983d1e240b855c134c7f0dbaf3597db39d6a"
 _EXECUTION = {"schema_version": "1.0.0", "execution_profile_id": EXECUTION_PROFILE_ID,
               "executor_id": "omnigenis.local-paired-alignment", "executor_version": "1.0.0",
@@ -202,15 +202,31 @@ def _fingerprint(st):
 
 
 def _open_read(path, maximum, code):
+    fd = None
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or not 0 <= st.st_size <= maximum:
-            os.close(fd)
-            raise _Failure(code)
-        return os.fdopen(fd, "rb")
+        _require(stat.S_ISREG(st.st_mode) and 0 <= st.st_size <= maximum, code)
+        stream = os.fdopen(fd, "rb")
+        fd = None  # The file object now owns the descriptor.
+        return stream
     except OSError:
         raise _Failure(code) from None
+    finally:
+        if fd is not None:
+            active_error = sys.exc_info()[1]
+            owned_fd, fd = fd, None
+            try:
+                os.close(owned_fd)
+            except BaseException as cleanup_error:
+                if active_error is None:
+                    raise
+                try:
+                    notes = getattr(active_error, "__notes__", [])
+                    if type(notes) is list and len(notes) < 8:
+                        active_error.add_note("_open_read.close: " + type(cleanup_error).__name__[:64])
+                except BaseException:
+                    pass
 
 
 def _read_bounded(path, maximum, code="malformed_output"):
@@ -398,7 +414,10 @@ def _validate_export(payload):
         accepted = payload["canonical_payload"]["accepted_alignment"]
         if accepted is not None:
             for key in ("bam_artifact", "bai_artifact"):
-                Draft202012Validator(artifact_schema).validate(accepted[key])
+                artifact = accepted[key]
+                Draft202012Validator(artifact_schema).validate(artifact)
+                _require(artifact["artifact_id"] == artifact["artifact_kind"].lower()
+                         + ":sha256:" + artifact["sha256"], "output_schema_failed")
     except _Failure:
         raise
     except ImportError:
@@ -431,11 +450,28 @@ class _InputSnapshot:
     ordered_reads: tuple
 
     def close(self):
-        for fd in self.fds:
+        active_error = sys.exc_info()[1]
+        owned_fds, self.fds = self.fds, ()
+        failure, notes = None, []
+        for fd in dict.fromkeys(owned_fds):
             try:
                 os.close(fd)
-            except OSError:
+            except BaseException as error:
+                if failure is None:
+                    failure = error
+                if len(notes) < 8:
+                    notes.append("_InputSnapshot.close: " + type(error).__name__[:64])
+        target = active_error if active_error is not None else failure
+        if target is not None:
+            try:
+                retained = getattr(target, "__notes__", [])
+                if type(retained) is list:
+                    for note in notes[:max(0, 8 - len(retained))]:
+                        target.add_note(note)
+            except BaseException:
                 pass
+        if active_error is None and failure is not None:
+            raise failure
 
 
 class _Tee:
@@ -653,7 +689,8 @@ def _signal_group(pgid, sig):
 
 
 _NATIVE_BOOTSTRAP = (
-    "import os,resource,signal,sys\n"
+    "import os,resource,signal,sys,time\n"
+    "cutoff=float(os.environ.pop('OMNIGENIS_NATIVE_DEADLINE'))\n"
     "cpu,address_space,cpu_seconds,file_bytes=map(int,sys.argv[1:5])\n"
     "os.sched_setaffinity(0,{cpu})\n"
     "resource.setrlimit(resource.RLIMIT_AS,(address_space,address_space))\n"
@@ -669,6 +706,7 @@ _NATIVE_BOOTSTRAP = (
     " libc.ptrace.restype=ctypes.c_long\n"
     " libc.ptrace.argtypes=(ctypes.c_uint,ctypes.c_int,ctypes.c_void_p,ctypes.c_void_p)\n"
     " if libc.ptrace(0,0,None,None)!=0:raise SystemExit(126)\n"
+    "if time.monotonic()>=cutoff:raise SystemExit(124)\n"
     "os.execv(sys.argv[6],sys.argv[6:])\n"
 )
 
@@ -1074,9 +1112,26 @@ class _RuntimeTrace:
                 "complete": self.complete}
 
     def close(self):
-        for fd, _, _ in self.images.values():
-            os.close(fd)
+        owned_fds = tuple(dict.fromkeys(fd for fd, _, _ in self.images.values()))
         self.images.clear()
+        failure, notes = None, []
+        for fd in owned_fds:
+            try:
+                os.close(fd)
+            except BaseException as error:
+                if failure is None:
+                    failure = error
+                if len(notes) < 8:
+                    notes.append("_RuntimeTrace.close: " + type(error).__name__[:64])
+        if failure is not None:
+            try:
+                retained = getattr(failure, "__notes__", [])
+                if type(retained) is list:
+                    for note in notes[:max(0, 8 - len(retained))]:
+                        failure.add_note(note)
+            except BaseException:
+                pass
+            raise failure
 
 
 def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _CommandLimits,
@@ -1179,6 +1234,8 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
         {"status": "FAIL", "complete": False, "role": execution_role}
         if runtime_guard is not None else {"status": "NOT_APPLICABLE", "role": execution_role})
     started = time.monotonic()
+    effective_deadline = min(deadline, started + wall)
+    environment["OMNIGENIS_NATIVE_DEADLINE"] = repr(effective_deadline)
     proc, usage, code, trace = None, None, None, None
     reaped, killed_at, last_disk = False, None, started
     last_usage, members = started - 0.025, []
@@ -1199,12 +1256,13 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
 
     try:
         if runtime_guard is not None:
-            trace = _RuntimeTrace(runtime_guard, deadline)
+            trace = _RuntimeTrace(runtime_guard, effective_deadline)
         stdout_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         stderr_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with stdout_path.open("xb") as out, stderr_path.open("xb") as err, selectors.DefaultSelector() as selector:
             os.chmod(stdout_path, 0o600)
             os.chmod(stderr_path, 0o600)
+            _remaining(effective_deadline)
             proc = subprocess.Popen(bootstrap_argv, cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False,
                                     start_new_session=True, pass_fds=pass_fds)
@@ -1252,7 +1310,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     receipt["peak_sampled_group_rss_bytes"] = max(receipt["peak_sampled_group_rss_bytes"], group_rss)
                     if group_rss > limits.rss_bytes or group_cpu > cpu_limit:
                         code = code or "resource_limit_exceeded"
-                if time.monotonic() - started > wall or time.monotonic() >= deadline:
+                if time.monotonic() >= effective_deadline:
                     code = code or "deadline_exceeded"
                 if reaped and members:
                     code = code or "native_execution_failed"
@@ -1279,7 +1337,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
         receipt["user_seconds"], receipt["system_seconds"] = usage.ru_utime, usage.ru_stime
         if receipt["final_maxrss_bytes"] > limits.rss_bytes or usage.ru_utime + usage.ru_stime > cpu_limit:
             code = code or "resource_limit_exceeded"
-        if time.monotonic() - started > wall:
+        if time.monotonic() >= effective_deadline:
             code = code or "deadline_exceeded"
         if receipt["exit_code"] != 0:
             if receipt["exit_code"] in (-signal.SIGXCPU, -signal.SIGXFSZ):
@@ -1291,7 +1349,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
         _remaining(deadline)
         if trace is not None:
             trace.finish()
-        _remaining(min(deadline, started + wall))
+        _remaining(effective_deadline)
         receipt["status"] = "PASS"
     except BaseException as error:
         diagnostic = code or (error.code if isinstance(error, _Failure) else "native_execution_failed")
@@ -1362,15 +1420,20 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
             raise
         raise _Failure(diagnostic) from None
     finally:
+        active_error = sys.exc_info()[1]
+        finalization_error = None
         receipt["wall_seconds"] = round(time.monotonic() - started, 6)
         if trace is not None:
             receipt["runtime_binding"] = trace.receipt()
             try:
                 trace.close()
-            except (OSError, _Failure) as cleanup_error:
-                if receipt["status"] == "PASS":
-                    raise
+            except BaseException as cleanup_error:
                 note_cleanup_failure("trace_close", cleanup_error)
+                receipt["status"] = "FAIL"
+                receipt.setdefault("diagnostic", cleanup_error.code
+                                   if isinstance(cleanup_error, _Failure) else "native_execution_failed")
+                if active_error is None:
+                    finalization_error = cleanup_error
         if cleanup_errors:
             receipt["cleanup_failure"] = {
                 "status": "FAIL", "errors": cleanup_errors,
@@ -1384,11 +1447,29 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                 "group_exit_verified": group_exit_verified if trace is None else None,
                 "unreaped_leader_pid": proc.pid if proc is not None and not reaped else None,
             }
+        preserved_error = active_error if active_error is not None else finalization_error
+        if preserved_error is not None:
+            try:
+                notes = getattr(preserved_error, "__notes__", [])
+                if type(notes) is list:
+                    for row in cleanup_errors[:max(0, 8 - len(notes))]:
+                        preserved_error.add_note("_run_native." + row["stage"] + ": "
+                                                 + row["exception_type"][:64])
+            except BaseException:
+                pass
         try:
             _private_json(stdout_path.with_name(stdout_path.name + ".receipt.json"), receipt)
-        except (OSError, _Failure):
-            if receipt["status"] == "PASS":
+        except BaseException as storage_error:
+            if preserved_error is None:
                 raise
+            try:
+                notes = getattr(preserved_error, "__notes__", [])
+                if type(notes) is list and len(notes) < 8:
+                    preserved_error.add_note("_run_native.receipt: " + type(storage_error).__name__[:64])
+            except BaseException:
+                pass
+        if finalization_error is not None:
+            raise finalization_error
     return receipt
 
 
@@ -1625,18 +1706,38 @@ class _IndexView:
     def close(self):
         if self.closed:
             return
+        active_error = sys.exc_info()[1]
+        failure, notes = None, []
         try:
             self.retire()
-        except (OSError, _Failure):
-            # Failed calls still release descriptors; unfamiliar entries are retained.
-            pass
+        except BaseException as error:
+            # Unfamiliar entries stay in place; their retention is not success.
+            failure = error
+            notes.append("_IndexView.retire: " + type(error).__name__[:64])
         finally:
-            for fd in (*self.fds, self.parent_fd):
+            owned_fds = tuple(dict.fromkeys((*self.fds, self.parent_fd)))
+            self.closed = True
+            self.members = ()
+            self.directory_fd = self.parent_fd = None
+            for fd in owned_fds:
                 try:
                     os.close(fd)
-                except OSError:
-                    pass
-            self.closed = True
+                except BaseException as error:
+                    if failure is None:
+                        failure = error
+                    if len(notes) < 8:
+                        notes.append("_IndexView.close: " + type(error).__name__[:64])
+        target = active_error if active_error is not None else failure
+        if target is not None:
+            try:
+                retained = getattr(target, "__notes__", [])
+                if type(retained) is list:
+                    for note in notes[:max(0, 8 - len(retained))]:
+                        target.add_note(note)
+            except BaseException:
+                pass
+        if active_error is None and failure is not None:
+            raise failure
 
 
 def _bind_index_view(index_prefix, workspace, expected_files, deadline):
@@ -1711,14 +1812,37 @@ class _ObservedResources:
     runtime_guards: dict | None = None
 
     def close(self):
-        if self.index_view is not None:
-            self.index_view.close()
-        runtime_fds = {guard.loader_fd for guard in (self.runtime_guards or {}).values()}
-        for fd in (*self.executable_fds, *runtime_fds):
+        active_error = sys.exc_info()[1]
+        index_view, self.index_view = self.index_view, None
+        runtime_fds = tuple(guard.loader_fd for guard in (self.runtime_guards or {}).values())
+        owned_fds = tuple(dict.fromkeys((*self.executable_fds, *runtime_fds)))
+        self.executable_fds, self.runtime_guards = (), None
+        failure, notes = None, []
+        if index_view is not None:
+            try:
+                index_view.close()
+            except BaseException as error:
+                failure = error
+                notes.append("_ObservedResources.index_close: " + type(error).__name__[:64])
+        for fd in owned_fds:
             try:
                 os.close(fd)
-            except OSError:
+            except BaseException as error:
+                if failure is None:
+                    failure = error
+                if len(notes) < 8:
+                    notes.append("_ObservedResources.close: " + type(error).__name__[:64])
+        target = active_error if active_error is not None else failure
+        if target is not None:
+            try:
+                retained = getattr(target, "__notes__", [])
+                if type(retained) is list:
+                    for note in notes[:max(0, 8 - len(retained))]:
+                        target.add_note(note)
+            except BaseException:
                 pass
+        if active_error is None and failure is not None:
+            raise failure
 
 
 def _index_inventory(prefix):
@@ -1871,6 +1995,8 @@ def _observe_resources(resources: AlignmentResources, workspace: Path, deadline:
             "bwa_sha256": executor["executors"]["bwa"]["sha256"],
             "samtools_sha256": executor["executors"]["samtools"]["sha256"],
             "runtime_libraries_sha256": library_digest,
+            "zlib_compile_version": zlib.ZLIB_VERSION,
+            "zlib_runtime_version": zlib.ZLIB_RUNTIME_VERSION,
         }
         return _ObservedResources(contigs, reference_binding, executor_binding,
                                   tuple(identities), prefix, tuple(fds[:2]), index_view, runtime_guards)
@@ -1983,7 +2109,7 @@ def _iter_sam(path, contigs, read_group, deadline, *, sorted_required=False, nor
         previous = None
         while first is not None:
             _remaining(deadline)
-            record = _parse_sam_record(first[:-1], contigs, contig_names)
+            record = _parse_sam_record(first[:-1], contigs, contig_names, deadline=deadline)
             if sorted_required:
                 key = (record.rid if record.rid >= 0 else len(contigs), record.pos)
                 _require(previous is None or previous <= key, "coordinate_order_mismatch")
@@ -2050,18 +2176,23 @@ def _normalize_sam_header(source: Path, target: Path, *, contigs, read_group, de
     return _verify_file_identity(target, expected_content.hexdigest(), size, deadline, "input_identity_changed")
 
 
-def _cigar_ops(raw):
+def _cigar_ops(raw, deadline=None):
     if raw == b"*":
         return ()
     _require(len(raw) <= MAX_RECORD_BYTES and raw.isascii(), "malformed_output")
     text = raw.decode("ascii")
     operations = []
-    cursor = 0
+    cursor = query_bases = 0
     while cursor < len(text):
+        if deadline is not None and len(operations) % 256 == 0:
+            _remaining(deadline)
         match = _CIGAR.match(text, cursor)
         _require(match is not None, "malformed_output")
         n, op = match.groups()
         length = _integer(n.encode(), 1, 2**28 - 1)
+        if op in "MIS=X":
+            query_bases += length
+            _require(query_bases <= MAX_READ_BASES, "record_out_of_bounds")
         operations.append((length, op))
         cursor = match.end()
     _require(operations, "malformed_output")
@@ -2176,7 +2307,7 @@ def _check_record(record, contigs):
     return r
 
 
-def _parse_sam_record(line, contigs, contig_names):
+def _parse_sam_record(line, contigs, contig_names, deadline=None):
     fields = line.split(b"\t")
     _require(len(fields) >= 11, "malformed_output")
     rid = -1 if fields[2] == b"*" else contig_names.get(fields[2], -2)
@@ -2184,7 +2315,7 @@ def _parse_sam_record(line, contigs, contig_names):
     record = _Record(
         fields[0], _integer(fields[1], 0, 65535), rid,
         _integer(fields[3], 0, 2**31 - 1, "record_out_of_bounds") - 1,
-        _integer(fields[4], 0, 255), _cigar_ops(fields[5]), next_rid,
+        _integer(fields[4], 0, 255), _cigar_ops(fields[5], deadline=deadline), next_rid,
         _integer(fields[7], 0, 2**31 - 1, "record_out_of_bounds") - 1,
         _integer(fields[8], -(2**31), 2**31 - 1),
         None if fields[9] == b"*" else fields[9].upper(),
@@ -2228,12 +2359,25 @@ class _BgzfReader:
     def __init__(self, path, deadline):
         self.path, self.deadline = Path(path), deadline
         self.stream = _open_read(path, MAX_BAM_BYTES, "malformed_output")
-        self.identity = _fingerprint(os.fstat(self.stream.fileno()))
-        self.buffer = b""
-        self.buffer_pos = 0
-        self.pos = self.decoded = self.compressed = 0
-        self.blocks = {}
-        self.eof = False
+        try:
+            self.identity = _fingerprint(os.fstat(self.stream.fileno()))
+            self.buffer = b""
+            self.buffer_pos = 0
+            self.pos = self.decoded = self.compressed = 0
+            self.blocks = {}
+            self.eof = False
+        except BaseException as error:
+            stream, self.stream = self.stream, None
+            try:
+                stream.close()
+            except BaseException as cleanup_error:
+                try:
+                    notes = getattr(error, "__notes__", [])
+                    if type(notes) is list and len(notes) < 8:
+                        error.add_note("_BgzfReader.init_close: " + type(cleanup_error).__name__[:64])
+                except BaseException:
+                    pass
+            raise
 
     def _block(self):
         _remaining(self.deadline)
@@ -2856,24 +3000,25 @@ def _validate_alignment_outputs(snapshot, *, contigs, read_group, sam_path: Path
                      for name, length in contigs), "header_reference_mismatch")
     _require(read_group == _read_group(snapshot), "header_reference_mismatch")
     contig_names = {name.encode(): i for i, (name, _) in enumerate(contigs)}
-    source = _iter_sam(sam_path, contigs, read_group, deadline, contig_names=contig_names)
-    source_header = next(source)
-    source_records, projected_records, recoveries = _source_sam_proof(snapshot, source)
-    indexed = _iter_sam(indexed_path, contigs, read_group, deadline, sorted_required=True,
-                        contig_names=contig_names)
-    indexed_header = next(indexed)
-    indexed_records = Counter(_record_hash(r) for r in indexed)
-    native = _iter_sam(decoded_path, contigs, read_group, deadline, sorted_required=True,
-                       contig_names=contig_names)
-    native_header = next(native)
-    _require(indexed_header == native_header, "index_validation_failed")
-    _require(_check_header(source_header, contigs, read_group, sorted_required=False, normalized=True)
-             == _check_header(native_header, contigs, read_group, sorted_required=True, normalized=True),
-             "header_reference_mismatch")
-    physical = _BgzfReader(bam_path, deadline)
-    spans, full_records = [], Counter()
-    accounting = _Accounting(snapshot, read_group, source_records)
+    source = indexed = native = physical = None
     try:
+        source = _iter_sam(sam_path, contigs, read_group, deadline, contig_names=contig_names)
+        source_header = next(source)
+        source_records, projected_records, recoveries = _source_sam_proof(snapshot, source)
+        indexed = _iter_sam(indexed_path, contigs, read_group, deadline, sorted_required=True,
+                            contig_names=contig_names)
+        indexed_header = next(indexed)
+        indexed_records = Counter(_record_hash(r) for r in indexed)
+        native = _iter_sam(decoded_path, contigs, read_group, deadline, sorted_required=True,
+                           contig_names=contig_names)
+        native_header = next(native)
+        _require(indexed_header == native_header, "index_validation_failed")
+        _require(_check_header(source_header, contigs, read_group, sorted_required=False, normalized=True)
+                 == _check_header(native_header, contigs, read_group, sorted_required=True, normalized=True),
+                 "header_reference_mismatch")
+        physical = _BgzfReader(bam_path, deadline)
+        spans, full_records = [], Counter()
+        accounting = _Accounting(snapshot, read_group, source_records)
         header = _bam_header(physical, contigs, read_group)
         _require(header == native_header, "header_reference_mismatch")
         boundaries = {physical.pos}
@@ -2916,8 +3061,31 @@ def _validate_alignment_outputs(snapshot, *, contigs, read_group, sam_path: Path
         _verify_snapshot(snapshot, deadline)
         return result
     finally:
-        physical.close()
-        native.close()
+        active_error = sys.exc_info()[1]
+        owned_readers = (("physical", physical), ("native", native),
+                         ("indexed", indexed), ("source", source))
+        physical = native = indexed = source = None
+        failure, notes = None, []
+        for name, reader in owned_readers:
+            if reader is not None:
+                try:
+                    reader.close()
+                except BaseException as error:
+                    if failure is None:
+                        failure = error
+                    notes.append("_validate_alignment_outputs." + name + ": "
+                                 + type(error).__name__[:64])
+        target = active_error if active_error is not None else failure
+        if target is not None:
+            try:
+                retained = getattr(target, "__notes__", [])
+                if type(retained) is list:
+                    for note in notes[:max(0, 8 - len(retained))]:
+                        target.add_note(note)
+            except BaseException:
+                pass
+        if active_error is None and failure is not None:
+            raise failure
 
 
 def _bind_output(path, maximum, deadline):
@@ -2997,6 +3165,8 @@ def _promote(bam_bytes: bytes, bai_bytes: bytes, accepted_alignment: dict) -> Pa
         "bwa_sha256": executor["executors"]["bwa"]["sha256"],
         "samtools_sha256": executor["executors"]["samtools"]["sha256"],
         "runtime_libraries_sha256": executor["runtime_libraries_sha256"],
+        "zlib_compile_version": zlib.ZLIB_VERSION,
+        "zlib_runtime_version": zlib.ZLIB_RUNTIME_VERSION,
     }
     _require(accepted["reference_binding"] == expected_reference
              and accepted["executor_binding"] == expected_executor
@@ -3056,10 +3226,26 @@ def _save_terminal(workspace, result, started, *, replace=False, deadline=None, 
         result_path, terminal_path = workspace / "result.pending", workspace / "terminal.pending"
     else:
         if replace:
-            # Remove the seal before replacing any canonical document.
-            for name in ("terminal.json", "result.json", "result.pending", "terminal.pending",
+            # Seal removal is mandatory before touching another canonical document.
+            (workspace / "terminal.json").unlink(missing_ok=True)
+            cleanup_error, notes = None, []
+            for name in ("result.json", "result.pending", "terminal.pending",
                          "result.json.replacement", "terminal.json.replacement"):
-                (workspace / name).unlink(missing_ok=True)
+                try:
+                    (workspace / name).unlink(missing_ok=True)
+                except BaseException as error:
+                    if cleanup_error is None:
+                        cleanup_error = error
+                    notes.append("_save_terminal.unlink_" + name + ": " + type(error).__name__[:64])
+            if cleanup_error is not None:
+                try:
+                    retained = getattr(cleanup_error, "__notes__", [])
+                    if type(retained) is list:
+                        for note in notes[:max(0, 8 - len(retained))]:
+                            cleanup_error.add_note(note)
+                except BaseException:
+                    pass
+                raise cleanup_error
         result_path, terminal_path = workspace / "result.json", workspace / "terminal.json"
     _private_json(result_path, result.to_dict())
     _private_json(terminal_path, {
@@ -3096,7 +3282,7 @@ def align_paired_fastq(
     """
     started = time.monotonic()
     workspace, snapshot, observed = None, None, None
-    result = None
+    result, initiating_error = None, None
     try:
         _require(type(timeout_seconds) is int and 1 <= timeout_seconds <= 3600, "deadline_exceeded")
         deadline = started + timeout_seconds
@@ -3218,33 +3404,85 @@ def align_paired_fastq(
         result = _promote(bam_bytes, bai_bytes, accepted)
         _final_identity_readback(bindings, observed)
         _remaining(deadline)
+        owners, snapshot, observed = (snapshot, observed), None, None
+        cleanup_error, notes = None, []
+        for owner in owners:
+            try:
+                owner.close()
+            except BaseException as error:
+                if cleanup_error is None:
+                    cleanup_error = error
+                notes.append("align_paired_fastq.preseal_" + type(owner).__name__
+                             + ": " + type(error).__name__[:64])
+        if cleanup_error is not None:
+            try:
+                retained = getattr(cleanup_error, "__notes__", [])
+                if type(retained) is list:
+                    for note in notes[:max(0, 8 - len(retained))]:
+                        cleanup_error.add_note(note)
+            except BaseException:
+                pass
+            raise cleanup_error
+        _remaining(deadline)
         _save_terminal(workspace, result, started, deadline=deadline,
                        maximum=profiles["alignment"]["resource_budget"]["mutable_output_bytes"])
         return result
     except _Failure as error:
+        initiating_error = error
         result = _refusal(error.code)
-    except MemoryError:
+    except MemoryError as error:
+        initiating_error = error
         result = _refusal("resource_limit_exceeded")
-    except (OSError, TypeError, ValueError, KeyError, IndexError, OverflowError, struct.error):
+    except (OSError, TypeError, ValueError, KeyError, IndexError, OverflowError, struct.error) as error:
+        initiating_error = error
         result = _refusal("malformed_output")
     finally:
-        if snapshot is not None:
-            snapshot.close()
-        if observed is not None:
-            observed.close()
+        active_error = sys.exc_info()[1]
+        preserved_error = active_error if active_error is not None else initiating_error
+        owners, snapshot, observed = (snapshot, observed), None, None
+        notes = []
+        for owner in owners:
+            if owner is not None:
+                try:
+                    owner.close()
+                except BaseException as cleanup_error:
+                    notes.append("align_paired_fastq.failure_" + type(owner).__name__
+                                 + ": " + type(cleanup_error).__name__[:64])
+        if preserved_error is not None:
+            try:
+                retained = getattr(preserved_error, "__notes__", [])
+                if type(retained) is list:
+                    for note in notes[:max(0, 8 - len(retained))]:
+                        preserved_error.add_note(note)
+            except BaseException:
+                pass
     if workspace is not None:
         try:
             replace = any((workspace / name).exists() for name in (
                 "result.json", "terminal.json", "result.pending", "terminal.pending"))
             _save_terminal(workspace, result, started, replace=replace)
-        except (OSError, _Failure):
+        except BaseException as cleanup_error:
             # Preserve the initiating refusal; failed storage does not imply a saved terminal.
-            pass
+            if initiating_error is not None:
+                try:
+                    notes = getattr(initiating_error, "__notes__", [])
+                    if type(notes) is list and len(notes) < 8:
+                        initiating_error.add_note("align_paired_fastq.refusal_storage: "
+                                                  + type(cleanup_error).__name__[:64])
+                except BaseException:
+                    pass
         else:
             if replace:
                 try:
                     _private_json(workspace / "promotion-refusal.json", result.to_dict())
-                except (OSError, _Failure):
+                except BaseException as cleanup_error:
                     # Auxiliary logging cannot change a saved canonical refusal.
-                    pass
+                    if initiating_error is not None:
+                        try:
+                            notes = getattr(initiating_error, "__notes__", [])
+                            if type(notes) is list and len(notes) < 8:
+                                initiating_error.add_note("align_paired_fastq.refusal_log: "
+                                                          + type(cleanup_error).__name__[:64])
+                        except BaseException:
+                            pass
     return result
