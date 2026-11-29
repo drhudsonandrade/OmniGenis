@@ -439,12 +439,15 @@ class _Tee:
         try:
             _remaining(self.deadline)
             part = self.source.read(count)
-            self.output.write(part)
-            view = memoryview(part)
-            while view:
-                written = os.write(self.fd, view)
-                _require(written > 0, "resource_unavailable")
-                view = view[written:]
+            try:
+                self.output.write(part)
+                view = memoryview(part)
+                while view:
+                    written = os.write(self.fd, view)
+                    _require(written > 0, "resource_unavailable")
+                    view = view[written:]
+            except OSError:
+                raise _Failure("resource_unavailable") from None
             return part
         except _Failure as error:
             self.failure = error
@@ -1148,6 +1151,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
     reaped, killed_at, last_disk = False, None, started
     last_usage, members = started - 0.025, []
     cleanup_errors, trace_reaping_verified = [], False
+    remaining_group_member_ids, group_exit_verified = None, False
 
     def note_cleanup_failure(stage, error):
         cleanup_errors.append({
@@ -1274,21 +1278,42 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                 proc.returncode = trace.leader_exit
                 reaped = proc.returncode is not None
                 receipt["exit_code"] = proc.returncode
-            elif not reaped:
-                try:
-                    cleanup_deadline = time.monotonic() + 5
-                    while True:
-                        waited, wait_status, child_usage = os.wait4(proc.pid, os.WNOHANG)
-                        if waited:
-                            reaped, usage = True, child_usage
-                            proc.returncode = os.waitstatus_to_exitcode(wait_status)
-                            receipt["exit_code"] = proc.returncode
-                            break
-                        if time.monotonic() >= cleanup_deadline:
-                            raise _Failure("native_execution_failed")
-                        time.sleep(0.01)
-                except (OSError, _Failure) as cleanup_error:
-                    note_cleanup_failure("leader_wait", cleanup_error)
+            else:
+                cleanup_deadline = time.monotonic() + 5
+                wait_leader, observe_group = not reaped, True
+                while True:
+                    if wait_leader:
+                        try:
+                            waited, wait_status, child_usage = os.wait4(proc.pid, os.WNOHANG)
+                        except (OSError, _Failure) as cleanup_error:
+                            note_cleanup_failure("leader_wait", cleanup_error)
+                            wait_leader = False
+                        else:
+                            if waited:
+                                reaped, usage = True, child_usage
+                                proc.returncode = os.waitstatus_to_exitcode(wait_status)
+                                receipt["exit_code"] = proc.returncode
+                                wait_leader = False
+                    if observe_group:
+                        try:
+                            _, _, remaining_group_member_ids = _group_usage(proc.pid)
+                        except (OSError, _Failure) as cleanup_error:
+                            remaining_group_member_ids = None
+                            note_cleanup_failure("group_observation", cleanup_error)
+                            observe_group = False
+                        else:
+                            if not remaining_group_member_ids:
+                                group_exit_verified = True
+                                observe_group = False
+                    if not wait_leader and not observe_group:
+                        break
+                    if time.monotonic() >= cleanup_deadline:
+                        if wait_leader:
+                            note_cleanup_failure("leader_wait", _Failure("native_execution_failed"))
+                        if observe_group:
+                            note_cleanup_failure("group_wait", _Failure("native_execution_failed"))
+                        break
+                    time.sleep(0.01)
             if usage is not None:
                 receipt["final_maxrss_bytes"] = int(usage.ru_maxrss) * 1024
                 receipt["user_seconds"], receipt["system_seconds"] = usage.ru_utime, usage.ru_stime
@@ -1313,6 +1338,11 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                 "reaping_verified": trace_reaping_verified,
                 "remaining_tracee_ids": sorted(trace.tids) if trace is not None else None,
                 "remaining_tracees": len(trace.tids) if trace is not None else None,
+                "remaining_group_member_ids": (
+                    sorted(remaining_group_member_ids) if remaining_group_member_ids is not None else None),
+                "remaining_group_members": (
+                    len(remaining_group_member_ids) if remaining_group_member_ids is not None else None),
+                "group_exit_verified": group_exit_verified if trace is None else None,
                 "unreaped_leader_pid": proc.pid if proc is not None and not reaped else None,
             }
         try:
@@ -2509,6 +2539,7 @@ def _restore_sam_quality_sentinels(snapshot, *, contigs, read_group, sam_path, b
     physical = _BgzfReader(bam_path, deadline)
     captured = _CapturedBamReader(physical)
     created = False
+    initiating_failure = None
     try:
         with temporary.open("xb") as output:
             created = True
@@ -2555,10 +2586,34 @@ def _restore_sam_quality_sentinels(snapshot, *, contigs, read_group, sam_path, b
                               deadline, "input_identity_changed")
         _verify_snapshot(snapshot, deadline)
         os.replace(temporary, bam_path)
+    except BaseException as error:
+        initiating_failure = error
+        raise
     finally:
         physical.close()
         if created:
-            temporary.unlink(missing_ok=True)
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                if initiating_failure is None:
+                    raise
+                cleanup_receipt = {
+                    "status": "FAIL",
+                    "operation": "restore_sam_quality_sentinels",
+                    "initiating_exception_type": type(initiating_failure).__name__,
+                    "initiating_diagnostic": (
+                        initiating_failure.code if isinstance(initiating_failure, _Failure) else None),
+                    "cleanup_failure": {
+                        "stage": "temporary_unlink",
+                        "exception_type": type(cleanup_error).__name__,
+                        "errno": cleanup_error.errno,
+                    },
+                    "temporary_name": temporary.name,
+                }
+                try:
+                    _private_json(temporary.with_name("alignment-quality.cleanup.json"), cleanup_receipt)
+                except (OSError, _Failure):
+                    pass
 
 
 class _Accounting:
@@ -2688,6 +2743,12 @@ def _validate_bai(path, contigs, blocks, spans, boundaries, no_coordinate, deadl
         linear_positions = [virtual(value) if value else None for value in linear]
         nonzero = [value for value in linear_positions if value is not None]
         _require(nonzero == sorted(nonzero), "index_validation_failed")
+        # A query may start in any earlier window and still overlap a record.
+        linear_prefix_max, largest = [], None
+        for value in linear_positions:
+            if value is not None:
+                largest = value if largest is None else max(largest, value)
+            linear_prefix_max.append(largest)
         placed = by_ref[rid]
         mapped = sum(not (item[5] & 4) for item in placed)
         unmapped = len(placed) - mapped
@@ -2706,9 +2767,8 @@ def _validate_bai(path, contigs, blocks, spans, boundaries, no_coordinate, deadl
                 # Placed unmapped records also have one-base index spans.
                 last_window = (pos + width - 1) >> 14
                 _require(last_window < len(linear), "index_validation_failed")
-                for window in range(pos >> 14, last_window + 1):
-                    _require(linear_positions[window] is None or linear_positions[window] <= start,
-                             "index_validation_failed")
+                bound = linear_prefix_max[last_window]
+                _require(bound is None or bound <= start, "index_validation_failed")
         else:
             _require(not normal and metadata is None and count == 0, "index_validation_failed")
     remaining = len(raw) - reader.pos
