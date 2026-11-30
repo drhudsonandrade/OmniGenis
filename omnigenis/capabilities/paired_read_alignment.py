@@ -202,31 +202,30 @@ def _fingerprint(st):
 
 
 def _open_read(path, maximum, code):
-    fd = None
+    def opener(name, flags):
+        return os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+    stream = None
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        st = os.fstat(fd)
+        stream = open(path, "rb", opener=opener)
+        st = os.fstat(stream.fileno())
         _require(stat.S_ISREG(st.st_mode) and 0 <= st.st_size <= maximum, code)
-        stream = os.fdopen(fd, "rb")
-        fd = None  # The file object now owns the descriptor.
         return stream
-    except OSError:
-        raise _Failure(code) from None
-    finally:
-        if fd is not None:
-            active_error = sys.exc_info()[1]
-            owned_fd, fd = fd, None
+    except BaseException as error:
+        failure = _Failure(code) if isinstance(error, OSError) else error
+        if stream is not None:
             try:
-                os.close(owned_fd)
+                stream.close()
             except BaseException as cleanup_error:
-                if active_error is None:
-                    raise
                 try:
-                    notes = getattr(active_error, "__notes__", [])
+                    notes = getattr(failure, "__notes__", [])
                     if type(notes) is list and len(notes) < 8:
-                        active_error.add_note("_open_read.close: " + type(cleanup_error).__name__[:64])
+                        failure.add_note("_open_read.close: " + type(cleanup_error).__name__[:64])
                 except BaseException:
                     pass
+        if failure is error:
+            raise
+        raise failure from None
 
 
 def _read_bounded(path, maximum, code="malformed_output"):
@@ -426,13 +425,21 @@ def _validate_export(payload):
         raise _Failure("output_schema_failed") from None
 
 
-def _refusal(code):
+def _refusal(code, *, initiating_error=None):
     _require(code in _CODES, "malformed_output")
     payload = _payload(code=code)
     try:
         _validate_export(payload)
     except _Failure as validation_failure:
-        payload = _payload(code=validation_failure.code)
+        if initiating_error is None:
+            payload = _payload(code=validation_failure.code)
+        else:
+            try:
+                notes = getattr(initiating_error, "__notes__", [])
+                if type(notes) is list and len(notes) < 8:
+                    initiating_error.add_note("_refusal.validation: " + validation_failure.code)
+            except Exception:
+                pass
     return PairedReadAlignmentResult(_canonical(payload), ())
 
 
@@ -450,7 +457,6 @@ class _InputSnapshot:
     ordered_reads: tuple
 
     def close(self):
-        active_error = sys.exc_info()[1]
         owned_fds, self.fds = self.fds, ()
         failure, notes = None, []
         for fd in dict.fromkeys(owned_fds):
@@ -461,7 +467,7 @@ class _InputSnapshot:
                     failure = error
                 if len(notes) < 8:
                     notes.append("_InputSnapshot.close: " + type(error).__name__[:64])
-        target = active_error if active_error is not None else failure
+        target = failure
         if target is not None:
             try:
                 retained = getattr(target, "__notes__", [])
@@ -470,7 +476,7 @@ class _InputSnapshot:
                         target.add_note(note)
             except BaseException:
                 pass
-        if active_error is None and failure is not None:
+        if failure is not None:
             raise failure
 
 
@@ -651,8 +657,10 @@ def _private_json(path, value, *, replace=False):
     raw = _canonical(value) + b"\n"
     _require(len(raw) <= 65536, "resource_limit_exceeded")
     target = path.with_name(path.name + ".replacement") if replace else path
-    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "wb") as stream:
+    def opener(name, flags):
+        return os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+
+    with open(target, "wb", opener=opener) as stream:
         stream.write(raw)
         stream.flush()
         os.fsync(stream.fileno())
@@ -1137,7 +1145,7 @@ class _RuntimeTrace:
 def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _CommandLimits,
                 stdout_path: Path, stderr_path: Path, pass_fds: tuple[int, ...] = (),
                 index_view=None, runtime_guard=None, execution_role="LOCAL_CONTROL",
-                discovery_tool=None, sort_input=None) -> dict:
+                discovery_tool=None, sort_input=None, cpu=None) -> dict:
     """Supervise one owned process group; any failed bound is a refusal."""
     _remaining(deadline)
     _require(type(argv) is list and argv and all(type(x) is str and "\0" not in x for x in argv),
@@ -1152,7 +1160,16 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
              and stdout_path != stderr_path, "resource_unavailable")
     _require(_owned_size(cwd, index_view=index_view) <= limits.disk_bytes
              and shutil.disk_usage(cwd).free >= limits.free_disk_bytes, "resource_limit_exceeded")
-    cpu = min(os.sched_getaffinity(0))
+    _require(execution_role in ("LOCAL_CONTROL", "DISCOVERY_ONLY", "SCIENTIFIC_EXECUTOR"),
+             "executor_identity_mismatch")
+    try:
+        admitted_cpus = os.sched_getaffinity(0)
+    except OSError:
+        raise _Failure("executor_unavailable") from None
+    if cpu is None:
+        _require(execution_role == "LOCAL_CONTROL" and bool(admitted_cpus), "executor_unavailable")
+        cpu = min(admitted_cpus)
+    _require(type(cpu) is int and cpu >= 0 and cpu in admitted_cpus, "executor_unavailable")
     wall = min(float(limits.wall_seconds), _remaining(deadline))
     cpu_limit = max(1, math.ceil(wall))
     environment = {"PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C", "TZ": "UTC",
@@ -1165,8 +1182,6 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                "pass_fds": list(pass_fds),
                "bootstrap": {"interpreter": sys.executable, "version": platform.python_version(),
                              "flags": ["-I", "-S", "-B"], "code_sha256": _sha(_NATIVE_BOOTSTRAP.encode("ascii"))}}
-    _require(execution_role in ("LOCAL_CONTROL", "DISCOVERY_ONLY", "SCIENTIFIC_EXECUTOR"),
-             "executor_identity_mismatch")
     _require(execution_role != "SCIENTIFIC_EXECUTOR" or type(runtime_guard) is _RuntimeGuard,
              "executor_identity_mismatch")
     _require((execution_role == "DISCOVERY_ONLY") == (discovery_tool is not None),
@@ -1237,6 +1252,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
     effective_deadline = min(deadline, started + wall)
     environment["OMNIGENIS_NATIVE_DEADLINE"] = repr(effective_deadline)
     proc, usage, code, trace = None, None, None, None
+    initiating_error = None
     reaped, killed_at, last_disk = False, None, started
     last_usage, members = started - 0.025, []
     cleanup_errors, trace_reaping_verified = [], False
@@ -1262,6 +1278,10 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
         with stdout_path.open("xb") as out, stderr_path.open("xb") as err, selectors.DefaultSelector() as selector:
             os.chmod(stdout_path, 0o600)
             os.chmod(stderr_path, 0o600)
+            try:
+                _require(cpu in os.sched_getaffinity(0), "executor_unavailable")
+            except OSError:
+                raise _Failure("executor_unavailable") from None
             _remaining(effective_deadline)
             proc = subprocess.Popen(bootstrap_argv, cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False,
@@ -1352,6 +1372,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
         _remaining(effective_deadline)
         receipt["status"] = "PASS"
     except BaseException as error:
+        initiating_error = error
         diagnostic = code or (error.code if isinstance(error, _Failure) else "native_execution_failed")
         receipt["diagnostic"] = diagnostic
         if proc is not None:
@@ -1415,12 +1436,15 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                 receipt["final_maxrss_bytes"] = int(usage.ru_maxrss) * 1024
                 receipt["user_seconds"], receipt["system_seconds"] = usage.ru_utime, usage.ru_stime
         if isinstance(error, (KeyboardInterrupt, SystemExit)):
+            initiating_error = error
             raise
         if isinstance(error, _Failure) and error.code == diagnostic:
+            initiating_error = error
             raise
-        raise _Failure(diagnostic) from None
+        initiating_error = _Failure(diagnostic)
+        raise initiating_error from None
     finally:
-        active_error = sys.exc_info()[1]
+        active_error = initiating_error
         finalization_error = None
         receipt["wall_seconds"] = round(time.monotonic() - started, 6)
         if trace is not None:
@@ -1483,13 +1507,13 @@ def _limits(profiles, kind, *, output=16777216, file_bytes=536870912):
 
 def _command(profiles, workspace, label, argv, deadline, kind="control",
              stdout_path=None, output=16777216, file_bytes=536870912, pass_fds=(), index_view=None,
-             runtime_guard=None, discovery_tool=None, sort_input=None):
+             runtime_guard=None, discovery_tool=None, sort_input=None, cpu=None):
     stdout_path = stdout_path or workspace / f"{label}.stdout"
     _run_native([str(x) for x in argv], cwd=workspace, deadline=deadline,
                 limits=_limits(profiles, kind, output=output, file_bytes=file_bytes),
                 stdout_path=stdout_path, stderr_path=workspace / f"{label}.stderr",
                 pass_fds=pass_fds, index_view=index_view, runtime_guard=runtime_guard,
-                discovery_tool=discovery_tool, sort_input=sort_input,
+                discovery_tool=discovery_tool, sort_input=sort_input, cpu=cpu,
                 execution_role="DISCOVERY_ONLY" if label in ("bwa-libraries", "samtools-libraries")
                 else "SCIENTIFIC_EXECUTOR")
     return stdout_path
@@ -1686,6 +1710,7 @@ class _IndexView:
                  == self.directory_identity[:2], code)
         os.fchmod(self.directory_fd, 0o700)
         failed = False
+        unlink_error, notes = None, []
         targets = {"index" + suffix: f"/proc/self/fd/{fd}" for suffix, fd, _ in self.members}
         for name, expected in self.link_identities.items():
             try:
@@ -1696,7 +1721,22 @@ class _IndexView:
                     or os.readlink(name, dir_fd=self.directory_fd) != targets[name]):
                 failed = True
                 continue
-            os.unlink(name, dir_fd=self.directory_fd)
+            try:
+                os.unlink(name, dir_fd=self.directory_fd)
+            except OSError as error:
+                if unlink_error is None:
+                    unlink_error = error
+                if len(notes) < 8:
+                    notes.append("_IndexView.unlink: " + type(error).__name__[:64])
+        if unlink_error is not None:
+            try:
+                retained = getattr(unlink_error, "__notes__", [])
+                if type(retained) is list:
+                    for note in notes[:max(0, 8 - len(retained))]:
+                        unlink_error.add_note(note)
+            except BaseException:
+                pass
+            raise unlink_error
         _require(not failed and not os.listdir(self.directory_fd), code)
         _require(_fingerprint(os.stat(self.directory.name, dir_fd=self.parent_fd, follow_symlinks=False))[:2]
                  == self.directory_identity[:2], code)
@@ -1706,7 +1746,6 @@ class _IndexView:
     def close(self):
         if self.closed:
             return
-        active_error = sys.exc_info()[1]
         failure, notes = None, []
         try:
             self.retire()
@@ -1727,7 +1766,7 @@ class _IndexView:
                         failure = error
                     if len(notes) < 8:
                         notes.append("_IndexView.close: " + type(error).__name__[:64])
-        target = active_error if active_error is not None else failure
+        target = failure
         if target is not None:
             try:
                 retained = getattr(target, "__notes__", [])
@@ -1736,7 +1775,7 @@ class _IndexView:
                         target.add_note(note)
             except BaseException:
                 pass
-        if active_error is None and failure is not None:
+        if failure is not None:
             raise failure
 
 
@@ -1753,9 +1792,22 @@ def _bind_index_view(index_prefix, workspace, expected_files, deadline):
             try:
                 identity = _verify_index_fd(fd, expected_files[suffix], deadline)
                 _require(_fingerprint(path.lstat()) == identity["fingerprint"], "index_identity_mismatch")
-            except BaseException:
-                os.close(fd)
-                raise
+            except BaseException as error:
+                failure = _Failure("index_identity_mismatch") if isinstance(error, OSError) else error
+                owned_fd, fd = fd, None
+                try:
+                    os.close(owned_fd)
+                except BaseException as cleanup_error:
+                    try:
+                        notes = getattr(failure, "__notes__", [])
+                        if type(notes) is list and len(notes) < 8:
+                            failure.add_note("_bind_index_view.current_close: "
+                                             + type(cleanup_error).__name__[:64])
+                    except BaseException:
+                        pass
+                if failure is error:
+                    raise
+                raise failure from None
             members.append((suffix, fd, identity))
         parent_fd = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         directory = Path(tempfile.mkdtemp(prefix="index-view-", dir=workspace))
@@ -1779,25 +1831,43 @@ def _bind_index_view(index_prefix, workspace, expected_files, deadline):
         })
         return view
     except BaseException as error:
+        failure = _Failure("index_identity_mismatch") if isinstance(error, OSError) else error
+        notes = []
         if view is not None:
-            view.close()
+            try:
+                view.close()
+            except BaseException as cleanup_error:
+                notes.append("_bind_index_view.view_close: " + type(cleanup_error).__name__[:64])
         else:
             if directory is not None and parent_fd is not None and directory_identity is not None:
                 try:
                     _require(_fingerprint(os.stat(directory.name, dir_fd=parent_fd, follow_symlinks=False))[:2]
                              == directory_identity[:2], "index_identity_mismatch")
                     os.rmdir(directory.name, dir_fd=parent_fd)
-                except (OSError, _Failure):
-                    pass
-            for fd in [item[1] for item in members] + [directory_fd, parent_fd]:
-                if fd is not None:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-        if isinstance(error, OSError):
-            raise _Failure("index_identity_mismatch") from None
-        raise
+                except BaseException as cleanup_error:
+                    notes.append("_bind_index_view.directory_cleanup: "
+                                 + type(cleanup_error).__name__[:64])
+            owned_fds = tuple(dict.fromkeys(
+                fd for fd in [item[1] for item in members] + [directory_fd, parent_fd]
+                if fd is not None))
+            members, directory_fd, parent_fd = [], None, None
+            for fd in owned_fds:
+                try:
+                    os.close(fd)
+                except BaseException as cleanup_error:
+                    if len(notes) < 8:
+                        notes.append("_bind_index_view.registered_close: "
+                                     + type(cleanup_error).__name__[:64])
+        try:
+            retained = getattr(failure, "__notes__", [])
+            if type(retained) is list:
+                for note in notes[:max(0, 8 - len(retained))]:
+                    failure.add_note(note)
+        except BaseException:
+            pass
+        if failure is error:
+            raise
+        raise failure from None
 
 
 @dataclass(repr=False)
@@ -1810,9 +1880,9 @@ class _ObservedResources:
     executable_fds: tuple[int, int]
     index_view: _IndexView | None = None
     runtime_guards: dict | None = None
+    cpu: int | None = None
 
     def close(self):
-        active_error = sys.exc_info()[1]
         index_view, self.index_view = self.index_view, None
         runtime_fds = tuple(guard.loader_fd for guard in (self.runtime_guards or {}).values())
         owned_fds = tuple(dict.fromkeys((*self.executable_fds, *runtime_fds)))
@@ -1832,7 +1902,7 @@ class _ObservedResources:
                     failure = error
                 if len(notes) < 8:
                     notes.append("_ObservedResources.close: " + type(error).__name__[:64])
-        target = active_error if active_error is not None else failure
+        target = failure
         if target is not None:
             try:
                 retained = getattr(target, "__notes__", [])
@@ -1841,7 +1911,7 @@ class _ObservedResources:
                         target.add_note(note)
             except BaseException:
                 pass
-        if active_error is None and failure is not None:
+        if failure is not None:
             raise failure
 
 
@@ -1859,7 +1929,10 @@ def _observe_resources(resources: AlignmentResources, workspace: Path, deadline:
     _require(platform.system() == platform_profile["system"]
              and platform.machine() == platform_profile["machine"]
              and sys.byteorder == platform_profile["byte_order"], "executor_unavailable")
-    cpu = min(os.sched_getaffinity(0))
+    try:
+        cpu = min(os.sched_getaffinity(0))
+    except (OSError, ValueError):
+        raise _Failure("executor_unavailable") from None
     blocks = Path("/proc/cpuinfo").read_text().split("\n\n")
     flag_sets = []
     for block in blocks:
@@ -1889,7 +1962,7 @@ def _observe_resources(resources: AlignmentResources, workspace: Path, deadline:
                 fd = fds[0 if name == "bwa" else 1]
                 output = _command(profiles, workspace, f"{name}-libraries",
                                   [f"/proc/self/fd/{ldd_fd}", f"/proc/self/fd/{fd}"], deadline,
-                                  pass_fds=(ldd_fd, fd), discovery_tool=(ldd_fd, lp))
+                                  pass_fds=(ldd_fd, fd), discovery_tool=(ldd_fd, lp), cpu=cpu)
                 text = _read_bounded(output, 1048576, "executor_identity_mismatch").decode("ascii")
                 names = []
                 for raw in text.splitlines():
@@ -1942,10 +2015,10 @@ def _observe_resources(resources: AlignmentResources, workspace: Path, deadline:
             for i, name in enumerate(("bwa", "samtools"))
         }
         bwa_version = _command(profiles, workspace, "bwa-version", [f"/proc/self/fd/{fds[0]}", "version"],
-                               deadline, pass_fds=(fds[0],), runtime_guard=runtime_guards["bwa"])
+                               deadline, pass_fds=(fds[0],), runtime_guard=runtime_guards["bwa"], cpu=cpu)
         sam_version = _command(profiles, workspace, "samtools-version",
                                [f"/proc/self/fd/{fds[1]}", "--version"], deadline, pass_fds=(fds[1],),
-                               runtime_guard=runtime_guards["samtools"])
+                               runtime_guard=runtime_guards["samtools"], cpu=cpu)
         _require(_read_bounded(bwa_version, 65536).decode("ascii").strip() == "2.2.1", "executor_identity_mismatch")
         version_text = _read_bounded(sam_version, 65536).decode("ascii")
         _require(re.search(r"^samtools 1\.25\s*$", version_text, re.M)
@@ -1999,18 +2072,29 @@ def _observe_resources(resources: AlignmentResources, workspace: Path, deadline:
             "zlib_runtime_version": zlib.ZLIB_RUNTIME_VERSION,
         }
         return _ObservedResources(contigs, reference_binding, executor_binding,
-                                  tuple(identities), prefix, tuple(fds[:2]), index_view, runtime_guards)
-    except BaseException:
-        if index_view is not None:
+                                  tuple(identities), prefix, tuple(fds[:2]), index_view, runtime_guards, cpu=cpu)
+    except BaseException as error:
+        notes = []
+        owned_view, index_view = index_view, None
+        owned_fds, fds = tuple(dict.fromkeys(fds)), []
+        if owned_view is not None:
             try:
-                index_view.close()
-            except BaseException:
-                pass
-        for fd in fds:
+                owned_view.close()
+            except BaseException as cleanup_error:
+                notes.append("_observe_resources.index_close: " + type(cleanup_error).__name__[:64])
+        for fd in owned_fds:
             try:
                 os.close(fd)
-            except BaseException:
-                pass
+            except BaseException as cleanup_error:
+                if len(notes) < 8:
+                    notes.append("_observe_resources.close: " + type(cleanup_error).__name__[:64])
+        try:
+            retained = getattr(error, "__notes__", [])
+            if type(retained) is list:
+                for note in notes[:max(0, 8 - len(retained))]:
+                    error.add_note(note)
+        except BaseException:
+            pass
         raise
 
 
@@ -3001,6 +3085,7 @@ def _validate_alignment_outputs(snapshot, *, contigs, read_group, sam_path: Path
     _require(read_group == _read_group(snapshot), "header_reference_mismatch")
     contig_names = {name.encode(): i for i, (name, _) in enumerate(contigs)}
     source = indexed = native = physical = None
+    initiating_error = None
     try:
         source = _iter_sam(sam_path, contigs, read_group, deadline, contig_names=contig_names)
         source_header = next(source)
@@ -3060,8 +3145,11 @@ def _validate_alignment_outputs(snapshot, *, contigs, read_group, sam_path: Path
             raise _Failure("index_validation_failed") from None
         _verify_snapshot(snapshot, deadline)
         return result
+    except BaseException as error:
+        initiating_error = error
+        raise
     finally:
-        active_error = sys.exc_info()[1]
+        active_error = initiating_error
         owned_readers = (("physical", physical), ("native", native),
                          ("indexed", indexed), ("source", source))
         physical = native = indexed = source = None
@@ -3282,7 +3370,7 @@ def align_paired_fastq(
     """
     started = time.monotonic()
     workspace, snapshot, observed = None, None, None
-    result, initiating_error = None, None
+    result, initiating_error, refusal_code = None, None, None
     try:
         _require(type(timeout_seconds) is int and 1 <= timeout_seconds <= 3600, "deadline_exceeded")
         deadline = started + timeout_seconds
@@ -3316,11 +3404,20 @@ def align_paired_fastq(
                 deadline, "alignment", stdout_path=native_sam, output=MAX_SAM_BYTES,
                 pass_fds=(bwa_fd, *snapshot.fds, *observed.index_view.fds),
                 index_view=observed.index_view,
-                runtime_guard=(observed.runtime_guards or {}).get("bwa"),
+                runtime_guard=(observed.runtime_guards or {}).get("bwa"), cpu=observed.cpu,
             )
             bindings = {native_sam: _bind_output(native_sam, MAX_SAM_BYTES, deadline)}
-        except BaseException:
-            observed.index_view.close()
+        except BaseException as error:
+            try:
+                observed.index_view.close()
+            except BaseException as cleanup_error:
+                try:
+                    notes = getattr(error, "__notes__", [])
+                    if type(notes) is list and len(notes) < 8:
+                        error.add_note("align_paired_fastq.index_close: "
+                                       + type(cleanup_error).__name__[:64])
+                except BaseException:
+                    pass
             raise
         else:
             observed.index_view.retire()
@@ -3337,7 +3434,7 @@ def align_paired_fastq(
                 [samtools, *parameters["samtools_sort"], "-T", str(workspace / "sort-tmp"),
                  "-o", str(bam_path), f"/proc/self/fd/{canonical_fd}"], deadline, "sort",
                 pass_fds=(samtools_fd, canonical_fd),
-                runtime_guard=(observed.runtime_guards or {}).get("samtools"),
+                runtime_guard=(observed.runtime_guards or {}).get("samtools"), cpu=observed.cpu,
                 sort_input=(canonical_fd, bindings[canonical_sam], bindings[native_sam]),
             )
         _verify_output_bindings(bindings, deadline)
@@ -3349,20 +3446,20 @@ def align_paired_fastq(
             profiles, workspace, "index",
             [samtools, *parameters["samtools_index"], str(bam_path), str(bai_path)],
             deadline, "decode", file_bytes=MAX_BAI_BYTES, pass_fds=(samtools_fd,),
-            runtime_guard=(observed.runtime_guards or {}).get("samtools"),
+            runtime_guard=(observed.runtime_guards or {}).get("samtools"), cpu=observed.cpu,
         )
         _command(
             profiles, workspace, "decode",
             [samtools, *parameters["samtools_view"], str(bam_path)], deadline, "decode",
             stdout_path=decoded_path, output=MAX_SAM_BYTES, pass_fds=(samtools_fd,),
-            runtime_guard=(observed.runtime_guards or {}).get("samtools"),
+            runtime_guard=(observed.runtime_guards or {}).get("samtools"), cpu=observed.cpu,
         )
         _command(
             profiles, workspace, "indexed",
             [samtools, *parameters["samtools_indexed_view"], str(bam_path), str(bai_path),
              *(name for name, _ in observed.contigs), "*"], deadline, "decode",
             stdout_path=indexed_path, output=MAX_SAM_BYTES, pass_fds=(samtools_fd,),
-            runtime_guard=(observed.runtime_guards or {}).get("samtools"),
+            runtime_guard=(observed.runtime_guards or {}).get("samtools"), cpu=observed.cpu,
         )
         bindings.update({path: _bind_output(path, maximum, deadline) for path, maximum in (
             (decoded_path, MAX_SAM_BYTES), (indexed_path, MAX_SAM_BYTES),
@@ -3428,17 +3525,16 @@ def align_paired_fastq(
                        maximum=profiles["alignment"]["resource_budget"]["mutable_output_bytes"])
         return result
     except _Failure as error:
-        initiating_error = error
-        result = _refusal(error.code)
+        initiating_error, refusal_code = error, error.code
     except MemoryError as error:
-        initiating_error = error
-        result = _refusal("resource_limit_exceeded")
+        initiating_error, refusal_code = error, "resource_limit_exceeded"
     except (OSError, TypeError, ValueError, KeyError, IndexError, OverflowError, struct.error) as error:
+        initiating_error, refusal_code = error, "malformed_output"
+    except BaseException as error:
         initiating_error = error
-        result = _refusal("malformed_output")
+        raise
     finally:
-        active_error = sys.exc_info()[1]
-        preserved_error = active_error if active_error is not None else initiating_error
+        preserved_error = initiating_error
         owners, snapshot, observed = (snapshot, observed), None, None
         notes = []
         for owner in owners:
@@ -3456,12 +3552,13 @@ def align_paired_fastq(
                         preserved_error.add_note(note)
             except BaseException:
                 pass
+    result = _refusal(refusal_code, initiating_error=initiating_error)
     if workspace is not None:
         try:
             replace = any((workspace / name).exists() for name in (
                 "result.json", "terminal.json", "result.pending", "terminal.pending"))
             _save_terminal(workspace, result, started, replace=replace)
-        except BaseException as cleanup_error:
+        except Exception as cleanup_error:
             # Preserve the initiating refusal; failed storage does not imply a saved terminal.
             if initiating_error is not None:
                 try:
@@ -3469,13 +3566,13 @@ def align_paired_fastq(
                     if type(notes) is list and len(notes) < 8:
                         initiating_error.add_note("align_paired_fastq.refusal_storage: "
                                                   + type(cleanup_error).__name__[:64])
-                except BaseException:
+                except Exception:
                     pass
         else:
             if replace:
                 try:
                     _private_json(workspace / "promotion-refusal.json", result.to_dict())
-                except BaseException as cleanup_error:
+                except Exception as cleanup_error:
                     # Auxiliary logging cannot change a saved canonical refusal.
                     if initiating_error is not None:
                         try:
@@ -3483,6 +3580,6 @@ def align_paired_fastq(
                             if type(notes) is list and len(notes) < 8:
                                 initiating_error.add_note("align_paired_fastq.refusal_log: "
                                                           + type(cleanup_error).__name__[:64])
-                        except BaseException:
+                        except Exception:
                             pass
     return result
