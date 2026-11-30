@@ -1545,7 +1545,10 @@ def _sealed_copy(path, expected, deadline, *, script=False):
                      "executor_identity_mismatch")
         return fd, row
     except BaseException:
-        os.close(fd)
+        try:
+            os.close(fd)
+        except BaseException:
+            pass
         raise
 
 
@@ -3070,8 +3073,8 @@ def _validate_bai(path, contigs, blocks, spans, boundaries, no_coordinate, deadl
             _require(not normal and metadata is None and count == 0, "index_validation_failed")
     remaining = len(raw) - reader.pos
     _require(remaining in (0, 8), "index_validation_failed")
-    if remaining:
-        _require(reader.u64() == no_coordinate, "index_validation_failed")
+    effective_no_coordinate = reader.u64() if remaining else 0
+    _require(effective_no_coordinate == no_coordinate, "index_validation_failed")
     _require(reader.pos == len(raw), "index_validation_failed")
 
 
@@ -3316,7 +3319,7 @@ def _save_terminal(workspace, result, started, *, replace=False, deadline=None, 
         if replace:
             # Seal removal is mandatory before touching another canonical document.
             (workspace / "terminal.json").unlink(missing_ok=True)
-            cleanup_error, notes = None, []
+            cleanup_error, cancellation_error, notes = None, None, []
             for name in ("result.json", "result.pending", "terminal.pending",
                          "result.json.replacement", "terminal.json.replacement"):
                 try:
@@ -3324,7 +3327,11 @@ def _save_terminal(workspace, result, started, *, replace=False, deadline=None, 
                 except BaseException as error:
                     if cleanup_error is None:
                         cleanup_error = error
+                    if cancellation_error is None and isinstance(error, (KeyboardInterrupt, SystemExit)):
+                        cancellation_error = error
                     notes.append("_save_terminal.unlink_" + name + ": " + type(error).__name__[:64])
+            if cancellation_error is not None:
+                cleanup_error = cancellation_error
             if cleanup_error is not None:
                 try:
                     retained = getattr(cleanup_error, "__notes__", [])

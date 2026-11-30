@@ -1609,6 +1609,49 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
                     pass
 
     def test_t09a_executor_pin_mismatch_refuses(self):
+        # A close failure must preserve the exact initiating cancellation.
+        # Only the owned empty descriptor is real; no executor is launched.
+        sealed_original_close = os.close
+        for initiating in (KeyboardInterrupt("Constructed sealed-copy interruption"),
+                           SystemExit("Constructed sealed-copy exit")):
+            with self.subTest(sealed_copy_cancellation=type(initiating).__name__):
+                owned_fd = os.memfd_create("constructed-sealed-copy", os.MFD_CLOEXEC)
+                closed, close_attempts = [False], []
+                close_failure = OSError(5, "Constructed sealed-copy close failure")
+
+                def close_after_owned_failure(fd):
+                    if fd != owned_fd:
+                        return sealed_original_close(fd)
+                    close_attempts.append(fd)
+                    sealed_original_close(fd)
+                    closed[0] = True
+                    raise close_failure
+
+                try:
+                    with ExitStack() as sealed_patches:
+                        sealed_patches.enter_context(patch.object(
+                            self.api, "_verify_file_identity", return_value={"constructed": True}))
+                        sealed_patches.enter_context(patch.object(self.api.os, "access", return_value=True))
+                        sealed_patches.enter_context(patch.object(
+                            self.api.os, "memfd_create", return_value=owned_fd))
+                        sealed_patches.enter_context(patch.object(
+                            self.api, "_open_read", side_effect=initiating))
+                        sealed_patches.enter_context(patch.object(
+                            self.api.os, "close", side_effect=close_after_owned_failure))
+                        with self.assertRaises(type(initiating)) as sealed_cancelled:
+                            self.api._sealed_copy(
+                                self.work / "constructed-executor",
+                                {"sha256": "0" * 64, "size_bytes": 1},
+                                time.monotonic() + 10)
+                    self.assertIs(sealed_cancelled.exception, initiating)
+                    self.assertEqual(close_attempts, [owned_fd])
+                    with self.assertRaises(OSError) as closed_fd:
+                        os.fstat(owned_fd)
+                    self.assertEqual(closed_fd.exception.errno, 9)
+                finally:
+                    if not closed[0]:
+                        sealed_original_close(owned_fd)
+
         self.identity_refusal("unexecuted-tool", "executor_identity_mismatch")
         self.resource_gate_refusal("executor")
 
@@ -3373,6 +3416,26 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     link.unlink()
                 view.directory.rmdir()
 
+        def require_observed_sample_cadence(periodic, post_reap, phases, call_count):
+            self.assertGreaterEqual(len(post_reap), 1)
+            self.assertEqual(call_count, len(phases))
+            self.assertEqual(phases, ["periodic"] * len(periodic) + ["post_reap"] * len(post_reap))
+            # Actual reaping defines the final observation. Adjacent periodic
+            # samples constrain cadence only when two samples were observed.
+            for before, after in zip(periodic, periodic[1:]):
+                self.assertGreaterEqual(after - before, 0.020)
+
+        # Constructed observations cover a child that exits before either of
+        # the first two periodic samples, while retaining the measured-gap gate.
+        for periodic in ([], [100.0]):
+            with self.subTest(constructed_periodic_samples=len(periodic)):
+                require_observed_sample_cadence(
+                    periodic, [101.0], ["periodic"] * len(periodic) + ["post_reap"],
+                    len(periodic) + 1)
+        with self.assertRaises(AssertionError):
+            require_observed_sample_cadence(
+                [100.0, 100.01], [101.0], ["periodic", "periodic", "post_reap"], 3)
+
         original_launch = self.api.subprocess.Popen
         launched_pids, launched_processes = [], []
         launch_lock = threading.Lock()
@@ -3518,16 +3581,9 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 self.assertEqual(launches.call_count, 1)
                 self.assertNotIn("preexec_fn", launches.call_args.kwargs)
                 self.assertLess(time.monotonic() - started, 8)
-                self.assertGreaterEqual(len(samples), 2)
-                self.assertGreaterEqual(len(post_reap_samples), 1)
                 self.assertEqual(callback_jitter, [0.010])
-                self.assertEqual(usage_calls.call_count, len(sample_phases))
-                self.assertEqual(sample_phases,
-                                 ["periodic"] * len(samples) + ["post_reap"] * len(post_reap_samples))
-                # Actual leader reaping separates periodic supervision from forced
-                # final/cleanup observations; no cadence sample is dropped by position.
-                for before, after in zip(samples, samples[1:]):
-                    self.assertGreaterEqual(after - before, 0.020)
+                require_observed_sample_cadence(
+                    samples, post_reap_samples, sample_phases, usage_calls.call_count)
                 self.assertEqual(len(launched_pids), 1)
                 self.assertEqual(reaped_pids, launched_pids)
                 pid = launched_pids[0]
@@ -3581,6 +3637,179 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
             finally:
                 cleanup_live_leader(caller)
 
+        # Ownership covers the wait syscall and retirement bookkeeping as one
+        # critical section. A claimed but unretired group remains visible.
+        case = self
+
+        class FixtureGroupOwnership:
+            def __init__(self, lock, signal_group):
+                self.lock = lock
+                self.signal_group = signal_group
+                self.rows = {}
+
+            def _row(self, proc):
+                row = self.rows[proc.pid]
+                case.assertIs(row["process"], proc)
+                return row
+
+            def register(self, proc, owner, actor, *, cleaning=False):
+                with self.lock:
+                    case.assertNotIn(proc.pid, self.rows)
+                    self.rows[proc.pid] = {
+                        "process": proc, "owner": owner, "actor": actor,
+                        "state": "CLEANING" if cleaning else "ACTIVE", "leader_reaped": False}
+
+            def active(self):
+                with self.lock:
+                    return tuple(row["process"] for row in self.rows.values()
+                                 if row["state"] != "RETIRED")
+
+            def retired_ids(self):
+                with self.lock:
+                    return {pid for pid, row in self.rows.items() if row["state"] == "RETIRED"}
+
+            def is_retired(self, proc):
+                with self.lock:
+                    return self._row(proc)["state"] == "RETIRED"
+
+            def claim(self, proc, owner):
+                with self.lock:
+                    row = self._row(proc)
+                    if row["state"] == "RETIRED":
+                        return False
+                    actor = threading.current_thread()
+                    if row["owner"] is not owner:
+                        previous_actor = row["actor"]
+                        # A bounded join must establish the previous actor has
+                        # stopped before fallback can receive its ownership.
+                        if previous_actor.ident is None or previous_actor.is_alive():
+                            return False
+                        row["owner"], row["actor"] = owner, actor
+                    elif row["actor"] is not actor:
+                        return False
+                    row["state"] = "CLEANING"
+                    return True
+
+            def signal(self, proc, owner, signum):
+                with self.lock:
+                    row = self._row(proc)
+                    if (row["state"] == "RETIRED" or row["owner"] is not owner
+                            or row["actor"] is not threading.current_thread()):
+                        return False
+                    try:
+                        self.signal_group(proc.pid, signum)
+                    except ProcessLookupError:
+                        pass
+                    return True
+
+            def _retire_if_absent(self, row):
+                if row["leader_reaped"]:
+                    try:
+                        self.signal_group(row["process"].pid, 0)
+                    except ProcessLookupError:
+                        row["state"] = "RETIRED"
+
+            def wait(self, proc, owner, wait_owned):
+                with self.lock:
+                    row = self._row(proc)
+                    case.assertIs(row["owner"], owner, "Wait requires the exclusive ownership token")
+                    case.assertIs(row["actor"], threading.current_thread(),
+                                  "Wait requires the claimed cleanup actor")
+                    if row["state"] == "RETIRED":
+                        raise ChildProcessError("Owned fixture group is already retired")
+                    try:
+                        observed = wait_owned()
+                    except ChildProcessError:
+                        self._retire_if_absent(row)
+                        raise
+                    if observed[0] == proc.pid:
+                        row["leader_reaped"] = True
+                        proc.returncode = os.waitstatus_to_exitcode(observed[1])
+                    if observed[0]:
+                        self._retire_if_absent(row)
+                    return observed
+
+        # No child or real signal is used in these constructed race probes.
+        # The old snapshot must not acquire a claimed group, or act between
+        # its last wait result and the same owner's retirement bookkeeping.
+        for owner_kind in ("callback", "supervisor"):
+            with self.subTest(constructed_cleanup_owner=owner_kind):
+                fake_proc = SimpleNamespace(pid=42001, returncode=None)
+                owned_token, stale_token = object(), object()
+                kernel_reaped, allow_retirement, fallback_started = (
+                    threading.Event(), threading.Event(), threading.Event())
+                fallback_done = threading.Event()
+                fake_calls, owner_errors, stale_claims = [], [], []
+
+                def fake_signal_group(pid, signum):
+                    self.assertEqual((pid, signum), (fake_proc.pid, 0))
+                    fake_calls.append(("absence", pid))
+                    raise ProcessLookupError("Constructed group is absent after its last reap")
+
+                fake_ownership = FixtureGroupOwnership(threading.RLock(), fake_signal_group)
+
+                def constructed_last_wait():
+                    fake_calls.append(("wait", fake_proc.pid))
+                    kernel_reaped.set()
+                    self.assertTrue(allow_retirement.wait(2), "Constructed retirement barrier expired")
+                    return fake_proc.pid, 0
+
+                def owned_wait_then_retire():
+                    try:
+                        fake_ownership.wait(fake_proc, owned_token, constructed_last_wait)
+                    except BaseException as error:
+                        owner_errors.append(error)
+
+                def stale_fallback():
+                    try:
+                        fallback_started.set()
+                        claimed = fake_ownership.claim(fake_proc, stale_token)
+                        stale_claims.append(claimed)
+                        if claimed:
+                            fake_ownership.signal(fake_proc, stale_token, self.api.signal.SIGKILL)
+                            fake_ownership.wait(fake_proc, stale_token, constructed_last_wait)
+                    except BaseException as error:
+                        owner_errors.append(error)
+                    finally:
+                        fallback_done.set()
+
+                owner_actor = threading.Thread(target=owned_wait_then_retire, daemon=True)
+                fallback_actor = threading.Thread(target=stale_fallback, daemon=True)
+                fake_ownership.register(
+                    fake_proc, owned_token, owner_actor, cleaning=owner_kind == "callback")
+                self.assertEqual(fake_ownership.active(), (fake_proc,))
+                self.assertFalse(fake_ownership.claim(fake_proc, stale_token))
+                self.assertFalse(fake_ownership.signal(fake_proc, stale_token, self.api.signal.SIGKILL))
+                with self.assertRaises(AssertionError):
+                    fake_ownership.wait(fake_proc, stale_token, constructed_last_wait)
+                self.assertEqual(fake_calls, [])
+                try:
+                    owner_actor.start()
+                    self.assertTrue(kernel_reaped.wait(2), "Constructed last wait was not reached")
+                    fallback_actor.start()
+                    self.assertTrue(fallback_started.wait(2), "Constructed fallback did not start")
+                    self.assertFalse(fallback_done.wait(0.01),
+                                     "Fallback bypassed the held reap-to-retirement lock")
+                finally:
+                    allow_retirement.set()
+                    if owner_actor.ident is not None:
+                        owner_actor.join(2)
+                    if fallback_actor.ident is not None:
+                        fallback_actor.join(2)
+                self.assertFalse(owner_actor.is_alive())
+                self.assertFalse(fallback_actor.is_alive())
+                self.assertEqual(owner_errors, [])
+                self.assertEqual(stale_claims, [False])
+                self.assertEqual(fake_calls, [("wait", fake_proc.pid), ("absence", fake_proc.pid)])
+                self.assertEqual(fake_proc.returncode, 0)
+                self.assertEqual(fake_ownership.active(), ())
+                self.assertEqual(fake_ownership.retired_ids(), {fake_proc.pid})
+                self.assertFalse(fake_ownership.claim(fake_proc, stale_token))
+                self.assertFalse(fake_ownership.signal(fake_proc, stale_token, self.api.signal.SIGKILL))
+                with self.assertRaises(AssertionError):
+                    fake_ownership.wait(fake_proc, stale_token, constructed_last_wait)
+                self.assertEqual(fake_calls, [("wait", fake_proc.pid), ("absence", fake_proc.pid)])
+
         # Observe a real same-group descendant before arming the timeout and
         # after product cleanup. Fixture cleanup cannot satisfy the product proof.
         def live_owned_group(late_registration, *, graceful_control=False):
@@ -3603,8 +3832,11 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 descendant_reaped_path = group_work / "descendant-reaped.json"
                 group_processes, group_failures, group_results, created_pids = [], [], [], []
                 terminal_observations = []
-                retired_group_ids, fallback_signal_attempts, bootstrap_cutoffs = set(), [], []
-                registration_lock = threading.Lock()
+                fallback_signal_attempts, bootstrap_cutoffs = [], []
+                registration_lock = threading.RLock()
+                group_ownership = FixtureGroupOwnership(registration_lock, os.killpg)
+                supervisor_owner, callback_owner, fallback_owner = object(), object(), object()
+                cleanup_started = [False]
                 registration_done = threading.Event()
                 pid_captured = threading.Event()
                 release_registration = threading.Event()
@@ -3650,35 +3882,48 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 ))
 
                 def registered_processes():
-                    with registration_lock:
-                        return tuple(proc for proc in group_processes
-                                     if proc.pid not in retired_group_ids)
+                    return group_ownership.active()
 
-                def signal_owned_group(proc):
-                    with registration_lock:
-                        if proc.pid in retired_group_ids:
-                            return
+                def signal_owned_group(proc, owner):
+                    if group_ownership.signal(proc, owner, self.api.signal.SIGKILL):
                         fallback_signal_attempts.append(proc.pid)
-                        try:
-                            os.killpg(proc.pid, self.api.signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
 
-                def reap_owned_group(proc, end):
+                def reap_owned_group(proc, owner, end):
                     while time.monotonic() < end:
+                        if group_ownership.is_retired(proc):
+                            return True
                         try:
-                            waited, _ = os.waitpid(-proc.pid, os.WNOHANG)
+                            observed = group_ownership.wait(
+                                proc, owner, lambda: os.waitpid(-proc.pid, os.WNOHANG))
                         except ChildProcessError:
-                            try:
-                                os.killpg(proc.pid, 0)
-                            except ProcessLookupError:
-                                with registration_lock:
-                                    retired_group_ids.add(proc.pid)
-                                return True
-                            waited = 0
-                        if not waited:
+                            observed = (0, 0)
+                        if group_ownership.is_retired(proc):
+                            return True
+                        if not observed[0]:
                             time.sleep(0.01)
-                    return False
+                    return group_ownership.is_retired(proc)
+
+                def cleanup_owned_fixture():
+                    cleanup_started[0] = True
+                    with registration_lock:
+                        shutdown_started.set()
+                    if armed_at[0] is None:
+                        armed_at[0] = time.monotonic()
+                    release_registration.set()
+                    if descendant_caller is not None and descendant_caller.ident is not None:
+                        descendant_caller.join(8)
+                        self.assertFalse(descendant_caller.is_alive(),
+                                         "Owned supervisor exceeded bounded fixture cleanup")
+                    # A stopped previous actor is required for every handoff.
+                    # CLEANING entries are included here and in the final gate.
+                    for proc in registered_processes():
+                        self.assertTrue(group_ownership.claim(proc, fallback_owner),
+                                        "Owned group still has an active cleanup owner")
+                        signal_owned_group(proc, fallback_owner)
+                        self.assertTrue(reap_owned_group(proc, fallback_owner, time.monotonic() + 2),
+                                        "Owned live-control group was not fully reaped")
+                    self.assertEqual(registered_processes(), (),
+                                     "Unretired groups remain after bounded fixture cleanup")
 
                 def capture_group_launch(*args, **kwargs):
                     # This live fixture has a separate bounded startup watchdog.
@@ -3698,13 +3943,16 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     if late_registration and not release_registration.wait(10):
                         registration_expired.append(proc.pid)
                     with registration_lock:
-                        group_processes.append(proc)
                         closed = shutdown_started.is_set()
+                        group_processes.append(proc)
+                        group_ownership.register(
+                            proc, callback_owner if closed else supervisor_owner,
+                            threading.current_thread(), cleaning=closed)
                     if closed:
                         # The wrapper retains ownership of a launch registered
                         # after closure; it never returns an already-reaped Popen.
-                        signal_owned_group(proc)
-                        retired = reap_owned_group(proc, time.monotonic() + 2)
+                        signal_owned_group(proc, callback_owner)
+                        retired = reap_owned_group(proc, callback_owner, time.monotonic() + 2)
                         late_retirements.append((proc.pid, retired))
                         registration_done.set()
                         self.assertTrue(retired, "Late launch retirement did not complete")
@@ -3718,7 +3966,10 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     self.assertEqual(len(owned), 1)
                     self.assertIn(pid, (owned[0], -owned[0]))
                     self.assertEqual(options, os.WNOHANG)
-                    observed = original_wait4(pid, options)
+                    with registration_lock:
+                        proc = next(proc for proc in group_processes if proc.pid == abs(pid))
+                    observed = group_ownership.wait(
+                        proc, supervisor_owner, lambda: original_wait4(pid, options))
                     if observed[0]:
                         terminal_observations.append((observed[0], observed[1]))
                     return observed
@@ -3759,7 +4010,11 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                             patch.object(self.api, "_NATIVE_BOOTSTRAP", fixture_bootstrap), \
                             patch.object(self.api.os, "wait4", side_effect=observe_owned_wait4), \
                             patch.object(self.api, "time", SimpleNamespace(
-                                monotonic=supervisor_now, sleep=time.sleep)):
+                                monotonic=supervisor_now, sleep=time.sleep)), \
+                            ExitStack() as group_cleanup:
+                        # Run bounded cleanup before withdrawing the supervisor
+                        # observer; every possible waiter retains the same registry.
+                        group_cleanup.callback(cleanup_owned_fixture)
                         descendant_caller.start()
                         ready_deadline = fixture_startup_cutoff
                         while descendant_caller.is_alive() and time.monotonic() < ready_deadline:
@@ -3822,8 +4077,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                             for exited_pid in (leader_pid, descendant_pid):
                                 with self.assertRaises(ProcessLookupError):
                                     os.kill(exited_pid, 0)
-                            with registration_lock:
-                                retired_group_ids.add(leader_pid)
+                            self.assertIn(leader_pid, group_ownership.retired_ids())
                             self.assertEqual(registered_processes(), ())
                             group_receipt = json.loads((group_work / "group.stdout.receipt.json").read_text())
                             self.assertEqual(group_receipt["status"], "PASS" if graceful_control else "FAIL")
@@ -3833,31 +4087,8 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                                 self.assertEqual(group_receipt["exit_code"], -self.api.signal.SIGKILL)
                 finally:
                     try:
-                        with registration_lock:
-                            shutdown_started.set()
-                            initial_processes = tuple(group_processes)
-                        if armed_at[0] is None:
-                            armed_at[0] = time.monotonic()
-                        for proc in initial_processes:
-                            signal_owned_group(proc)
-                        release_registration.set()
-                        if descendant_caller is not None and descendant_caller.ident is not None:
-                            descendant_caller.join(2)
-                        # Refresh after the bounded join. The callback retires
-                        # any process registered after either snapshot.
-                        for proc in registered_processes():
-                            signal_owned_group(proc)
-                            self.assertTrue(reap_owned_group(proc, time.monotonic() + 2),
-                                            "Owned live-control group was not fully reaped")
-                        if descendant_caller is not None and descendant_caller.ident is not None:
-                            descendant_caller.join(1)
-                        for proc in registered_processes():
-                            signal_owned_group(proc)
-                            self.assertTrue(reap_owned_group(proc, time.monotonic() + 2),
-                                            "Late owned group was not fully reaped")
-                        if descendant_caller is not None and descendant_caller.ident is not None:
-                            self.assertFalse(descendant_caller.is_alive(),
-                                             "Owned supervisor exceeded bounded fixture cleanup")
+                        if not cleanup_started[0]:
+                            cleanup_owned_fixture()
                     finally:
                         if subreaper_set:
                             self.assertEqual(libc.prctl(36, previous_subreaper.value, 0, 0, 0), 0)
@@ -3866,7 +4097,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                             self.assertEqual(restored_subreaper.value, previous_subreaper.value)
                 self.assertEqual(registration_expired, [])
                 self.assertEqual(registered_processes(), ())
-                self.assertEqual(retired_group_ids, {observed_pids["leader"]})
+                self.assertEqual(group_ownership.retired_ids(), {observed_pids["leader"]})
                 if not late_registration:
                     self.assertEqual(fallback_signal_attempts, [])
                 if late_registration:
@@ -4107,6 +4338,35 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
         snapshot = self.snapshot(r1, r2)
         paths, _ = self.vectors(record_vectors(r1, r2))
         correct_bai = paths["bai_path"].read_bytes()
+        # An omitted n_no_coor trailer denotes zero; it cannot erase records
+        # whose absence of coordinates was observed independently in the BAM.
+        self.assertEqual(correct_bai[-8:], struct.pack("<Q", 0))
+        paths["bai_path"].write_bytes(correct_bai[:-8])
+        try:
+            self.assertEqual(self.validate(snapshot, paths)["no_coordinate"], 0)
+        finally:
+            paths["bai_path"].write_bytes(correct_bai)
+
+        unplaced_records = record_vectors(r1, r2)
+        for row, original in zip(
+                unplaced_records[:2], (fastq_records(r1, 1)[0], fastq_records(r2, 2)[0])):
+            row.update(flag=77 if original[1] == 1 else 141, ref=-1, pos=-1, mapq=0, cigar=[],
+                       next_ref=-1, next_pos=-1, tlen=0, seq=original[2], qual=original[3],
+                       tags=[("RG", "Z", RG["ID"])])
+        unplaced_paths, _ = self.vectors(unplaced_records)
+        unplaced_bai = unplaced_paths["bai_path"].read_bytes()
+        self.assertEqual(unplaced_bai[-8:], struct.pack("<Q", 2))
+        with_trailer = self.validate(snapshot, unplaced_paths)
+        self.assertEqual((with_trailer["primary"], with_trailer["primary_unmapped"],
+                          with_trailer["no_coordinate"]), (len(unplaced_records), 2, 2))
+        unplaced_paths["bai_path"].write_bytes(unplaced_bai[:-8])
+        try:
+            with self.assertRaises(self.api._Failure) as missing_nonzero_trailer:
+                self.validate(snapshot, unplaced_paths)
+            self.assertEqual(missing_nonzero_trailer.exception.code, "index_validation_failed")
+        finally:
+            unplaced_paths["bai_path"].write_bytes(unplaced_bai)
+
         wrong = correct_bai[:-8] + struct.pack("<Q", 1)
         paths["bai_path"].write_bytes(wrong)
         self.failure("index_validation_failed", lambda: self.validate(snapshot, paths))
@@ -4348,6 +4608,56 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
         crossing_paths["bai_path"].write_bytes(sparse_bai)
 
     def test_t16_atomic_schema_refusal_determinism_and_invariance(self):
+        # Rollback attempts every owned path even when an ordinary error is
+        # followed by cancellations; the first cancellation remains authoritative.
+        rollback_original_unlink = Path.unlink
+        rollback_names = ("terminal.json", "result.json", "result.pending", "terminal.pending",
+                          "result.json.replacement", "terminal.json.replacement")
+        for first_cancel, later_cancel in (
+                (KeyboardInterrupt("Constructed rollback interruption"),
+                 SystemExit("Constructed later rollback exit")),
+                (SystemExit("Constructed rollback exit"),
+                 KeyboardInterrupt("Constructed later rollback interruption"))):
+            with self.subTest(rollback_cancellation=type(first_cancel).__name__):
+                cancellation_workspace = self.work / ("rollback-" + type(first_cancel).__name__)
+                cancellation_workspace.mkdir()
+                for name in rollback_names:
+                    (cancellation_workspace / name).write_bytes(b"constructed-owned-rollback")
+                cancellation_attempts = []
+                ordinary_unlink_error = OSError(5, "Constructed earlier rollback unlink failure")
+
+                def mixed_rollback_unlink(path, *args, **kwargs):
+                    if path.parent != cancellation_workspace:
+                        return rollback_original_unlink(path, *args, **kwargs)
+                    cancellation_attempts.append(path.name)
+                    if path.name == "result.json":
+                        raise ordinary_unlink_error
+                    if path.name == "result.pending":
+                        raise first_cancel
+                    if path.name == "terminal.pending":
+                        raise later_cancel
+                    return rollback_original_unlink(path, *args, **kwargs)
+
+                try:
+                    with patch.object(Path, "unlink", new=mixed_rollback_unlink), \
+                            patch.object(self.api, "_private_json", side_effect=AssertionError(
+                                "Rollback failure must not republish a terminal pair")) as no_republish:
+                        with self.assertRaises(type(first_cancel)) as rollback_cancelled:
+                            self.api._save_terminal(
+                                cancellation_workspace, self.api._refusal("deadline_exceeded"),
+                                time.monotonic(), replace=True)
+                    self.assertIs(rollback_cancelled.exception, first_cancel)
+                    self.assertEqual(cancellation_attempts, list(rollback_names))
+                    no_republish.assert_not_called()
+                    self.assertFalse((cancellation_workspace / "terminal.json").exists())
+                    self.assertFalse((cancellation_workspace / "result.json.replacement").exists())
+                    self.assertFalse((cancellation_workspace / "terminal.json.replacement").exists())
+                    self.assertTrue(all((cancellation_workspace / name).exists()
+                                        for name in ("result.json", "result.pending", "terminal.pending")))
+                finally:
+                    for name in rollback_names:
+                        rollback_original_unlink(cancellation_workspace / name, missing_ok=True)
+
         r1, r2 = fixture_pair()
         snapshot = self.snapshot(r1, r2)
         records = record_vectors(r1, r2)
