@@ -1511,6 +1511,13 @@ def _monitor(a,child,sock,wake):
         if not done: channels.append(sock)
         ready=select.select(channels,[],[],max(0,until-now)/1e9)[0]
         now=a.check()
+        if done and now>=due and child.handle not in ready:
+            # The timed select may have expired immediately before exit.
+            # Only after the authenticated closing handoff, refresh the same
+            # channels once without waiting. A live pidfd still needs the
+            # due census, and cancellation still precedes terminal wait.
+            ready=set(ready).union(select.select(channels,[],[],0)[0])
+            now=a.check()
         if wake in ready:
             data=os.read(wake,4096)
             require(not data, 'body cancellation signal '+str(list(data[:8])))
