@@ -20,7 +20,8 @@ final['terminal_group_replacement']=dict(start_ns=214000000,end_ns=219000000,
 r=dict(readonly_collector_group_recheck=True,failure=None,body_wait4=dict(pid=22,exitcode=0),terminal_group_recheck_enabled=True,terminal_group_recheck_debits=1,samples=[pre,final])
 kw=dict(entry_ns=10000000,deadline_ns=500000000,body_pid=22,owner_pid=10,
     cfg=dict(interval_ns=100000000,max_scan_ns=150000000,max_gap_ns=200000000,reap_ns=25000000),rss_limit=100000,phase='before')
-assert check(r,**kw)['count']==1
+if check(r,**kw)['count']!=1:
+    raise AssertionError('valid group-recheck receipt refused')
 def refuse(edit, *, message=None, **extra):
     rr=copy.deepcopy(r)
     edit(rr,rr['samples'][1],rr['samples'][1]['incomplete_measurements'][0]['terminal_group_recheck'])
@@ -67,7 +68,8 @@ x=copy.deepcopy(r)
 x['samples'][1].pop('incomplete_measurements')
 x['samples'][1].pop('terminal_group_replacement')
 x['terminal_group_recheck_debits']=0
-assert check(x,**kw)['count']==0
+if check(x,**kw)['count']!=0:
+    raise AssertionError('valid zero-debit receipt refused')
 zero_over=copy.deepcopy(x)
 zero_over['samples'][1]['incomplete_measurements']=[dict(complete=False,
     members=[dict(body,rss_bytes=100001)],partial_rss_bytes=100001)]
