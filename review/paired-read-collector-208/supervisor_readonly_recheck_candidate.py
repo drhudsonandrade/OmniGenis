@@ -799,6 +799,8 @@ class Accounting:
         duration=end-start
         require(end<self.deadline and gap<=self.cfg['max_gap_ns'] and duration<=self.cfg['max_scan_ns'],
                 'deadline, scan or sample gap exceeded')
+        if self.work_active:
+            require(end < self.deadline-self.cfg['reap_ns'], 'phase deadline cleanup reserve reached')
         total=_rss_sum(row['rss_bytes'] for row in rows)
         r=self.receipt
         require(len(r['samples'])<MAX_SAMPLES and self.nmembers+len(rows)<=MAX_MEMBER_RECORDS,
@@ -1113,6 +1115,13 @@ class DirectPin:
         self.birth=_stat(proc,pid)[0][1]
 
     def proof(self,a,before=None):
+        return self._proof(a,before,retirement=False)
+
+    def retirement_proof(self,a,before=None):
+        # Cleanup alone may stop an owned group that is not yet waitable.
+        return self._proof(a,before,retirement=True)
+
+    def _proof(self,a,before,*,retirement):
         pid=self.pid
         if before: before()
         require(_fd_identity(self.proc)==self.proc_id and _fd_identity(self.handle)==self.handle_id and
@@ -1129,8 +1138,11 @@ class DirectPin:
             require(terminal.si_pid==pid and terminal.si_code in (os.CLD_EXITED,os.CLD_KILLED,os.CLD_DUMPED),
                     'unexpected targeted wait eligibility')
         if before: before()
-        _actor(self.proc,pid,a.cfg,terminal=terminal is not None)
-        if info[2]:
+        # A dead leader cannot fork. Keep all identity, credential and
+        # namespace checks; only its future-child namespace is irrelevant.
+        retiring_exited_leader=retirement and info[2] and terminal is None
+        _actor(self.proc,pid,a.cfg,terminal=terminal is not None or retiring_exited_leader)
+        if info[2] and not retiring_exited_leader:
             _single_terminal_leader(self.proc,pid)
             require(terminal is not None, 'exited leader without terminal group wait')
         if before: before()
@@ -1354,7 +1366,7 @@ class Custody:
                 time_left()
                 if not self.reap(end) and self.pin is not None:
                     try:
-                        _root_view(a,before=time_left); proof=self.pin.proof(a,time_left)
+                        _root_view(a,before=time_left); proof=self.pin.retirement_proof(a,time_left)
                     except (ValueError,OSError) as exc:
                         time_left()
                         r['cleanup'].append('no proven original pidfd stop: '+str(exc)[:256])
@@ -1401,13 +1413,13 @@ class Custody:
                         fds=ExitStack(); all_pins.callback(fds.close)
                         proc=os.open('/proc/'+str(pid),DIR); fds.callback(os.close,proc)
                         time_left(); handle=os.pidfd_open(pid,0); fds.callback(os.close,handle)
-                        time_left(); pin=DirectPin(pid,proc,handle); proof=pin.proof(a,time_left); in_bound()
+                        time_left(); pin=DirectPin(pid,proc,handle); proof=pin.retirement_proof(a,time_left); in_bound()
                         key=(pid,pin.birth,*pin.proc_id[:2]); require(key not in identities,'duplicate retired identity')
                         identities.add(key)
                         row=dict(proof=proof,verified_ns=clock()); ret['adoptees'].append(row)
                         active[pid]=pin,row,fds
                     pin,row,fds=active[pid]
-                    time_left(); proof=pin.proof(a,time_left); in_bound()
+                    time_left(); proof=pin.retirement_proof(a,time_left); in_bound()
                     if proof['terminal']:
                         time_left(); who,status,usage=os.wait4(pid,os.WNOHANG|WALL); returned=clock()
                         require(who==pid,'targeted reap returned no matching child')
