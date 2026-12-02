@@ -1,5 +1,6 @@
 import os
 import signal
+import shutil
 import socket
 from contextlib import ExitStack
 import subprocess
@@ -12,6 +13,18 @@ from unittest.mock import patch
 import supervisor_readonly_recheck_candidate as s
 
 class Regressions(unittest.TestCase):
+    def worker_executable(self,tmp):
+        local=Path(__file__).resolve().with_name('owned-worker-fixture')
+        if local.is_file() and os.access(local,os.X_OK):
+            return local  # Optional prebuilt fixture for a host without a compiler.
+        cc=shutil.which('cc')
+        if cc is None:
+            self.skipTest('C compiler (cc) unavailable and no prebuilt test fixture')
+        out=Path(tmp)/'owned-worker-fixture'
+        subprocess.run([cc,'-pthread','-Wall','-Wextra','-Werror','-o',str(out),str(local.with_suffix('.c'))],
+                       check=True,timeout=10)
+        return out
+
     def sample_at(self, active, end):
         cfg=dict(interval_ns=10, reap_ns=20, max_gap_ns=100, max_scan_ns=100, cancelled=lambda:None)
         a=s.Accounting(40,100,1000,cfg)
@@ -33,13 +46,15 @@ class Regressions(unittest.TestCase):
     def test_outside_work_uses_full_deadline(self):
         self.assertEqual(len(self.sample_at(False,81)),1)
 
+    @unittest.skipUnless(os.geteuid()!=0,'run under the unprivileged test account')
     def test_owned_group_can_be_retired_but_not_granted(self):
         with tempfile.TemporaryDirectory() as tmp:
-            exe=Path(__file__).resolve().with_name('owned-worker-fixture')
+            exe=self.worker_executable(tmp)
             p=subprocess.Popen([exe],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-            h=os.pidfd_open(p.pid)
-            fd=os.open('/proc/'+str(p.pid),s.DIR)
+            h=fd=None
             try:
+                h=os.pidfd_open(p.pid)
+                fd=os.open('/proc/'+str(p.pid),s.DIR)
                 deadline=time.monotonic()+2
                 while not s._stat(fd,p.pid)[0][2] and time.monotonic()<deadline:
                     time.sleep(.002)
@@ -58,12 +73,16 @@ class Regressions(unittest.TestCase):
                 signal.pidfd_send_signal(h,signal.SIGKILL)
                 self.assertEqual(p.wait(timeout=2),-signal.SIGKILL)
             finally:
-                if p.returncode is None:
-                    try: signal.pidfd_send_signal(h,signal.SIGKILL)
-                    except ProcessLookupError: pass
-                    p.wait(timeout=10)
-                os.close(fd)
-                os.close(h)
+                try:
+                    if p.returncode is None:
+                        try:
+                            if h is None: p.kill()
+                            else: signal.pidfd_send_signal(h,signal.SIGKILL)
+                        except ProcessLookupError: pass
+                        p.wait(timeout=10)
+                finally:
+                    if fd is not None: os.close(fd)
+                    if h is not None: os.close(h)
 
     @unittest.skipUnless(os.geteuid()!=0,'run under the unprivileged test account')
     def test_native_retirement_clears_only_after_wait(self):
@@ -73,7 +92,7 @@ class Regressions(unittest.TestCase):
 
     def native_retire(self, adoptee):
         with tempfile.TemporaryDirectory() as tmp:
-            exe=Path(__file__).resolve().with_name('owned-worker-fixture')
+            exe=self.worker_executable(tmp)
             lib=s._libc()
             self.assertEqual(s._flag(lib),0)
             prev={sig:signal.signal(sig,lambda *_:None) for sig in s.CANCEL_SIGNALS}

@@ -1,4 +1,4 @@
-import copy, select
+import copy, hashlib, json, select
 from verify_reader_recheck_candidate import group_recheck_receipt as check
 def member(pid, ppid, birth, exited=False):
     return dict(pid=pid,ppid=ppid,start_ticks=birth,exited=exited,rss_bytes=0 if exited else 4096)
@@ -14,6 +14,9 @@ interrupted=dict(complete=False,start_ns=210020000,end_ns=213100000,members=[own
 pre=dict(sequence=1,label='periodic',complete=True,start_ns=110000000,end_ns=111000000,members=[owner,body,leaf],rss_bytes=12288)
 final=dict(sequence=2,label='periodic',complete=True,start_ns=210000000,end_ns=221000000,scan_wall_ns=11000000,members=[owner,body],
     rss_bytes=8192,incomplete_measurements=[interrupted],prior_departures=[departure])
+final['terminal_group_replacement']=dict(start_ns=214000000,end_ns=219000000,
+    membership_sha256=hashlib.sha256(json.dumps([[owner,body],[departure]],sort_keys=True,
+                 separators=(',',':'),allow_nan=False).encode()).hexdigest())
 r=dict(readonly_collector_group_recheck=True,failure=None,body_wait4=dict(pid=22,exitcode=0),terminal_group_recheck_enabled=True,terminal_group_recheck_debits=1,samples=[pre,final])
 kw=dict(entry_ns=10000000,deadline_ns=500000000,body_pid=22,owner_pid=10,
     cfg=dict(interval_ns=100000000,max_scan_ns=150000000,max_gap_ns=200000000,reap_ns=25000000),rss_limit=100000,phase='before')
@@ -35,7 +38,21 @@ refuse(lambda r,s,p:s.update(members=s['members']+[member(41,22,41)],rss_bytes=1
 refuse(lambda r,s,p:None,phase='green')
 x=copy.deepcopy(r)
 x['samples'][1].pop('incomplete_measurements')
+x['samples'][1].pop('terminal_group_replacement')
 x['terminal_group_recheck_debits']=0
 assert check(x,**kw)['count']==0
 refuse(lambda r,s,p:r.update(readonly_collector_group_recheck=False))
-print('PASS_READER_RECHECK_RECEIPT=12')
+
+
+refuse(lambda r,s,p:r.update(split_write_grants=[{}]))
+refuse(lambda r,s,p:r.update(split_write_grants=[]))
+refuse(lambda r,s,p:s.update(end_ns=213100000,scan_wall_ns=3100000))
+refuse(lambda r,s,p:s.update(end_ns=221000000),deadline_ns=246000000)
+try: check(dict(x,split_write_grants=[]),**kw)
+except ValueError: pass
+else: raise AssertionError('accepted writer trace at zero debit')
+refuse(lambda r,s,p:s.pop('terminal_group_replacement'))
+refuse(lambda r,s,p:s['terminal_group_replacement'].update(start_ns=213000000))
+refuse(lambda r,s,p:s['terminal_group_replacement'].update(end_ns=214000000))
+refuse(lambda r,s,p:s['terminal_group_replacement'].update(membership_sha256='0'*64))
+print('PASS_READER_RECHECK_RECEIPT=21')

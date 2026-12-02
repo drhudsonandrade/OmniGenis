@@ -334,7 +334,12 @@ class Measurement:
             require(not _over(self.obs['partial_rss_bytes'],self.a.limit),'observed partial RSS exceeds limit')
             require(not info[2] or pages==0,'unexpected RSS on exited process')
             if info[2]:
-                task_names = _terminal_task_names(fd,self.check)
+                try:
+                    task_names = _terminal_task_names(fd,self.check)
+                except GONE as exc:
+                    self.note_read_failure(pid,exc)
+                    task_names = []
+                    self.obs['terminal_task_walk_gone'] = type(exc).__name__
                 if task_names == []:
                     self.obs['empty_terminal_tasks'] = dict(pid=pid, task_names=task_names, observed_ns=clock())
                     self.identity(pid,info)
@@ -743,6 +748,8 @@ class Accounting:
                 except BaseException:
                     _close_tree(current); raise
                 _close_tree(self.previous); self.previous=current
+                if assisted_replacement and self.cfg.get('readonly_collector_group_recheck') is True:
+                    obs['terminal_replacement_end_ns']=clock()
                 return obs['members']
 
     def check_previous(self, current):
@@ -826,6 +833,15 @@ class Accounting:
                 sample['periodic_remeasurement']=proof
         if attempts and attempts[-1].get('prior_departures'):
             sample['prior_departures']=attempts[-1]['prior_departures']
+        if attempts and 'terminal_replacement_end_ns' in attempts[-1]:
+            fresh=attempts[-1]
+            start2,end2=fresh['start_ns'],fresh['terminal_replacement_end_ns']
+            require(len(attempts)>=2 and attempts[-2]['end_ns']<=start2<end2<=end
+                    and sample.get('prior_departures'),'incomplete group-exit replacement window')
+            membership=json.dumps([rows,sample['prior_departures']],sort_keys=True,
+                                  separators=(',',':'),allow_nan=False).encode()
+            sample['terminal_group_replacement']=dict(start_ns=start2,end_ns=end2,
+                                                     membership_sha256=hashlib.sha256(membership).hexdigest())
         r['samples'].append(sample)
         self.active_scan=None
         if child is not None:

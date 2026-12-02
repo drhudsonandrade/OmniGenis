@@ -1,5 +1,5 @@
 """Auxiliary full-rebuild proof, not an authorization or a full phase verifier."""
-import select
+import hashlib,json,select
 
 def need(value, label):
     if not value: raise ValueError(label)
@@ -18,19 +18,22 @@ def group_recheck_receipt(receipt, *, entry_ns, deadline_ns, body_pid, owner_pid
     need(type(receipt) is dict and receipt['failure'] is None and receipt['body_wait4']['pid']==body_pid
          and receipt['body_wait4']['exitcode']==0 and body_pid!=owner_pid,'no positive borrowed custody')
     need(phase in ('before','after') and receipt['readonly_collector_group_recheck'] is True and
-         receipt['terminal_group_recheck_enabled'] is True,'incorrect collector phase authority flag')
+         receipt['terminal_group_recheck_enabled'] is True
+         and 'split_write_grants' not in receipt,'incorrect collector phase authority flag')
     debit=receipt['terminal_group_recheck_debits']
     need(type(debit) is int and debit in (0,1) and (phase in ('before','after') or debit==0),'invalid group-recheck debit')
-    ss=receipt['samples']; matches=[]
+    ss=receipt['samples']; matches=[]; replacements=[]
     need(type(ss) is list and len(ss)>1,'no complete scan history')
     for i,s in enumerate(ss):
+        if 'terminal_group_replacement' in s: replacements.append(i)
         ps=s.get('incomplete_measurements',[])
         need(type(ps) is list and len(ps)<=2,'bad retained attempt inventory')
         for j,p in enumerate(ps):
             if 'terminal_group_recheck' in p:
                 matches.append((i,s,j,p,ps))
         need('terminal_group_recheck' not in s,'unbound same-scan apparent recovery')
-    need(len(matches)==debit,'missing, extra, or duplicate phase debit')
+    need(len(matches)==debit and replacements==[i for i,*_ in matches],
+         'missing, extra, or duplicate recheck debit or replacement')
     if not matches:return {'count':0,'samples':[]}
     i,s,j,p,ps=matches[0]; proof=p['terminal_group_recheck']
     need(i>0 and j==len(ps)-1 and s['label']=='periodic' and s['complete'] is True and p['complete'] is False
@@ -55,6 +58,13 @@ def group_recheck_receipt(receipt, *, entry_ns, deadline_ns, body_pid, owner_pid
     drops=s.get('prior_departures',[])
     need(type(drops) is list and [q for q in drops if q['pid']==pid] == [proof['proof']],
          'replacement did not reprove the original group departure')
+    fresh=s['terminal_group_replacement']
+    membership=json.dumps([s['members'],drops],sort_keys=True,separators=(',',':'),allow_nan=False).encode()
+    need(type(fresh) is dict and set(fresh)=={'start_ns','end_ns','membership_sha256'}
+         and all(type(fresh[k]) is int for k in ('start_ns','end_ns'))
+         and p['end_ns']<=fresh['start_ns']<fresh['end_ns']<=s['end_ns']
+         and hashlib.sha256(membership).hexdigest()==fresh['membership_sha256'],
+         'invalid replacement interval or membership binding')
     mismatch=p['terminal_task_mismatch']
     need(mismatch['pid']==pid and mismatch['ppid']==body_pid and mismatch['start_ticks']==birth
          and mismatch['leader_exited'] is True and mismatch['task_count']>0 and mismatch['task_names']!=[str(pid)],'no earlier mismatch')
@@ -71,7 +81,7 @@ def group_recheck_receipt(receipt, *, entry_ns, deadline_ns, body_pid, owner_pid
     following_tick=next_tick+(1+max(0,(s['start_ns']-next_tick)//interval))*interval
     need(entry_ns <= predecessor['start_ns'] < predecessor['end_ns'] <= s['start_ns'] <= p['start_ns']
          <= begin <= proof['poll_begin_ns'] <= proof['poll_returned_ns'] <= proof['absence_returned_ns']
-         < close and proof['absence_returned_ns'] <= p['end_ns'] <= end < deadline_ns
+         < close and proof['absence_returned_ns'] <= p['end_ns'] < end < deadline_ns-cfg['reap_ns']
          and close <= min(begin+5_000_000, s['start_ns']+cfg['max_scan_ns'],
                           predecessor['start_ns']+cfg['max_gap_ns'],deadline_ns-cfg['reap_ns'],following_tick)
          and end-s['start_ns']==s['scan_wall_ns']<=cfg['max_scan_ns']
