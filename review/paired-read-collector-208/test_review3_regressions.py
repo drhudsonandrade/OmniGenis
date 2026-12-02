@@ -40,7 +40,7 @@ class Review3(unittest.TestCase):
                      patch.object(native.os,'close') as close, \
                      patch.object(native.signal,'pidfd_send_signal') as stop:
                     with self.assertRaises(OSError):
-                        case.test_owned_group_can_be_retired_but_not_granted()
+                        case.exercise_owned_group()
                     child.wait.assert_called_once_with(timeout=10)
                     if opened:
                         close.assert_called_once_with(7)

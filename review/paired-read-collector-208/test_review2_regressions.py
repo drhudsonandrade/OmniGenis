@@ -40,8 +40,15 @@ class ReviewRegressions(unittest.TestCase):
                 def deadline():
                     marks.append(1)
                     if len(marks)==2: raise ValueError('scan cutoff')
-                with self.assertRaisesRegex(ValueError,'scan cutoff'):
-                    s._terminal_task_names(fd,deadline)
+                seen=[]
+                def scan():
+                    for i in range(5):
+                        seen.append(i)
+                        yield NS(name=str(i+1))
+                with patch.object(s.os,'scandir',return_value=nullcontext(scan())):
+                    with self.assertRaisesRegex(ValueError,'scan cutoff'):
+                        s._terminal_task_names(fd,deadline)
+                self.assertEqual(seen,[0])
             finally:
                 os.close(fd)
 

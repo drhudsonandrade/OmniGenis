@@ -266,10 +266,12 @@ class Measurement:
         # Numeric order is an optimization only; no PID is excluded by age.
         with os.scandir('/proc') as it:
             for ent in it:
+                self.check()
                 if ent.name.isdecimal():
                     pid=int(ent.name)
                     require(pid not in seen and len(seen)<MAX_LEADERS,'leader enumeration cap/duplicate')
                     seen.add(pid)
+        self.check()
         for pid in sorted(seen,reverse=True):
             self.check(); self.obs.update(stage='independent PPID census',pid=pid)
             require(pid not in self.departed,'possible numeric reuse after observed departure: '+str(pid))
@@ -328,6 +330,7 @@ class Measurement:
             except GONE as exc:
                 self.note_read_failure(pid,exc)
                 self.changed(pid,self.departure(pid),'leaf departed before RSS')
+            require(info[2] or pages>0,'unverified RSS for live member')
             row=_record(pid,info,pages)
             self.obs['members'].append(row)
             self.obs['partial_rss_bytes']+=row['rss_bytes']
@@ -446,7 +449,9 @@ class Measurement:
             if now>=close:
                 return
             try:
-                events=watcher.poll((close-now)//1_000_000)
+                # Do not request a timed kernel wait against a cleanup cutoff.
+                # Schedule delays may still expire the observation; test again below.
+                events=watcher.poll(0)
             except OSError as error:
                 audit.update(probe_error='poll',probe_errno=error.errno)
                 return
@@ -681,6 +686,7 @@ class Accounting:
             obs=dict(stage='solo',pid=pid,members=[],partial_rss_bytes=0,complete=False)
             self.active_scan['attempts'].append(obs)
             empty(); identity,pages=_stat(fd,pid,rss=True)
+            require(not identity[2] and pages>0,'unverified RSS for live controller')
             row=_record(pid,identity,pages)
             obs.update(members=[row],partial_rss_bytes=row['rss_bytes'])
             empty(); require(not identity[2], 'non-live controller')

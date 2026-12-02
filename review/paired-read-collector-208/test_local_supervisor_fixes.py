@@ -12,6 +12,33 @@ from types import SimpleNamespace
 from unittest.mock import patch
 import supervisor_readonly_recheck_candidate as s
 
+def retire_owned_fixture(pid):
+    """Test-only cleanup: opt out if the single-threaded runner no longer owns this child."""
+    opts=os.WEXITED|os.WNOHANG|os.WNOWAIT
+    def terminal():
+        return os.waitid(os.P_PID,pid,opts)
+    try:
+        if terminal() is None:
+            try:
+                handle=os.pidfd_open(pid)
+            except OSError:
+                # Non-consuming targeted wait proves this unreaped direct child.
+                if terminal() is None:
+                    try: os.kill(pid,signal.SIGKILL)
+                    except ProcessLookupError: pass
+            else:
+                try:
+                    try: signal.pidfd_send_signal(handle,signal.SIGKILL)
+                    except ProcessLookupError: pass
+                finally: os.close(handle)
+        end=time.monotonic()+2
+        while time.monotonic()<end:
+            if os.waitpid(pid,os.WNOHANG)[0]==pid: return
+            time.sleep(.002)
+        raise TimeoutError('owned fixture still not waitable')
+    except ChildProcessError:
+        pass
+
 class Regressions(unittest.TestCase):
     def worker_executable(self,tmp):
         local=Path(__file__).resolve().with_name('owned-worker-fixture')
@@ -48,6 +75,9 @@ class Regressions(unittest.TestCase):
 
     @unittest.skipUnless(os.geteuid()!=0,'run under the unprivileged test account')
     def test_owned_group_can_be_retired_but_not_granted(self):
+        self.exercise_owned_group()
+
+    def exercise_owned_group(self):
         with tempfile.TemporaryDirectory() as tmp:
             exe=self.worker_executable(tmp)
             p=subprocess.Popen([exe],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
@@ -91,15 +121,21 @@ class Regressions(unittest.TestCase):
                 self.native_retire(adoptee)
 
     def native_retire(self, adoptee):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as restore:
             exe=self.worker_executable(tmp)
             lib=s._libc()
             self.assertEqual(s._flag(lib),0)
-            prev={sig:signal.signal(sig,lambda *_:None) for sig in s.CANCEL_SIGNALS}
+            for sig in s.CANCEL_SIGNALS:
+                old=signal.signal(sig,lambda *_:None)
+                restore.callback(signal.signal,sig,old)
             s._prctl(lib,36,1)
+            restore.callback(s._prctl,lib,36,0)
             self.assertEqual(s._flag(lib),1)
             read,write=os.pipe()
-            pid=None
+            restore.callback(os.close,read)
+            write_guard=restore.enter_context(ExitStack())
+            write_guard.callback(os.close,write)
+            pid=body=None
             try:
                 body=os.fork()
                 if body==0:
@@ -114,8 +150,7 @@ class Regressions(unittest.TestCase):
                         os._exit(0)
                     except BaseException:
                         os._exit(127)
-                os.close(write)
-                write=None
+                write_guard.close()
                 if adoptee:
                     pid=int(os.read(read,64))
                     self.assertEqual(os.waitid(os.P_PID,body,os.WEXITED|os.WNOWAIT).si_status,0)
@@ -165,23 +200,11 @@ class Regressions(unittest.TestCase):
                     self.assertLessEqual(wait['returned_ns'],r['cutoff_ns'])
                     self.assertTrue(s._empty_wait())
             finally:
-                # Only wait/signal the children of this isolated test.
-                for candidate in set((pid,locals().get('body')))-{None,0}:
-                    try:
-                        observed=os.waitid(os.P_PID,candidate,os.WEXITED|os.WNOHANG|os.WNOWAIT)
-                        if observed is None:
-                            h=os.pidfd_open(candidate)
-                            try:
-                                try: signal.pidfd_send_signal(h,signal.SIGKILL)
-                                except ProcessLookupError: pass
-                            finally: os.close(h)
-                        os.waitpid(candidate,0)
-                    except ChildProcessError:
-                        pass
-                os.close(read)
-                if write is not None: os.close(write)
-                s._prctl(lib,36,0)
-                for sig,handler in prev.items(): signal.signal(sig,handler)
+                # Cleanup both known children before restoring the runner.
+                # Collect the original first so any announced adoptee is ours.
+                with ExitStack() as children:
+                    if pid is not None and pid!=body: children.callback(retire_owned_fixture,pid)
+                    if body not in (None,0): children.callback(retire_owned_fixture,body)
 
 if __name__=='__main__':
     unittest.main(verbosity=2)

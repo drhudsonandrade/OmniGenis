@@ -21,26 +21,60 @@ r=dict(readonly_collector_group_recheck=True,failure=None,body_wait4=dict(pid=22
 kw=dict(entry_ns=10000000,deadline_ns=500000000,body_pid=22,owner_pid=10,
     cfg=dict(interval_ns=100000000,max_scan_ns=150000000,max_gap_ns=200000000,reap_ns=25000000),rss_limit=100000,phase='before')
 assert check(r,**kw)['count']==1
-def refuse(edit, **extra):
+def refuse(edit, *, message=None, **extra):
     rr=copy.deepcopy(r)
     edit(rr,rr['samples'][1],rr['samples'][1]['incomplete_measurements'][0]['terminal_group_recheck'])
     try: check(rr,**dict(kw,**extra))
-    except ValueError: return
+    except ValueError as exc:
+        if message is not None and message not in str(exc): raise
+        return
     raise AssertionError('accepted invalid receipt')
-refuse(lambda r,s,p:s.update(prior_departures=[]))
-refuse(lambda r,s,p:s.update(prior_departures=[p['proof'],p['proof']]))
-refuse(lambda r,s,p:s.update(prior_departures=[dict(p['proof'],proc_ino=99)]))
+def reseal(sample):
+    bound=[sample['members'],sample['prior_departures']]
+    sample['terminal_group_replacement']['membership_sha256']=hashlib.sha256(
+        json.dumps(bound,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
+
+def set_departures(sample,proofs):
+    sample['prior_departures']=proofs
+    reseal(sample)
+
+for proof_edit in (lambda p:[],lambda p:[p,p],lambda p:[dict(p,proc_ino=99)]):
+    refuse(lambda r,s,p:set_departures(s,proof_edit(p['proof'])),message='original group departure')
 refuse(lambda r,s,p:p.update(poll_mask=select.POLLERR))
 refuse(lambda r,s,p:s.update(periodic_remeasurement={}))
 refuse(lambda r,s,p:r.update(terminal_group_recheck_debits=0))
 refuse(lambda r,s,p:p.update(previous_sequence=2))
-refuse(lambda r,s,p:s.update(members=s['members']+[member(41,22,41)],rss_bytes=12288))
+def reused_pid(r,s,p):
+    # Re-seal and retain the same visible identity here so the disappearance
+    # invariant, not the digest or the separate birth-drift check, is targeted.
+    s.update(members=s['members']+[member(41,22,40)],rss_bytes=12288)
+    reseal(s)
+refuse(reused_pid,message='leaf liveness/census invariant')
+def changed_interrupted(r,s,p):
+    s['incomplete_measurements'][0]['members']=[owner,dict(body,start_ticks=31),exited]
+refuse(changed_interrupted,message='retained census identity changed')
+def retained(r,s,p,rss=4096,birth=30):
+    row=dict(body,rss_bytes=rss,start_ticks=birth)
+    s['incomplete_measurements'].insert(0,dict(complete=False,members=[row],partial_rss_bytes=rss))
+refuse(lambda r,s,p:retained(r,s,p,rss=100001),message='RSS cap')
+refuse(lambda r,s,p:retained(r,s,p,birth=31),message='retained census identity changed')
+refuse(lambda r,s,p:retained(r,s,p,rss=0),message='unverified live RSS')
+valid_partial=copy.deepcopy(r)
+retained(valid_partial,valid_partial['samples'][1],None)
+if check(valid_partial,**kw)['count']!=1: raise AssertionError('valid earlier partial attempt refused')
 refuse(lambda r,s,p:None,phase='green')
 x=copy.deepcopy(r)
 x['samples'][1].pop('incomplete_measurements')
 x['samples'][1].pop('terminal_group_replacement')
 x['terminal_group_recheck_debits']=0
 assert check(x,**kw)['count']==0
+zero_over=copy.deepcopy(x)
+zero_over['samples'][1]['incomplete_measurements']=[dict(complete=False,
+    members=[dict(body,rss_bytes=100001)],partial_rss_bytes=100001)]
+try: check(zero_over,**kw)
+except ValueError as exc:
+    if 'RSS cap' not in str(exc): raise
+else: raise AssertionError('accepted retained excess RSS at zero debit')
 refuse(lambda r,s,p:r.update(readonly_collector_group_recheck=False))
 
 
@@ -55,4 +89,30 @@ refuse(lambda r,s,p:s.pop('terminal_group_replacement'))
 refuse(lambda r,s,p:s['terminal_group_replacement'].update(start_ns=213000000))
 refuse(lambda r,s,p:s['terminal_group_replacement'].update(end_ns=214000000))
 refuse(lambda r,s,p:s['terminal_group_replacement'].update(membership_sha256='0'*64))
-print('PASS_READER_RECHECK_RECEIPT=21')
+def missing_other(reply,s,p,proof=None):
+    reply['samples'][0]['members'].append(member(42,22,45))
+    reply['samples'][0]['rss_bytes']+=4096
+    if proof is not None: set_departures(s,[*s['prior_departures'],proof])
+
+other=dict(departure,pid=42,start_ticks=45,proc_ino=10)
+refuse(missing_other,message='predecessor departure')
+refuse(lambda r,s,p:missing_other(r,s,p,dict(other,start_ticks=46)),message='predecessor departure')
+multi=copy.deepcopy(r)
+missing_other(multi,multi['samples'][1],None,other)
+if check(multi,**kw)['count']!=1: raise AssertionError('valid multiple departures refused')
+for names,count in (([],2),(['41'],2),(['41'],1),(['41','44'],3)):
+    refuse(lambda r,s,p:s['incomplete_measurements'][0]['terminal_task_mismatch'].update(
+        task_names=names,task_count=count),message='no earlier mismatch')
+truncated=copy.deepcopy(r)
+truncated['samples'][1]['incomplete_measurements'][0]['terminal_task_mismatch'].update(
+    task_names=list(map(str,range(41,73))),task_count=33)
+if check(truncated,**kw)['count']!=1: raise AssertionError('valid truncated mismatch refused')
+refuse(lambda r,s,p:s.update(start_ns=209000000,scan_wall_ns=12000000),message='scheduled tick')
+refuse(lambda r,s,p:r['samples'][0].update(helper_remeasurement={}),message='helper remeasurement')
+zero=copy.deepcopy(x)
+zero['samples'][0]['helper_remeasurement']={}
+try: check(zero,**kw)
+except ValueError as exc:
+    if 'helper remeasurement' not in str(exc): raise
+else: raise AssertionError('accepted helper trace at zero debit')
+print('PASS_READER_RECHECK_RECEIPT=38')
