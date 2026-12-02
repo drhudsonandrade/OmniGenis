@@ -1,7 +1,7 @@
 import ast,errno,select
 from pathlib import Path
 from types import SimpleNamespace as S
-p=Path('supervisor_readonly_recheck_candidate.py')
+p=Path(__file__).resolve().with_name('supervisor_readonly_recheck_candidate.py')
 tree=ast.parse(p.read_bytes())
 g=[f for c in tree.body if isinstance(c,ast.ClassDef) and c.name=='Measurement' for f in c.body if isinstance(f,ast.FunctionDef) and f.name=='terminal_worker_recheck']
 f,=g
@@ -46,6 +46,7 @@ def scenario(case):
         assert case=='success'
         assert m.obs['terminal_group_recheck']['result']=='original_pinned_absence'
         assert calls==['open','poll','original pinned absence','close']
+        assert ctx.terminal_group_debit is True and ctx.receipt['terminal_group_recheck_debits']==1
     else:
         assert case!='success'
         if case in ('disabled','untrusted','spent','nonperiodic'):assert calls==[]

@@ -30,6 +30,7 @@ CANCEL_SIGNALS = frozenset((signal.SIGHUP, signal.SIGINT, signal.SIGQUIT,
 MAX_PACKET = 49152
 MAX_LEADERS = 8192
 MAX_MEMBERS = 128
+MAX_TIDS = 4096
 MAX_MEASUREMENTS = 3
 GONE = (FileNotFoundError, ProcessLookupError)
 MAX_SAMPLES = 20000
@@ -235,7 +236,7 @@ class Measurement:
                     with os.scandir(tasks) as it:
                         for ent in it:
                             self.check(); tids+=1
-                            require(tids<=4096 and ent.name.isdecimal(), 'thread enumeration cap/identity')
+                            require(tids<=MAX_TIDS and ent.name.isdecimal(), 'thread enumeration cap/identity')
                             tid=os.open(ent.name,DIR,dir_fd=tasks)
                             try: children=_read(tid,'children',65536).split()
                             finally: os.close(tid)
@@ -333,7 +334,7 @@ class Measurement:
             require(not _over(self.obs['partial_rss_bytes'],self.a.limit),'observed partial RSS exceeds limit')
             require(not info[2] or pages==0,'unexpected RSS on exited process')
             if info[2]:
-                task_names = _terminal_task_names(fd)
+                task_names = _terminal_task_names(fd,self.check)
                 if task_names == []:
                     self.obs['empty_terminal_tasks'] = dict(pid=pid, task_names=task_names, observed_ns=clock())
                     self.identity(pid,info)
@@ -368,6 +369,7 @@ class Measurement:
                         self.terminal_worker_recheck(pid, fd, info, diagnostics_cutoff)
                         self.obs['terminal_task_mismatch']['worker_states'] = _diagnose_terminal_workers(
                             fd, pid, info[0], task_names, diagnostics_cutoff)
+                # Proven departure raises LeafTransition and rebuilds; only unproven mismatches reach this check.
                 require(task_names==[str(pid)],'exited leader with possible living worker threads')
             self.identity(pid,info)
             transition=self.exit_transition(pid,expected,info)
@@ -929,7 +931,7 @@ def _namespace(fd,name):
     return st.st_dev,st.st_ino
 
 
-def _actor(fd,pid,cfg,terminal=False):
+def _actor(fd,pid,cfg,terminal=False,*,retirement=False):
     fields=_status(fd)
     require(int(fields[b'Tgid'])==pid and fields[b'NSpid'].split()==[str(pid).encode()] and
             int(fields[b'TracerPid'])==0, 'unsupported TGID, PID namespace depth or tracer')
@@ -939,15 +941,25 @@ def _actor(fd,pid,cfg,terminal=False):
             'privileged task is outside custody contract')
     require(_namespace(fd,'pid')==cfg['pid_ns'] and _namespace(fd,'user')==cfg['user_ns'],
             'task namespace differs from root')
-    if not terminal:
+    if not terminal and not retirement:
         require(_namespace(fd,'pid_for_children')==cfg['pid_ns'],'future child namespace differs')
     return fields
 
 
-def _terminal_task_names(fd):
+def _terminal_task_names(fd,check):
+    check()
     tasks=os.open('task',DIR,dir_fd=fd)
     try:
-        return os.listdir(tasks)
+        names=[]
+        with os.scandir(tasks) as entries:
+            for entry in entries:
+                check()
+                name=entry.name
+                require(len(names)<MAX_TIDS and 0<len(name)<=16 and name.isascii()
+                        and name.isdecimal(),'terminal thread enumeration cap/identity')
+                names.append(name)
+        check()
+        return names
     finally: os.close(tasks)
 
 
@@ -988,8 +1000,8 @@ def _diagnose_terminal_workers(fd, leader, expected_ppid, names, sample_cutoff):
             row['reason'] = 'unreadable_or_unstable'
     return observations
 
-def _single_terminal_leader(fd,pid):
-    require(_terminal_task_names(fd)==[str(pid)],'exited leader with possible living worker threads')
+def _single_terminal_leader(fd,pid,check):
+    require(_terminal_task_names(fd,check)==[str(pid)],'exited leader with possible living worker threads')
 
 
 def _root_view(a, *, established=True, before=None):
@@ -1138,12 +1150,11 @@ class DirectPin:
             require(terminal.si_pid==pid and terminal.si_code in (os.CLD_EXITED,os.CLD_KILLED,os.CLD_DUMPED),
                     'unexpected targeted wait eligibility')
         if before: before()
-        # A dead leader cannot fork. Keep all identity, credential and
-        # namespace checks; only its future-child namespace is irrelevant.
-        retiring_exited_leader=retirement and info[2] and terminal is None
-        _actor(self.proc,pid,a.cfg,terminal=terminal is not None or retiring_exited_leader)
-        if info[2] and not retiring_exited_leader:
-            _single_terminal_leader(self.proc,pid)
+        # A leader may exit after the initial stat. Cleanup targets only the
+        # already pinned group; its future-child namespace cannot authorize any grant.
+        _actor(self.proc,pid,a.cfg,terminal=terminal is not None,retirement=retirement)
+        if info[2] and not (retirement and terminal is None):
+            _single_terminal_leader(self.proc,pid,before if before is not None else a.check)
             require(terminal is not None, 'exited leader without terminal group wait')
         if before: before()
         require(_stat(self.proc,pid)[0][:2]==(a.owner,self.birth),'direct parent or birth changed')

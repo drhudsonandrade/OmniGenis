@@ -44,7 +44,7 @@ class Regressions(unittest.TestCase):
                 while not s._stat(fd,p.pid)[0][2] and time.monotonic()<deadline:
                     time.sleep(.002)
                 self.assertTrue(s._stat(fd,p.pid)[0][2])
-                self.assertGreater(len(s._terminal_task_names(fd)),1)
+                self.assertGreater(len(s._terminal_task_names(fd,lambda:None)),1)
                 self.assertIsNone(os.waitid(os.P_PIDFD,h,s.OBSERVE))
                 cfg=dict(uid=os.getuid(),gid=os.getgid(),pid_ns=s._namespace(fd,'pid'),user_ns=s._namespace(fd,'user'))
                 a=SimpleNamespace(owner=os.getpid(),cfg=cfg)
