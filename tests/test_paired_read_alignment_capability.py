@@ -8,6 +8,7 @@ of the capability implementation.
 from collections import Counter
 from collections.abc import Mapping
 from contextlib import ExitStack
+import ctypes
 import copy
 from dataclasses import fields, FrozenInstanceError
 import gzip
@@ -18,6 +19,8 @@ import io
 import json
 import os
 from pathlib import Path
+import select
+import signal
 import struct
 from types import SimpleNamespace
 import sys
@@ -354,6 +357,124 @@ def constructed_accepted(snapshot, r1, r2, paths, accounting):
         "bam_artifact": bam_artifact, "bai_artifact": bai_artifact,
         "accounting": accounting, "assessments": alignment["assessments"],
     }
+
+
+# Keep fallback outside the fixture worker so it cannot race its waits.
+def _fixture_adopt_orphans():
+    lib=ctypes.CDLL(None,use_errno=True)
+    if lib.prctl(36,1,0,0,0)!=0:
+        raise OSError(ctypes.get_errno(),'fixture subreaper')
+
+def _fixture_wait(pid,end):
+    while True:
+        r,s=os.waitpid(pid,os.WNOHANG)
+        if r: return s
+        if time.monotonic()>=end: return None
+        time.sleep(.01)
+
+def _fixture_kill_exact(pid):
+    fd=os.pidfd_open(pid)
+    try:
+        try: signal.pidfd_send_signal(fd,signal.SIGKILL)
+        except ProcessLookupError: pass
+    finally: os.close(fd)
+
+def _fixture_retire_adopted(end):
+    with open(f'/proc/self/task/{os.getpid()}/children','rb') as f:
+        path=f.name
+    retired=0
+    while time.monotonic()<end:
+        with open(path,'rb') as f: raw=f.read(8193)
+        if len(raw)>8192: raise AssertionError('fixture descendant set too large')
+        children=[int(x) for x in raw.split()]
+        if not children:
+            try: found=os.waitid(os.P_ALL,0,os.WEXITED|os.WNOHANG|os.WNOWAIT)
+            except ChildProcessError: return retired
+            if found is not None:
+                children=[found.si_pid]
+        for pid in children:
+            try:
+                _fixture_kill_exact(pid)
+                status=_fixture_wait(pid,end)
+            except (ProcessLookupError,ChildProcessError):
+                continue
+            if status is None: break
+            retired+=1
+        time.sleep(.005)
+    raise AssertionError('fixture descendants did not retire')
+
+def _fixture_watch(action, budget, w):
+    _fixture_adopt_orphans()
+    actor=os.fork()
+    if actor==0:
+        os.close(w)
+        try: action()
+        except BaseException as e:
+            print(f'fixture actor failure: {type(e).__name__}: {e}',file=sys.stderr,flush=True)
+            os._exit(1)
+        os._exit(0)
+    status=_fixture_wait(actor,time.monotonic()+budget)
+    timeout=status is None
+    end=time.monotonic()+3
+    if timeout:
+        _fixture_kill_exact(actor)
+        status=_fixture_wait(actor,end)
+        if status is None: raise AssertionError('fixture supervisor did not retire')
+    count=_fixture_retire_adopted(end)
+    outcome=(b'timeout' if timeout else b'pass' if status==0 and count==0 else b'failed')
+    os.write(w,outcome+b':'+str(count).encode())
+    os._exit(0)
+
+def _run_fixture_watchdog(action, *, budget=24):
+    if len(os.listdir('/proc/self/task'))!=1: raise AssertionError('fixture watchdog needs a single caller thread')
+    r,w=os.pipe2(os.O_CLOEXEC|os.O_NONBLOCK)
+    pid=os.fork()
+    if pid==0:
+        os.close(r)
+        try: _fixture_watch(action,budget,w)
+        except BaseException as e:
+            print(f'fixture watchdog refusal: {type(e).__name__}: {e}',file=sys.stderr,flush=True)
+            os._exit(1)
+    os.close(w)
+    try:
+        end=time.monotonic()+budget+5
+        if not select.select([r],[],[],budget+4)[0]:
+            raise AssertionError('fixture watchdog not responding')
+        raw=os.read(r,128)
+        status=_fixture_wait(pid,end)
+        if status!=0 or not raw: raise AssertionError('fixture watchdog failed')
+        label,count=raw.decode().split(':',1)
+        return label,int(count)
+    finally: os.close(r)
+
+
+class FixtureWatchdogContractTests(unittest.TestCase):
+    def test_fixture_watchdog_recovers_stalled_actor_and_adopted_child(self):
+        r, w = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+        try:
+            def stall():
+                if os.fork() == 0:
+                    os.setsid()
+                    os.write(w, str(os.getpid()).encode())
+                    time.sleep(15)
+                    os._exit(0)
+                time.sleep(15)
+
+            self.assertEqual(_run_fixture_watchdog(stall, budget=1), ("timeout", 1))
+            child = int(os.read(r, 32))
+            with self.assertRaises(ProcessLookupError):
+                os.pidfd_open(child)
+        finally:
+            os.close(r)
+            os.close(w)
+
+    def test_fixture_watchdog_does_not_credit_recovered_leak(self):
+        def leak():
+            if os.fork() == 0:
+                time.sleep(15)
+                os._exit(0)
+
+        self.assertEqual(_run_fixture_watchdog(leak, budget=2), ("failed", 1))
 
 
 class PairedReadAlignmentContractTests(unittest.TestCase):
@@ -3812,7 +3933,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
 
         # Observe a real same-group descendant before arming the timeout and
         # after product cleanup. Fixture cleanup cannot satisfy the product proof.
-        def live_owned_group(late_registration, *, graceful_control=False):
+        def live_owned_group(late_registration, group_number, *, graceful_control=False):
             with self.subTest(live_descendant_timeout=not late_registration and not graceful_control,
                               graceful_descendant_receipt=graceful_control,
                               late_launch_cleanup=late_registration):
@@ -3825,8 +3946,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 previous_subreaper = ctypes.c_int()
                 self.assertEqual(libc.prctl(37, ctypes.addressof(previous_subreaper), 0, 0, 0), 0)
                 self.assertIn(previous_subreaper.value, (0, 1))
-                self.counter += 1
-                group_work = self.work / f"live-descendant-{self.counter}"
+                group_work = self.work / f"live-descendant-{group_number}"
                 group_work.mkdir()
                 group_pids_path = group_work / "pids.json"
                 descendant_reaped_path = group_work / "descendant-reaped.json"
@@ -4113,9 +4233,19 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                         with self.assertRaises(ProcessLookupError):
                             os.kill(exited_pid, 0)
 
-        live_owned_group(False, graceful_control=True)
-        for late_registration in (False, True):
-            live_owned_group(late_registration)
+        for late_registration, graceful_control in ((False, True), (False, False), (True, False)):
+            self.counter += 1
+            group_number = self.counter
+
+            def actor():
+                # Assertions in the forked actor must reach the watchdog;
+                # unittest's parent result object cannot cross this boundary.
+                self._outcome = None
+                live_owned_group(late_registration, group_number, graceful_control=graceful_control)
+
+            outcome, recovered = _run_fixture_watchdog(actor)
+            self.assertEqual((outcome, recovered), ("pass", 0),
+                             "Fixture watchdog intervened; product cleanup was not proved")
 
 
         # An unavailable tracing primitive after a real exec cannot turn into
@@ -4822,6 +4952,8 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
         # Constructed command outputs isolate the promotion boundary. They are
         # unit controls, not execution of the published reference/executor.
         calls, control_workspaces = [], []
+        observed_cpu = 7
+        affinity = {observed_cpu}
         native_streams = {key: path.read_bytes() for key, path in paths.items()}
         native_sam_bytes = header(coordinate=False) + b"".join(sam_record(row) for row in records)
 
@@ -4840,12 +4972,13 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
             observed = self.api._ObservedResources(
                 CONTIGS, copy.deepcopy(accepted["reference_binding"]),
                 copy.deepcopy(accepted["executor_binding"]), (), index_prefix, descriptors, index_view)
-            observed.cpu = min(os.sched_getaffinity(0))
+            observed.cpu = observed_cpu
+            affinity.add(3)
             return observed
 
         def materialize_controls(profiles, workspace, label, argv, deadline, kind="control",
                                  stdout_path=None, **kwargs):
-            self.assertEqual(kwargs.get("cpu"), min(os.sched_getaffinity(0)),
+            self.assertEqual(kwargs.get("cpu"), observed_cpu,
                              "Scientific command lost the observed CPU")
             calls.append(label)
             output = stdout_path or workspace / (label + ".stdout")
@@ -5098,6 +5231,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
             promoted_path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
 
         with ExitStack() as stack:
+            stack.enter_context(patch.object(self.api.os, "sched_getaffinity", side_effect=lambda _: set(affinity)))
             stack.enter_context(patch.object(self.api, "_observe_resources", side_effect=observed_controls))
             stack.enter_context(patch.object(self.api, "_command", side_effect=materialize_controls))
             stack.enter_context(patch.object(self.api, "_capacity", return_value=None))

@@ -1,0 +1,5 @@
+# PR #208 exact candidate review only
+
+Do not merge this review branch. Base is the exact PR #208 commit d11d64f9fbdaa7ad4836f454bccdaeb4561e1593. The product and test diffs implement six current review points. The files in this directory are exact isolated read-only qualification modules; they do not replace the canonical executor or authorize live execution. The base supervisor and verifier context was independently byte-matched to PR #209 at ff0faef853c737c45cc848182a91f40f3c21adaa. Support dependencies already present in the checked qualification bundle are not republished here. No configuration, data, credentials, command output, or private receipts are included.
+
+Review checks requested: storage and cancellation precedence; pipe lifetime; recorded-CPU test and process-only watchdog; exact readonly request whitelist; fresh peer and service binding; strict timing and receipt/custody verification. Prior evidence: 28 target tests per mode in isolation and 28/28 matched GitHub reads in the separate stage-2 proof. Not approval for H17, GREEN, Q18, or merge.

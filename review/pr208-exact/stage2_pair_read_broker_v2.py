@@ -1,0 +1,92 @@
+"""Qualification-only bound GitHub reader. No write transport."""
+import hashlib,json,os,select,socket,subprocess,sys,time
+from pathlib import Path
+here=Path(__file__).resolve().parent
+sys.path[:0]=[str(here),str(here.parent/'source')]
+from stage2_fixture_peer import accept_one,guard_alive
+from stage2_relay_channel import Server,MAX_SEQ
+from stage2_relay_contract import dispatch,require
+from split_collector_native_candidate import restricted_gh
+import inventory_projection as m
+import portable_transport_v2 as tr
+
+ENV={'HOME':'/home/hudson','LANG':'C.UTF-8','PATH':'/usr/bin:/bin','GH_HOST':'github.com',
+     'GH_PROMPT_DISABLED':'1','GH_TELEMETRY':'false','GH_NO_UPDATE_NOTIFIER':'1','GH_PAGER':'cat','GIT_OPTIONAL_LOCKS':'0'}
+
+def scoped(scope):
+    require(os.getuid()==os.geteuid()==1000,'broker not unprivileged')
+    require(Path('/proc/self/cgroup').read_text()==f'0::/system.slice/{scope}\n','wrong broker service')
+    path=Path('/sys/fs/cgroup/system.slice')/scope
+    require(os.statvfs(path).f_flag & os.ST_RDONLY,'broker cgroup mount is writable')
+
+def invoke_gh(argv,*,cwd,timeout,env,check):
+    require(cwd is None and env is None and argv[:2]==[str(tr.GH),'api'],'invalid broker invocation')
+    end=time.monotonic()+timeout
+    fd=tr.get_pin()
+    try:
+        check()
+        require(time.monotonic()<end,'broker command deadline')
+        p=subprocess.Popen(argv,executable=f'/proc/self/fd/{fd}',pass_fds=(fd,),env=ENV,
+                           stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        try: return tr.bounded(p,end,m.MAX_JSON,check)
+        finally:
+            if p.poll() is None:
+                p.kill();p.wait(timeout=.5)
+            p.stdout.close();p.stderr.close()
+    finally: os.close(fd)
+
+def ledger_entry(argv,result):
+    j=json.loads(result)
+    require(isinstance(j,(dict,list)),'invalid upstream response')
+    return dict(argv_sha256=m.digest(argv[2:]),response_sha256=m.digest(j),
+                raw_sha256=hashlib.sha256(result.encode()).hexdigest())
+
+def phase(stream,pin,*,end,invoke=invoke_gh):
+    server=Server(stream); rows=[]
+    def check(): guard_alive(pin,end)
+    def run(argv,*,cwd,timeout,env):
+        result=invoke(argv,cwd=cwd,timeout=timeout,env=env,check=check)
+        rows.append(ledger_entry(argv,result))
+        return result
+    while True:
+        remaining=end-time.monotonic()
+        require(remaining>0,'live relay phase elapsed')
+        rr,_,_=select.select([stream],[],[],min(remaining,.020))
+        if not rr: check();continue
+        if stream.recv(1,socket.MSG_PEEK)==b'': break
+        require(len(rows)<MAX_SEQ,'too many phase requests')
+        server.handle_one(lambda raw:dispatch(raw,projection=m,restrict=restricted_gh,invoke=run,
+                         remaining=lambda:min(120,max(0,end-time.monotonic()))),check=check,deadline=end)
+    require(rows,'live relay received no requests')
+    return rows
+
+def serve(listener,worker,scope):
+    scoped(scope)
+    require(listener.family==socket.AF_UNIX and listener.getsockopt(socket.SOL_SOCKET,socket.SO_ACCEPTCONN)==1,
+            'no bound listener')
+    end=time.monotonic()+244
+    phases=[]
+    for role in ('before','after'):
+        stream,pin=accept_one(listener,worker,end)
+        try:
+            with stream: rows=phase(stream,pin,end=min(end,time.monotonic()+120))
+            phases.append(dict(role=role,requests=rows))
+        finally: os.close(pin)
+    ledger=Path('/run/ogn-stage2-ledger')/('broker-'+worker+'.json')
+    stat=ledger.parent.stat()
+    require(stat.st_uid==1000 and stat.st_mode&0o077==0,'ledger mount not private')
+    raw=json.dumps(dict(broker_phases=phases,admission=False),separators=(',',':')).encode()
+    require(0<len(raw)<=1<<20,'ledger too large')
+    tmp=ledger.with_suffix('.tmp')
+    fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,'wb') as f:
+        f.write(raw); f.flush(); os.fsync(f.fileno())
+    os.link(tmp,ledger,follow_symlinks=False)
+    tmp.unlink()
+    print(json.dumps(dict(read_counts=[len(p['requests']) for p in phases],
+                         ledger_sha256=hashlib.sha256(raw).hexdigest(),admission=False)),file=sys.stderr,flush=True)
+
+if __name__=='__main__':
+    require(len(sys.argv)==3 and sys.argv[2]=='ogn-stage2-reader-'+sys.argv[1].removeprefix('omnigenis-ns-offline-'),
+            'wrong broker binding')
+    with socket.socket(fileno=os.dup(0)) as listener: serve(listener,sys.argv[1],sys.argv[2])

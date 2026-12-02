@@ -529,10 +529,13 @@ def _snapshot_inputs(r1: bytes, r2: bytes, input_profile: dict,
             if not intake.is_valid:
                 native_code = intake.to_dict()["canonical_payload"]["diagnostics"][0]["code"]
                 raise _Failure("invalid_input_profile" if native_code == "invalid_profile" else "input_intake_refused")
-            left.flush()
-            right.flush()
-            os.fsync(left.fileno())
-            os.fsync(right.fileno())
+            try:
+                left.flush()
+                right.flush()
+                os.fsync(left.fileno())
+                os.fsync(right.fileno())
+            except OSError:
+                raise _Failure("resource_unavailable") from None
         except BaseException:
             snapshot_failed = True
             raise
@@ -1447,6 +1450,16 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
         active_error = initiating_error
         finalization_error = None
         receipt["wall_seconds"] = round(time.monotonic() - started, 6)
+        if proc is not None:
+            for stream, stage in ((proc.stdout, "stdout_close"), (proc.stderr, "stderr_close")):
+                try:
+                    stream.close()
+                except BaseException as cleanup_error:
+                    note_cleanup_failure(stage, cleanup_error)
+                    receipt["status"] = "FAIL"
+                    receipt.setdefault("diagnostic", "native_execution_failed")
+                    if active_error is None and finalization_error is None:
+                        finalization_error = cleanup_error
         if trace is not None:
             receipt["runtime_binding"] = trace.receipt()
             try:
@@ -1456,7 +1469,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                 receipt["status"] = "FAIL"
                 receipt.setdefault("diagnostic", cleanup_error.code
                                    if isinstance(cleanup_error, _Failure) else "native_execution_failed")
-                if active_error is None:
+                if active_error is None and finalization_error is None:
                     finalization_error = cleanup_error
         if cleanup_errors:
             receipt["cleanup_failure"] = {
@@ -1483,6 +1496,8 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                 pass
         try:
             _private_json(stdout_path.with_name(stdout_path.name + ".receipt.json"), receipt)
+        except (KeyboardInterrupt, SystemExit):
+            raise
         except BaseException as storage_error:
             if preserved_error is None:
                 raise
@@ -3509,15 +3524,19 @@ def align_paired_fastq(
         _final_identity_readback(bindings, observed)
         _remaining(deadline)
         owners, snapshot, observed = (snapshot, observed), None, None
-        cleanup_error, notes = None, []
+        cleanup_error, cancellation, notes = None, None, []
         for owner in owners:
             try:
                 owner.close()
             except BaseException as error:
+                if isinstance(error, (KeyboardInterrupt, SystemExit)) and cancellation is None:
+                    cancellation = error
                 if cleanup_error is None:
                     cleanup_error = error
                 notes.append("align_paired_fastq.preseal_" + type(owner).__name__
                              + ": " + type(error).__name__[:64])
+        if cancellation is not None:
+            cleanup_error = cancellation
         if cleanup_error is not None:
             try:
                 retained = getattr(cleanup_error, "__notes__", [])

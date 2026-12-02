@@ -1,0 +1,69 @@
+"""Qualification-only post-grant relay transport. No network or GitHub credentials."""
+import os
+import re
+import socket
+import stat
+import struct
+import time
+from stage2_relay_channel import Client
+from stage2_relay_contract import require
+
+def connect_unix(path, *, expected_uid, listener_uid, cutoff, check):
+    require(type(path) is str and re.fullmatch(r'/run/ogn-stage2-relay-[0-9]+-[0-9]+/bridge\.sock',path,re.ASCII) is not None,
+            'unbound qualification socket path')
+    parent=os.stat(os.path.dirname(path),follow_symlinks=False)
+    peer=os.stat(path,follow_symlinks=False)
+    require(stat.S_ISDIR(parent.st_mode) and parent.st_uid==0 and not parent.st_mode&0o022,
+            'socket parent is not manager-owned')
+    require(stat.S_ISSOCK(peer.st_mode) and peer.st_uid==expected_uid and stat.S_IMODE(peer.st_mode)==0o600,
+            'unexpected socket owner or mode')
+    check()
+    remaining=cutoff-time.monotonic()
+    if remaining<=0: raise TimeoutError('relay connect budget')
+    s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+    try:
+        s.settimeout(min(.1,remaining))
+        s.connect(path)
+        _,uid,_=struct.unpack('3i',s.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,struct.calcsize('3i')))
+        after=os.stat(path,follow_symlinks=False)
+        require(uid==listener_uid and os.path.samestat(peer,after),'socket identity changed')
+        check()
+        if time.monotonic()>=cutoff: raise TimeoutError('relay connect budget')
+        return s
+    except BaseException:
+        s.close()
+        raise
+
+class PostGrantRelay:
+    def __init__(self, connector, *, gh, admit, check, deadline):
+        self.connector=connector; self.gh=str(gh); self.admit=admit
+        self.check=check; self.deadline=deadline; self.client=None; self.ended=False
+    def __call__(self,argv,*,cwd,timeout,env):
+        try:
+            require(not self.ended and cwd is None and type(argv) is list and argv[:2]==[self.gh,'api'],
+                    'invalid relay invocation')
+            require(type(timeout) in (float,int) and 0<timeout<=60,'invalid read time')
+            self.check()
+            cutoff=min(time.monotonic()+timeout,self.deadline)
+            if time.monotonic()>=cutoff: raise TimeoutError('read budget')
+            self.admit('helper')
+            self.check()
+            if time.monotonic()>=cutoff: raise TimeoutError('read budget after grant')
+            if self.client is None:
+                stream=self.connector(cutoff=cutoff,check=self.check)
+                try: self.client=Client(stream)
+                except BaseException:
+                    stream.close()
+                    raise
+            # The exact same operation obtained its helper grant above,
+            # including before the first connection could be opened.
+            return self.client.query(argv[2:],timeout,check=self.check,admit=_already_granted,deadline=cutoff)
+        except BaseException:
+            self.close()
+            raise
+    def close(self):
+        self.ended=True
+        if self.client is not None: self.client.close()
+
+def _already_granted(label):
+    require(label=='helper','wrong relay grant class')
