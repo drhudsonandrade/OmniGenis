@@ -22,7 +22,9 @@ def api_args(row):
     if row['pagination'] is not None: args+=['--paginate','--slurp']
     return args
 
-def verify(root,broker):
+def verify(root,broker,*,run_id,worker_unit):
+    need(HEX.fullmatch(run_id) is not None and re.fullmatch(r'omnigenis-ns-offline-[0-9]+-[0-9]+\.service',worker_unit) is not None
+         and broker.get('run_id')==run_id and broker.get('worker_unit')==worker_unit,'broker run identity differs')
     need(not list(root.glob('refusal*.json')) and broker.get('admission') is False,'refused or not read-only')
     phases=broker['broker_phases']
     need([p['role'] for p in phases]==['before','after'],'relay phases differ')
@@ -31,33 +33,33 @@ def verify(root,broker):
         role=phase['role']
         raw=(root/(role+'-full.json')).read_bytes()
         d=json.loads(raw); o=json.loads((root/(role+'-observation.json')).read_text())
-        need(o['sha256']==sha(raw) and o['role']==d['role']==role and o['tx']==d['tx'] and
-             o['exit']==0 and o['waited'] and o['lease_held'] and d['record']['custody_confirmation']['no_debt'] is True,
+        need(o['sha256']==sha(raw) and o['role']==d['role']==role and o['tx']==d['tx']==run_id and o.get('worker_unit')==worker_unit and
+             type(o['exit']) is int and o['exit']==0 and o['waited'] is True and o['lease_held'] is True and d['record']['custody_confirmation']['no_debt'] is True,
              'invalid publisher evidence')
         if old:
             need(all(old[k]==o[k] for k in ('tx','lock','inputs')) and old['returned']<o['started'],'broken pairing')
         old=o
         capture=root/('capture-'+role)
-        snapraw=(capture/'NATIVE_SNAPSHOT.json').read_bytes()
+        snapraw=(capture/'QUALIFIED_SNAPSHOT.json').read_bytes()
         need(d['snapshot']['sha256']==sha(snapraw) and d['snapshot']['bytes']==len(snapraw),'snapshot not bound')
         snap=json.loads(snapraw)
         need(snap['pagination_complete'] is True and m.digest(m.native_identity(snap))==snap['evidence_sha256'],'invalid native snapshot')
         snapshots.append(snap['evidence_sha256'])
-        refs=snap['native_transports']; rows=phase['requests']
-        need(1<len(refs)==len(rows)<=256,'request count differs')
-        for i,(ref,row) in enumerate(zip(refs,rows),1):
+        refs=snap['native_transports']; rows=phase['requests']; raw_digests=snap['raw_transport_sha256']
+        need(type(raw_digests) is list and 1<len(refs)==len(rows)==len(raw_digests)<=256,'request count differs')
+        for i,(ref,row,raw_digest) in enumerate(zip(refs,rows,raw_digests),1):
             name='NATIVE_%03d.json'%i
             payload=(capture/name).read_bytes()
             need(Path(ref['path']).name==name and ref['bytes']==len(payload) and ref['sha256']==sha(payload),'transport bytes differ')
             doc=json.loads(payload)
             need(doc['public_write'] is False and row['argv_sha256']==m.digest(api_args(doc)) and
-                 row['response_sha256']==m.digest(doc['response']) and HEX.fullmatch(row['raw_sha256']),
+                 row['response_sha256']==m.digest(doc['response']) and HEX.fullmatch(raw_digest) is not None and row['raw_sha256']==raw_digest,
                  'relay and collector evidence differs')
         counts.append(len(rows))
     need(snapshots[0]==snapshots[1],'state changed between phases')
     return counts,snapshots[0]
 
 if __name__=='__main__':
-    need(len(sys.argv)==3,'wrong argument count')
-    count,identity=verify(Path(sys.argv[1]),json.loads(Path(sys.argv[2]).read_bytes()))
+    need(len(sys.argv)==5,'wrong argument count')
+    count,identity=verify(Path(sys.argv[1]),json.loads(Path(sys.argv[2]).read_bytes()),run_id=sys.argv[3],worker_unit=sys.argv[4])
     print(json.dumps(dict(reads=count,identity=identity,admission=False)))

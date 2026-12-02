@@ -109,6 +109,10 @@ class LeafTransition(Exception):
     """Only a proven leaf transition can invalidate and rebuild a measurement."""
 
 
+class ClosingBodyExit(ValueError):
+    """Original body became terminal during an authenticated post-done census."""
+
+
 class UnclassifiedInitialCensusOpen(Exception):
     """Incomplete UNKNOWN observation, never a proved leaf or a phase retry."""
 
@@ -304,6 +308,9 @@ class Measurement:
 
     def exit_transition(self, pid, before, after):
         if before==after: return
+        if (getattr(self.a,'closing_body_pid',None)==pid==self.child and before[:2]==after[:2]
+                and before[0]==self.a.owner and not before[2] and after[2]):
+            raise ClosingBodyExit(pid,after[1])
         require(before[:2]==after[:2] and not before[2] and after[2] and pid in self.leaves and
                 pid not in self.parents and pid not in (self.a.owner,self.child), 'unstable identity/edge/state')
         self.exited.add(pid)
@@ -1202,12 +1209,14 @@ def _reserve(cfg,now,deadline):
     require(now+cfg['interval_ns']+cfg['max_scan_ns']+cfg['reap_ns'] < deadline,
             'dispatch lacks next-scan and shared cleanup reserve')
 
-def _child(body,sock,root,root_handle,wake_write,cfg,deadline,lib):
+def _child(body,sock,root,root_handle,wake_write,cfg,deadline,lib,setup_stage):
+    setup_stage[0]="parent_death_signal"
     _prctl(lib,1,signal.SIGKILL)  # PDEATHSIG is only an original-body backstop.
     owner=os.getpid()
     def viable():
         require(os.getppid()==root and not select.select([root_handle],[],[],0)[0], 'accounting parent lost')
         require(clock()<deadline-cfg['reap_ns'], 'phase deadline cleanup reserve reached in body')
+    setup_stage[0]="parent_and_descriptors"
     viable()
     for fd in cfg['parent_only_fds']: os.close(fd)
     null=os.open('/dev/null',os.O_RDWR|os.O_CLOEXEC|os.O_NOFOLLOW)
@@ -1217,6 +1226,7 @@ def _child(body,sock,root,root_handle,wake_write,cfg,deadline,lib):
     finally: os.close(null)
     require(_flag(lib)==0 and _open_fds()=={0,1,2,sock.fileno(),root_handle,wake_write},
             'unrestricted child or unexpected inherited FD')
+    setup_stage[0]="scheduler_and_signals"
     _scheduler(0,cfg)
     sigs=[]
     def cancel(sig, frame):
@@ -1271,6 +1281,7 @@ def _child(body,sock,root,root_handle,wake_write,cfg,deadline,lib):
         except BaseException as exc:
             if failure is None: failure=exc
             raise failure
+    setup_stage[0]=None
     try:
         exchange('hello',None)
         transfer_end=cfg['tick']+cfg['interval_ns']
@@ -1545,9 +1556,27 @@ def _monitor(a,child,sock,wake):
             child.launch_state='awaiting start receipt'
             cfg['memory'].close()
         elif not waiting and now>=due and child.handle not in ready:
-            a.sample('periodic',child.pid,
-                     _periodic_capability=(_PERIODIC_REMEASUREMENT_CAPABILITY
-                                           if child.launch_state=='released' and not done else None))
+            a.closing_body_pid=child.pid if done and cfg.get('readonly_collector_group_recheck') is True else None
+            try:
+                a.sample('periodic',child.pid,
+                         _periodic_capability=(_PERIODIC_REMEASUREMENT_CAPABILITY
+                                               if child.launch_state=='released' and not done else None))
+            except ClosingBodyExit as observed:
+                # Do not treat the interrupted census as a completed sample.
+                require(a.closing_body_pid==child.pid and tuple(observed.args)==(child.pid,child.pin.birth),
+                        'post-done body identity differs')
+                proof=child.pin.proof(a,a.check)
+                terminal=os.waitid(os.P_PIDFD,child.handle,OBSERVE)
+                require(proof['terminal'] and terminal is not None and terminal.si_pid==child.pid and
+                        terminal.si_code==os.CLD_EXITED and terminal.si_status==0,
+                        'post-done terminal proof refused')
+                checked=a.check()
+                r['closing_terminal_observation']=dict(pid=child.pid,start_ticks=child.pin.birth,
+                                                       checked_ns=checked,proof=proof)
+                a.active_scan=None
+                ready=set(ready)|{child.handle}
+            finally:
+                a.closing_body_pid=None
         if sock in ready:
             kind,n,value=_receive(sock)
             if kind=='error':
@@ -1712,10 +1741,18 @@ def supervise(body, *, entry_ns, deadline_ns, rss_limit, settings, validate_help
                 r['fork_begin_ns']=a.check(); require(r['fork_begin_ns']<cfg['tick'],'late first fork')
                 child.pid=os.fork()
                 if child.pid==0:
+                    setup_stage=['descriptor_handoff']
                     try:
                         sock.close(); os.close(wake)
-                        code=_child(body,peer,a.owner,root_handle,write,cfg,deadline_ns,cfg['lib'])
-                    except BaseException: code=2
+                        code=_child(body,peer,a.owner,root_handle,write,cfg,deadline_ns,cfg['lib'],setup_stage)
+                    except BaseException as exc:
+                        code=2
+                        if setup_stage[0] is not None:
+                            try:
+                                errno_value=getattr(exc,'errno',None)
+                                _send(peer,['error',1,dict(stage=setup_stage[0],
+                                         errno=errno_value if type(errno_value) is int else None)])
+                            except BaseException: pass
                     os._exit(code)
             finally:
                 os.close(write); peer.close()

@@ -1,4 +1,4 @@
-"""Offline qualification diagnostics only; original release predicate unchanged."""
+"""Required busy-admission predicate plus diagnostic evidence; false refuses release."""
 def evaluate(sample,h):
     flags={
         'exact_two_members': sample['member_count']==2,

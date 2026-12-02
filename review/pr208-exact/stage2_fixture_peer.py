@@ -33,11 +33,18 @@ def guard_alive(pin, cut):
     require(time.monotonic()<cut,'relay session elapsed')
     require(not select.select([pin],[],[],0)[0],'relay peer exited in session')
 
-def accept_one(listener,unit,cut):
-    remaining=cut-time.monotonic()
-    require(remaining>0,'relay accept deadline')
-    listener.settimeout(remaining)
-    s,_=listener.accept()
+def accept_one(listener,unit,cut,*,alive=None):
+    verify_unit(unit)
+    while True:
+        remaining=cut-time.monotonic()
+        require(remaining>0,'relay accept deadline')
+        if alive is not None: alive()
+        listener.settimeout(remaining if alive is None else min(remaining,.05))
+        try:
+            s,_=listener.accept()
+            break
+        except socket.timeout:
+            if alive is None: raise
     try:
         pin=check_peer(s,unit)
     except BaseException:

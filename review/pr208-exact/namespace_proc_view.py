@@ -21,7 +21,7 @@ def select_mount(data,active_id):
     need(root==b'/' and mount==b'/proc' and fields[0]==b'proc',
          'visible mount is not full procfs at /proc')
     options=(vfs+b','+fields[2]).split(b',')
-    need(not any(o.startswith(b'hidepid=') and o!=b'hidepid=0' for o in options),
+    need(not any((o.startswith(b'hidepid=') and o!=b'hidepid=0') or o==b'subset=pid' for o in options),
          'restricted procfs visibility')
 
 def verify_visible_proc():

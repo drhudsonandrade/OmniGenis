@@ -1,5 +1,5 @@
 """Disposable paired-read qualification; no canonical lock, writer or admission."""
-import ctypes,hashlib,json,os,resource,secrets,signal,subprocess,sys,time
+import ctypes,hashlib,json,os,re,resource,signal,subprocess,sys,time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -74,12 +74,20 @@ def reader(unit,root,role,tx,shared,owner,nsdev,nsino,cgroup):
         relay=PostGrantRelay(connect,gh=inv.GH,admit=limit,check=limit.check_alive,
                             deadline=(deadline-s.TIMING['reap_ns'])/1e9)
         try:
-            tr.integrate(inv,restricted_gh,relay)
+            raw_digests=[]
+            def capture(*a,**kw):
+                received=relay(*a,**kw)
+                raw_digests.append(sha(received.encode('utf-8')))
+                need(len(raw_digests)<=256,'too many transport responses')
+                return received
+            tr.integrate(inv,restricted_gh,capture)
             path=inv.output_dir(out)
             snap=inv.collect(args,a,path)
-            need(snap['pagination_complete'] is True,'pagination incomplete')
+            need(snap['pagination_complete'] is True and
+                 len(raw_digests)==len(snap['native_transports']),'pagination or raw response incomplete')
+            snap['raw_transport_sha256']=raw_digests
             limit.check_alive()
-            return inv.file_ref(path/'NATIVE_SNAPSHOT.json')
+            return inv.save(path/'QUALIFIED_SNAPSHOT.json',snap)
         finally: relay.close()
     original=s.Measurement.exit_transition
     def annotated(scan,pid,before,after):
@@ -109,7 +117,10 @@ def reader(unit,root,role,tx,shared,owner,nsdev,nsino,cgroup):
         scan=r.get('incomplete_scan') or {}
         last=(scan.get('attempts') or [{}])[-1]
         wait=r.get('body_wait4') or {}
-        details=dict(overlap_wait=(r.get('headroom_attempt') or {}).get('overlap_wait'),headroom=(r.get('headroom_attempt') or {}).get('decisive_observation'),scan_label=scan.get('label'),scan_stage=last.get('stage'),
+        times={k:r[k] for k in ('entry_ns','fork_begin_ns') if type(r.get(k)) is int}
+        times['refusal_ns']=time.monotonic_ns()
+        times['fixed_startup_tick_ns']=entry+s.TIMING['interval_ns']
+        details=dict(startup_timing=times,overlap_wait=(r.get('headroom_attempt') or {}).get('overlap_wait'),headroom=(r.get('headroom_attempt') or {}).get('decisive_observation'),scan_label=scan.get('label'),scan_stage=last.get('stage'),
                      relation=last.get('refused_relation'),body_exit=wait.get('exitcode'),
                      entered_callback=out.exists(),refusal=str(exc)[:250],retirement={k:retirement.get(k) for k in
                      ('status','all_eligible_echild','peer_eof','wake_eof')},admission=False)
@@ -130,7 +141,31 @@ def no_children():
         return True
     return False
 
-def pair(unit,root,approved,host_namespace,host_pid):
+def capture_publisher(p, *, timeout=122, reap_timeout=1):
+    # Do not use Popen as a context manager; __exit__ can wait past both deadlines.
+    try:
+        return p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try: p.kill()
+        except ProcessLookupError: pass
+        try: p.wait(timeout=reap_timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError('publisher did not retire within bounded cleanup') from exc
+        raise TimeoutError('publisher timeout; retired direct child, no reuse') from None
+    finally:
+        p.stdout.close()
+        p.stderr.close()
+
+def parse_snapshot(path,ref):
+    need(ref['path']==str(path),'snapshot path not bound')
+    with path.open('rb') as stream:
+        value=stream.read((16<<20)+1)
+    need(len(value)<=16<<20 and ref['bytes']==len(value) and ref['sha256']==sha(value),
+         'snapshot parsed bytes differ from receipt')
+    return json.loads(value)
+
+def pair(unit,root,approved,host_namespace,host_pid,run_id):
+    need(re.fullmatch(r'[a-f0-9]{64}',run_id) is not None,'invalid independent run identity')
     root=Path(root)
     ids,cgroup=ns.anchor(host_namespace,host_pid)
     need(cgroup.endswith('/'+unit),'wrong offline unit binding')
@@ -152,7 +187,7 @@ def pair(unit,root,approved,host_namespace,host_pid):
     libc=ctypes.CDLL(None,use_errno=True)
     need(libc.prctl(36,1,0,0,0)==0,'cannot observe adopted children')
     pins=source_identity()
-    tx=secrets.token_hex(32)
+    tx=run_id
     lock=root/'coordinator.lock'
     lock.touch(mode=0o600,exist_ok=False)
     result=[]
@@ -164,20 +199,16 @@ def pair(unit,root,approved,host_namespace,host_pid):
             started=time.monotonic_ns()
             cmd=['/usr/bin/python3','-I','-B',str(Path(__file__).resolve()),'reader',unit,str(root),
                  role,tx,str(lease.fd),str(lease.owner),str(ids[0]),str(ids[1]),cgroup]
-            with subprocess.Popen(cmd,env=ENV,pass_fds=(lease.fd,),stdin=subprocess.DEVNULL,
-                                  stdout=subprocess.PIPE,stderr=subprocess.PIPE) as p:
-                try:
-                    raw,err=p.communicate(timeout=122)
-                except subprocess.TimeoutExpired:
-                    p.kill()
-                    # Only wait for this exact direct child. Never accept partial
-                    # output; the dedicated unit handles remaining processes.
-                    p.wait(timeout=1)
-                    checkpoint(root/('refusal-'+role+'.json'),jsonbytes(dict(refusal='timeout',admission=False)))
-                    raise RuntimeError('publisher timeout; no reuse')
-                returned=time.monotonic_ns()
-                pid=p.pid
-                code=p.returncode
+            p=subprocess.Popen(cmd,env=ENV,pass_fds=(lease.fd,),stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+            try:
+                raw,err=capture_publisher(p)
+            except TimeoutError as exc:
+                checkpoint(root/('refusal-'+role+'.json'),jsonbytes(dict(refusal=str(exc),admission=False)))
+                raise RuntimeError('publisher timed out; no next phase') from None
+            returned=time.monotonic_ns()
+            pid=p.pid
+            code=p.returncode
             if code or err or not no_children():
                 fail=dict(role=role,exit=code,observer_echild=no_children(),admission=False)
                 if code==71:
@@ -185,7 +216,7 @@ def pair(unit,root,approved,host_namespace,host_pid):
                     fail['inner']=failure
                 checkpoint(root/('refusal-'+role+'.json'),jsonbytes(fail))
                 raise RuntimeError('reader refused; no next phase')
-            obs=dict(role=role,tx=tx,lock=tag,inputs=source_identity(),started=started,returned=returned,
+            obs=dict(role=role,tx=tx,worker_unit=unit,lock=tag,inputs=source_identity(),started=started,returned=returned,
                      waited=True,exit=code,pid=pid,lease_held=lease.held(),sha256=sha(raw))
             exp=dict(role=role,tx=tx,lock=tag,inputs=pins,cutoff=started+122_000_000_000,
                      wall_ns=WALL,clock_origin='boot')
@@ -197,9 +228,8 @@ def pair(unit,root,approved,host_namespace,host_pid):
             report=json.loads(raw)
             need(tuple(report['record']['entry_custody']['pid_ns'])==ids and
                  ns.boundary(ids,cgroup)==ids,'receipt namespace differs from observer')
-            ref=bound['snapshot']; expected_path=root/('capture-'+role)/'NATIVE_SNAPSHOT.json'
-            need(ref==inv.file_ref(expected_path),'snapshot not bound to observed bytes')
-            snap=json.loads(expected_path.read_bytes())
+            ref=bound['snapshot']; expected_path=root/('capture-'+role)/'QUALIFIED_SNAPSHOT.json'
+            snap=parse_snapshot(expected_path,ref)
             identity=snap['evidence_sha256']
             need(snap['pagination_complete'] is True and len(snap['native_transports'])>1
                  and inv.digest(inv.native_identity(snap))==identity,'native completeness or identity differs')
@@ -213,7 +243,7 @@ def pair(unit,root,approved,host_namespace,host_pid):
 
 if __name__=='__main__':
     try:
-        if len(sys.argv)==7 and sys.argv[1]=='pair': pair(*sys.argv[2:])
+        if len(sys.argv)==8 and sys.argv[1]=='pair': pair(*sys.argv[2:])
         elif len(sys.argv)==11 and sys.argv[1]=='reader': reader(*sys.argv[2:])
         else: raise RuntimeError('unsupported qualification entry')
     except RuntimeError as e:

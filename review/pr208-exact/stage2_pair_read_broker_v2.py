@@ -1,5 +1,5 @@
 """Qualification-only bound GitHub reader. No write transport."""
-import hashlib,json,os,select,socket,subprocess,sys,time
+import hashlib,json,os,re,select,socket,subprocess,sys,time
 from pathlib import Path
 here=Path(__file__).resolve().parent
 sys.path[:0]=[str(here),str(here.parent/'source')]
@@ -60,14 +60,26 @@ def phase(stream,pin,*,end,invoke=invoke_gh):
     require(rows,'live relay received no requests')
     return rows
 
-def serve(listener,worker,scope):
+def expect_worker(unit):
+    group=Path('/sys/fs/cgroup/system.slice')/unit/'cgroup.events'
+    try:
+        with group.open('rb') as f: raw=f.read(4097)
+    except FileNotFoundError as exc:
+        raise ValueError('worker retired before second relay phase') from exc
+    require(len(raw)<=4096 and b'populated 1' in raw.splitlines(),'worker retired before second relay phase')
+
+def serve(listener,worker,scope,run_id):
+    require(re.fullmatch(r"[a-f0-9]{64}",run_id) is not None,"invalid independent run identity")
     scoped(scope)
     require(listener.family==socket.AF_UNIX and listener.getsockopt(socket.SOL_SOCKET,socket.SO_ACCEPTCONN)==1,
             'no bound listener')
     end=time.monotonic()+244
     phases=[]
     for role in ('before','after'):
-        stream,pin=accept_one(listener,worker,end)
+        if role=='before':
+            stream,pin=accept_one(listener,worker,end)
+        else:
+            stream,pin=accept_one(listener,worker,min(end,time.monotonic()+8),alive=lambda:expect_worker(worker))
         try:
             with stream: rows=phase(stream,pin,end=min(end,time.monotonic()+120))
             phases.append(dict(role=role,requests=rows))
@@ -75,18 +87,20 @@ def serve(listener,worker,scope):
     ledger=Path('/run/ogn-stage2-ledger')/('broker-'+worker+'.json')
     stat=ledger.parent.stat()
     require(stat.st_uid==1000 and stat.st_mode&0o077==0,'ledger mount not private')
-    raw=json.dumps(dict(broker_phases=phases,admission=False),separators=(',',':')).encode()
+    raw=json.dumps(dict(broker_phases=phases,run_id=run_id,worker_unit=worker,admission=False),separators=(',',':')).encode()
     require(0<len(raw)<=1<<20,'ledger too large')
     tmp=ledger.with_suffix('.tmp')
     fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
-    with os.fdopen(fd,'wb') as f:
-        f.write(raw); f.flush(); os.fsync(f.fileno())
-    os.link(tmp,ledger,follow_symlinks=False)
-    tmp.unlink()
+    try:
+        with os.fdopen(fd,'wb') as f:
+            f.write(raw); f.flush(); os.fsync(f.fileno())
+        os.link(tmp,ledger,follow_symlinks=False)
+    finally:
+        tmp.unlink()
     print(json.dumps(dict(read_counts=[len(p['requests']) for p in phases],
                          ledger_sha256=hashlib.sha256(raw).hexdigest(),admission=False)),file=sys.stderr,flush=True)
 
 if __name__=='__main__':
-    require(len(sys.argv)==3 and sys.argv[2]=='ogn-stage2-reader-'+sys.argv[1].removeprefix('omnigenis-ns-offline-'),
+    require(len(sys.argv)==4 and sys.argv[2]=='ogn-stage2-reader-'+sys.argv[1].removeprefix('omnigenis-ns-offline-'),
             'wrong broker binding')
-    with socket.socket(fileno=os.dup(0)) as listener: serve(listener,sys.argv[1],sys.argv[2])
+    with socket.socket(fileno=os.dup(0)) as listener: serve(listener,*sys.argv[1:])
