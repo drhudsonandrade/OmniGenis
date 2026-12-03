@@ -912,6 +912,11 @@ class Boundaries(unittest.TestCase):
             handlers,packets,work={},{},[]
             def cancellation_probe():
                 nonlocal now,delay_probe
+                if (kind,sequence) in packets:
+                    if mode in ('cancel','cancel at reserve limit'):
+                        self.fail('caller probe invoked after cancellation was latched')
+                    if mode=='signal in probe':
+                        handlers[signal.SIGTERM](signal.SIGTERM,None)
                 if delay_probe:
                     delay_probe=False
                     now=140
@@ -953,6 +958,15 @@ class Boundaries(unittest.TestCase):
             fixtures.enter_context(patch.object(supervisor,'clock',side_effect=lambda:now))
             fixtures.enter_context(patch.object(supervisor,'_send',side_effect=child_send))
             fixtures.enter_context(patch.object(supervisor,'_receive',side_effect=child_receive))
+            if mode=='signal in poll':
+                poller=supervisor.select.poll()
+                def poll(timeout):
+                    events=poller.poll(timeout)
+                    if (kind,sequence) in packets:
+                        handlers[signal.SIGTERM](signal.SIGTERM,None)
+                    return events
+                fixtures.enter_context(patch.object(supervisor.select,'poll',
+                    return_value=types.SimpleNamespace(register=poller.register,poll=poll)))
             result=supervisor._child(body,child,os.getppid(),root_handle,wake,cfg,210,None,[None])
             self.assertEqual(packets[(kind,sequence)],[110])
             if mode=='healthy':
@@ -966,6 +980,11 @@ class Boundaries(unittest.TestCase):
 
     def test_started_cancellation_precedes_body_dispatch(self):
         for mode in ('cancel','cancel at reserve limit','slow probe','healthy'):
+            with self.subTest(mode=mode):
+                self.check_child_handoff_cancellation('started',mode)
+
+    def test_signal_during_child_probe_or_poll_precedes_dispatch(self):
+        for mode in ('signal in probe','signal in poll'):
             with self.subTest(mode=mode):
                 self.check_child_handoff_cancellation('started',mode)
 

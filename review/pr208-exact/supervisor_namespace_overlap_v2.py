@@ -1337,8 +1337,10 @@ def _child(body,sock,root,root_handle,wake_write,cfg,deadline,lib,setup_stage):
         try:
             require(os.getpid()==owner,'body identity changed')
             viable()
-            require(not sigs and cfg['cancelled']() is None,'body cancellation')
+            require(not sigs,'body cancellation')
+            require(cfg['cancelled']() is None and not sigs,'body cancellation')
             require(not peer_status.poll(0),'decision channel closed or failed')
+            require(not sigs,'body cancellation')
         except BaseException as exc:
             failure=exc; raise
     def exchange(kind,value):
