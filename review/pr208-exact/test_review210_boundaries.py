@@ -490,6 +490,141 @@ class Boundaries(unittest.TestCase):
                     self.assertEqual(held,set())
                     self.assertEqual(len(closed),1)
 
+    @contextmanager
+    def publisher_proc_close(self, account, close_error):
+        real_open, real_close = os.open, os.close
+        opened, closed = [], []
+        now = [47]
+        def open_proc(path,flags):
+            self.assertEqual((path,flags),('/proc/'+str(account.owner),supervisor.DIR))
+            fd = real_open(path,flags)
+            opened.append(fd)
+            return fd
+        def close_proc(fd):
+            closed.append(fd)
+            real_close(fd)
+            now[0] += 1
+            if close_error is not None: raise close_error
+        with patch.object(os,'open',side_effect=open_proc), patch.object(os,'close',side_effect=close_proc), \
+             patch.object(supervisor,'clock',side_effect=lambda:now[0]):
+            yield
+        self.assertEqual(len(opened),1)
+        self.assertEqual(closed,opened)
+
+    def test_publisher_root_view_preserves_refusal_during_proc_close(self):
+        identity = (1,91,False)
+        mask = sum(1<<(int(sig)-1) for sig in supervisor.CANCEL_SIGNALS)
+        reason = 'unaccounted signal handler or missing cancellation handler'
+        for route in ('no scan','scan','retirement'):
+            for invalid,close_fails in ((True,True),(False,True),(True,False),(False,False)):
+                with self.subTest(route=route,invalid=invalid,close_fails=close_fails):
+                    account = supervisor.Accounting(10,1000,8192,dict(interval_ns=100,lib=None,root_identity=identity))
+                    child = supervisor.Custody(account)
+                    child.pid = account.owner+1
+                    if route!='no scan':
+                        account.active_scan = dict(attempts=[])
+                    close_error = OSError(5,'publisher proc close') if close_fails else None
+                    fields = {b'SigCgt':b'0' if invalid else format(mask,'x').encode()}
+                    with self.publisher_proc_close(account,close_error), \
+                         patch.object(os,'listdir',return_value=[str(account.owner)]), \
+                         patch.object(supervisor,'_wait_disposition'), patch.object(supervisor,'_flag',return_value=1), \
+                         patch.object(supervisor,'_actor',return_value=fields), \
+                         patch.object(supervisor,'_stat',return_value=(identity,None)), \
+                         patch.object(supervisor,'_read',return_value=str(child.pid).encode()), \
+                         patch.object(os,'wait4',return_value=(0,0,None)) as wait:
+                        if route=='retirement':
+                            account.latch(ValueError('prior scan refusal'))
+                        # reap supplies the same deadline callback in an ordinary check and in retirement.
+                        def run():
+                            return supervisor._root_view(account) if route=='no scan' else child.reap(100)
+                        if invalid or close_fails:
+                            with self.assertRaises((ValueError,OSError)) as stopped:
+                                run()
+                            primary = stopped.exception
+                            if invalid:
+                                self.assertEqual(str(primary),reason)
+                                self.assertEqual(primary.refused_ns,47)
+                            else:
+                                self.assertIs(primary,close_error)
+                            receipt = account.latch(primary).receipt
+                            if route=='retirement':
+                                self.assertEqual(receipt['failure'],'ValueError: prior scan refusal')
+                                self.assertEqual(receipt['failure_ns'],47)
+                            else:
+                                self.assertEqual(receipt['failure'],type(primary).__name__+': '+str(primary))
+                                self.assertEqual(receipt['failure_errno'],getattr(primary,'errno',None))
+                                self.assertEqual(receipt['failure_ns'],47 if invalid else 48)
+                            wait.assert_not_called()
+                        elif route=='no scan':
+                            self.assertEqual(run(),[child.pid])
+                        else:
+                            self.assertFalse(run())
+                            wait.assert_called_once()
+                        secondary = invalid and close_fails
+                        self.assertEqual(account.receipt['cleanup'],['secondary: '+repr(close_error)]
+                                         if secondary and route!='scan' else [])
+                        if route!='no scan':
+                            self.assertEqual(account.active_scan.get('pin_cleanup_errors',[]),
+                                             [dict(pid=account.owner,error='OSError',errno=5)]
+                                             if secondary and route=='scan' else [])
+
+    def test_publisher_setup_preserves_namespace_refusal_during_proc_close(self):
+        identity = (1,91,False)
+        namespaces = {'pid':(3,4),'user':(3,5)}
+        reason = 'expected native host PID namespace and authentic procfs'
+        def fstatfs(_fd,out):
+            supervisor.ctypes.cast(out,supervisor.ctypes.POINTER(supervisor.ctypes.c_long))[0] = 0x9fa0
+            return 0
+        def fdstat(fd):
+            return types.SimpleNamespace(st_dev=1,st_ino=fd,st_mode=supervisor.stat.S_IFIFO)
+        for invalid,close_fails in ((True,True),(False,True),(True,False),(False,False)):
+            with self.subTest(invalid=invalid,close_fails=close_fails):
+                account = supervisor.Accounting(10,1000,8192,dict(interval_ns=100,parent_only_fds=(),
+                    grace_ns=10,reap_ns=50))
+                account.receipt['samples'].append(dict(members=[dict(ppid=1,start_ticks=91)]))
+                close_error = OSError(5,'entry proc close') if close_fails else None
+                with self.publisher_proc_close(account,close_error), supervisor.ExitStack() as stack:
+                    stack.enter_context(patch.multiple(os,geteuid=lambda:1000,getegid=lambda:1000,
+                        getresuid=lambda:(1000,)*3,getresgid=lambda:(1000,)*3,
+                        readlink=lambda _:'%d/task/%d'%(account.owner,account.owner),
+                        fstat=fdstat,sched_getaffinity=lambda _:{0},getpriority=lambda *_:0))
+                    stack.enter_context(patch.multiple(supervisor,
+                        _libc=lambda:types.SimpleNamespace(fstatfs=fstatfs),_stat=lambda *_:(identity,None),
+                        _namespace=lambda _,name:namespaces[name],_root_view=lambda *a,**k:[],
+                        _empty_wait=lambda:True,_flag=lambda _:0,_scheduler=lambda *_:None,
+                        _open_fds=lambda:{0,1,2},_null=lambda _:True))
+                    namespace_check = stack.enter_context(patch.object(__import__('namespace_boundary'),
+                        'check',return_value=not invalid))
+                    stack.enter_context(patch.multiple(supervisor.resource,getrusage=lambda _:(0,),
+                        getrlimit=lambda _:(1<<20,1<<20)))
+                    stack.enter_context(patch.multiple(signal,pthread_sigmask=lambda *_:set(),
+                        getsignal=lambda _:lambda *_:None))
+                    stack.enter_context(patch.object(supervisor.fcntl,'fcntl',
+                        side_effect=lambda fd,_:os.O_RDONLY if fd==0 else os.O_WRONLY))
+                    if invalid or close_fails:
+                        with self.assertRaises((ValueError,OSError)) as stopped:
+                            supervisor._setup(account)
+                        primary = stopped.exception
+                        if invalid:
+                            self.assertEqual(str(primary),reason)
+                        else:
+                            self.assertIs(primary,close_error)
+                        receipt = account.latch(primary).receipt
+                        self.assertEqual(receipt['failure'],type(primary).__name__+': '+str(primary))
+                        self.assertEqual(receipt['failure_errno'],getattr(primary,'errno',None))
+                        self.assertEqual(receipt['failure_ns'],47 if invalid else 48)
+                        self.assertEqual(receipt['cleanup'],['secondary: '+repr(close_error)]
+                                         if invalid and close_fails else [])
+                        self.assertIsNone(receipt['incomplete_scan'])
+                        supervisor.Custody(account).retire(None,None)
+                        self.assertEqual(receipt['retirement']['status'],'NO_LAUNCH')
+                        self.assertNotIn('entry_custody',receipt)
+                    else:
+                        supervisor._setup(account)
+                        self.assertEqual(account.receipt['entry_custody']['pid_ns'],namespaces['pid'])
+                        self.assertEqual(account.receipt['cleanup'],[])
+                    namespace_check.assert_called_once_with(namespaces['pid'])
+
     def test_fresh_proc_close_failure_preserves_identity_refusal(self):
         pid, pinned, fresh = 37, 51, 52
         account = supervisor.Accounting(10,1000,8192,dict(interval_ns=100))
@@ -850,9 +985,10 @@ class Boundaries(unittest.TestCase):
 
     def test_split_acceptance_rechecks_reserve_before_returning_to_work(self):
         send,receive=supervisor._send,supervisor._receive
-        for target,resumed,deadline,error in (
-                ('capture',139,210,None), ('capture',140,210,'dispatch lacks next-scan and shared cleanup reserve'),
-                ('install',170,400,None), ('install',171,400,'dispatch lacks next scan freshness reserve')):
+        for target,received,resumed,deadline,error in (
+                ('capture',135,139,210,None), ('capture',135,140,210,'dispatch lacks next-scan and shared cleanup reserve'),
+                ('install',135,170,400,None), ('install',135,171,400,'dispatch lacks next scan freshness reserve'),
+                ('install',195,220,500,None)):
             with self.subTest(target=target,resumed=resumed), self.child_protocol() as protocol:
                 fixtures,child,parent,root_handle,wake=protocol
                 now=80
@@ -875,8 +1011,8 @@ class Boundaries(unittest.TestCase):
                     elif kind=='ask':
                         sample=[now,now]
                         if value==target:
-                            sample=[130,134]
-                            now=135
+                            sample=[received-5,received-1]
+                            now=received
                         send(parent,['grant',n,sample])
                     elif kind=='split-accepted' and n==target_sequence:
                         now=resumed
@@ -889,12 +1025,12 @@ class Boundaries(unittest.TestCase):
                     return 'result'
                 cfg=dict(tick=100,interval_ns=50,max_scan_ns=10,reap_ns=10,max_gap_ns=100,
                          parent_only_fds=(),cancelled=lambda:None,memory=types.SimpleNamespace(close=lambda:None),
-                         split_write={'cutoff_ns':137 if target=='install' else 200})
+                         split_write={'cutoff_ns':received+2 if target=='install' else 200})
                 fixtures.enter_context(patch.object(supervisor,'clock',side_effect=lambda:now))
                 fixtures.enter_context(patch.object(supervisor,'_send',side_effect=child_send))
                 fixtures.enter_context(patch.object(supervisor,'_receive',side_effect=child_receive))
                 result=supervisor._child(body,child,os.getppid(),root_handle,wake,cfg,deadline,None,[None])
-                self.assertEqual(packets.count(['split-accepted',target_sequence,135]),1)
+                self.assertEqual(packets.count(['split-accepted',target_sequence,received]),1)
                 if error is None:
                     self.assertEqual((result,returned,packets[-1]),(0,['capture','install'],['done',4,'result']))
                 else:
@@ -1507,6 +1643,86 @@ class Boundaries(unittest.TestCase):
             supervisor._acknowledge_grant(parent,4,160,done=True,policy=policy,record=record)
             self.assertEqual(supervisor._receive(child),['grant',4,160])
             self.assertEqual([g['accepted_ns'] for g in record['split_write_grants']],[121,131])
+
+    def check_work_grant_return(self,kind):
+        send,receive=supervisor._send,supervisor._receive
+        validate=supervisor._accept_exchange_grant
+        # Requests start at 110. The grant must be received before 210.
+        cases=(
+            (130,139,139,210,False,None),
+            (130,140,140,210,False,'dispatch lacks next-scan and shared cleanup reserve'),
+            (130,139,140,210,False,'dispatch lacks next-scan and shared cleanup reserve'),
+            (130,170,170,400,False,None),
+            (130,171,171,400,False,'dispatch lacks next scan freshness reserve'),
+            (190,209,209,500,False,None),
+            (190,220,220,500,False,None),
+            (208,210,210,500,False,'stale or invalid admission'),
+            (190,231,231,500,True,'body cancellation'),
+        )
+        for sample,validated,dispatch,deadline,cancel,error in cases:
+            with self.subTest(sample=sample,validated=validated,dispatch=dispatch,deadline=deadline,cancel=cancel), \
+                 self.child_protocol() as protocol:
+                fixtures,child,parent,root_handle,wake=protocol
+                now=80
+                probe_due=False
+                packets,work=[],[]
+                def child_receive(sock):
+                    nonlocal now
+                    packet=receive(sock)
+                    if packet[:2]==['grant',1]:
+                        now=110
+                    return packet
+                def child_send(sock,packet):
+                    nonlocal now
+                    send(sock,packet)
+                    op,n,value=receive(parent)
+                    packets.append([op,n,value])
+                    if op=='hello':
+                        send(parent,['bootstrap',1,100])
+                        send(parent,['grant',1,110])
+                    elif op==kind:
+                        now=sample+2
+                        send(parent,['grant',n,[sample,sample+1]])
+                    elif op=='done':
+                        send(parent,['grant',n,now])
+                def validate_grant(op,*args):
+                    nonlocal now,probe_due
+                    validate(op,*args)
+                    if op==kind:
+                        now=validated
+                        probe_due=True
+                def cancelled():
+                    nonlocal now,probe_due
+                    if probe_due:
+                        now=dispatch
+                        probe_due=False
+                        if cancel: return 'cancelled after receipt'
+                    return None
+                def body(admit):
+                    if kind=='ask': admit('checkpoint')
+                    else: admit.before_validate_helper()
+                    work.append(now)
+                    return 'result'
+                cfg=dict(tick=100,interval_ns=50,max_scan_ns=10,reap_ns=10,max_gap_ns=100,
+                         parent_only_fds=(),cancelled=cancelled,memory=types.SimpleNamespace(close=lambda:None),
+                         split_write=None,validate_helper_remeasurement=kind=='validate-helper')
+                fixtures.enter_context(patch.object(supervisor,'clock',side_effect=lambda:now))
+                fixtures.enter_context(patch.object(supervisor,'_send',side_effect=child_send))
+                fixtures.enter_context(patch.object(supervisor,'_receive',side_effect=child_receive))
+                fixtures.enter_context(patch.object(supervisor,'_accept_exchange_grant',side_effect=validate_grant))
+                result=supervisor._child(body,child,os.getppid(),root_handle,wake,cfg,deadline,None,[None])
+                expected_request=[kind,2,'checkpoint' if kind=='ask' else None]
+                self.assertEqual(packets[:3],[['hello',1,None],['started',1,110],expected_request])
+                if error is None:
+                    self.assertEqual((result,work,packets[3:]),(0,[dispatch],[['done',3,'result']]))
+                else:
+                    self.assertEqual((result,work,packets[3:]),(1,[],[['error',3,'ValueError: '+error]]))
+
+    def test_ordinary_grant_rechecks_cancellation_and_reserve_before_return(self):
+        self.check_work_grant_return('ask')
+
+    def test_validate_helper_rechecks_cancellation_and_reserve_before_return(self):
+        self.check_work_grant_return('validate-helper')
 
     def test_receiver_rechecks_sample_freshness_at_delivery(self):
         cfg = dict(interval_ns=10, max_scan_ns=15, max_gap_ns=50, reap_ns=5)

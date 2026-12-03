@@ -1091,6 +1091,12 @@ def _diagnose_terminal_workers(fd, leader, expected_ppid, names, sample_cutoff):
             row['reason'] = 'unreadable_or_unstable'
     return observations
 
+def _publisher_proc_fd(a):
+    # Retirement can retain the earlier incomplete scan while reusing the normal reap path.
+    retiring=a.first_failure is not None
+    return _scan_fd(a,a.owner,os.open('/proc/'+str(a.owner),DIR),retirement=retiring)
+
+
 def _root_view(a, *, established=True, before=None):
     cfg=a.cfg
     require(os.getpid()==a.owner and os.listdir('/proc/self/task')==[str(a.owner)],
@@ -1098,8 +1104,7 @@ def _root_view(a, *, established=True, before=None):
     if before: before()
     _wait_disposition(cfg['lib'])
     if before: before()
-    fd=os.open('/proc/'+str(a.owner),DIR)
-    try:
+    with _publisher_proc_fd(a) as fd:
         if before: before()
         fields=_actor(fd,a.owner,cfg)
         require(int(fields[b'SigCgt'],16)==sum(1<<(int(s)-1) for s in CANCEL_SIGNALS),
@@ -1108,7 +1113,6 @@ def _root_view(a, *, established=True, before=None):
         require(_stat(fd,a.owner)[0]==cfg['root_identity'],'publisher identity drift')
         if before: before()
         raw=_read(fd,'task/%d/children'%a.owner,65536).split()
-    finally: os.close(fd)
     if established: require(_flag(cfg['lib'])==1,'invocation subreaper lost')
     require(len(raw)<=MAX_MEMBERS and len(set(raw))==len(raw),'direct child cap or duplicate')
     return [int(x) for x in raw]
@@ -1143,15 +1147,13 @@ def _setup(a):
     require(os.geteuid()!=0 and len(set(os.getresuid()))==len(set(os.getresgid()))==1,
             'dedicated unprivileged publisher required')
     cfg.update(uid=os.geteuid(),gid=os.getegid(),lib=_libc())
-    root=os.open('/proc/'+str(a.owner),DIR)
-    try:
+    with _publisher_proc_fd(a) as root:
         ident=_stat(root,a.owner)[0]
         cfg.update(root_identity=ident,pid_ns=_namespace(root,'pid'),user_ns=_namespace(root,'user'))
         fs=(ctypes.c_long*32)()
         require(cfg['lib'].fstatfs(root,ctypes.byref(fs))==0 and fs[0]==0x9fa0 and
                 __import__('namespace_boundary').check(cfg['pid_ns']) and os.readlink('/proc/thread-self')=='%d/task/%d'%(a.owner,a.owner),
                 'expected native host PID namespace and authentic procfs')
-    finally: os.close(root)
     require(ident==(a.receipt['samples'][0]['members'][0]['ppid'],
                     a.receipt['samples'][0]['members'][0]['start_ticks'],False),'entry identity mismatch')
     require(not _root_view(a,established=False) and _empty_wait(), 'prior child or all-eligible wait debt')
@@ -1361,9 +1363,10 @@ def _child(body,sock,root,root_handle,wake_write,cfg,deadline,lib,setup_stage):
                 require((op,n,stamp)==('bootstrap',1,cfg['tick']) and now<stamp,'late or invalid restricted bootstrap')
             else:
                 _accept_exchange_grant(kind,packet,seq,cfg,start,now,cutoff,deadline)
-                policy=cfg['split_write']
-                if kind=='ask' and value in ('capture','install') and policy is not None:
-                    _accept_split_grant(sock,seq,now,policy)
+                if kind in ('ask','validate-helper'):
+                    policy=cfg['split_write']
+                    if kind=='ask' and value in ('capture','install') and policy is not None:
+                        _accept_split_grant(sock,seq,now,policy)
                     sample_start,_=packet[2]
                     check_alive()
                     _grant_reserve(cfg,clock(),sample_start,deadline)
