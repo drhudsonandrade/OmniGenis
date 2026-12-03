@@ -148,7 +148,16 @@ class Measurement:
         if pid not in self.known:
             require(len(self.known) < MAX_MEMBERS*MAX_MEASUREMENTS, 'measurement identity cap')
             pin = os.dup(fd)
-            self.stack.callback(os.close, pin)
+            def close_pin(exc_type, primary, traceback):
+                try:
+                    os.close(pin)
+                except BaseException as cleanup:
+                    if primary is None:
+                        raise
+                    errors = self.a.active_scan.setdefault('pin_cleanup_errors', [])
+                    if len(errors) < 8:
+                        errors.append(dict(pid=pid, error=type(cleanup).__name__, errno=getattr(cleanup,'errno',None)))
+            self.stack.push(close_pin)
             self.known[pid] = pin, info
         self.parents.add(info[0])
         if info[2]: self.exited.add(pid)

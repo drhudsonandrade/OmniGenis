@@ -11,6 +11,38 @@ import supervisor_namespace_overlap_v2 as supervisor
 import verify_stage2_relay_read as verifier
 
 class Boundaries(unittest.TestCase):
+    def test_scan_pin_close_preserves_census_refusal(self):
+        for census_error in (ValueError('census refused'), None):
+            with self.subTest(census_error=census_error):
+                account = types.SimpleNamespace(previous={},active_scan={'attempts':[]})
+                first_close = OSError(9,'second pin close')
+                last_close = OSError(5,'first pin close')
+                closed = []
+                def run(scan, obs, closing):
+                    members = {1:(0,10,False), 2:(1,11,False)}
+                    for pid, info in members.items():
+                        scan.remember(pid,pid,info)
+                    if census_error is not None:
+                        raise census_error
+                    return members
+                def close(fd):
+                    closed.append(fd)
+                    if fd == 102:
+                        raise first_close
+                    if fd == 101:
+                        raise last_close
+                with patch.object(supervisor.Measurement,'run',run), \
+                     patch.object(os,'dup',side_effect=[101,102,201,202]), patch.object(os,'close',side_effect=close):
+                    with self.assertRaises((OSError,ValueError)) as caught:
+                        supervisor.Accounting.combined(account,2,lambda:None,False)
+                    self.assertIs(caught.exception,census_error if census_error is not None else first_close)
+                    self.assertEqual(closed,[102,101])
+                    errors = account.active_scan['pin_cleanup_errors']
+                    self.assertEqual([(row['pid'],row['errno']) for row in errors],
+                                     [(2,9),(1,5)] if census_error is not None else [(1,5)])
+                    supervisor._close_tree(account.previous)
+                    self.assertEqual(closed,[102,101] if census_error is not None else [102,101,201,202])
+
     def test_pid_mounts_follow_visible_layer(self):
         def row(mid,parent,path):
             return f'{mid} {parent} 0:1 / {path} rw - proc proc rw\n'.encode()

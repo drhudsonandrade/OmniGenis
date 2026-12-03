@@ -752,6 +752,35 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 if early:
                     self.assertIn("_run_native.receipt: KeyboardInterrupt",original.__notes__)
 
+    def test_group_cleanup_and_pipe_close_preserve_first_cancellation(self):
+        for initial in (self.api._Failure("deadline_exceeded"), SystemExit(1)):
+            with self.subTest(initial=type(initial).__name__):
+                signal_error = KeyboardInterrupt()
+                pipe_error = SystemExit(2)
+                closed = []
+                def fileno():
+                    raise initial
+                def close_stdout():
+                    closed.append("stdout")
+                    raise pipe_error
+                child = SimpleNamespace(pid=42001,
+                    stdout=SimpleNamespace(fileno=fileno, close=close_stdout),
+                    stderr=SimpleNamespace(close=lambda: closed.append("stderr")))
+                work = self.work / type(initial).__name__
+                work.mkdir(mode=0o700)
+                with patch.object(self.api.subprocess, "Popen", return_value=child), \
+                     patch.object(self.api, "_signal_group", side_effect=signal_error), \
+                     self.assertRaises((KeyboardInterrupt, SystemExit)) as caught:
+                    self.api._run_native([sys.executable, "-c", "pass"], cwd=work,
+                        deadline=time.monotonic()+5, limits=self.small_limits(),
+                        stdout_path=work/"out", stderr_path=work/"err")
+                expected = initial if isinstance(initial, SystemExit) else signal_error
+                self.assertIs(caught.exception, expected)
+                self.assertEqual(closed, ["stdout", "stderr"])
+                receipt = json.loads((work/"out.receipt.json").read_text())
+                self.assertEqual(receipt["status"], "FAIL")
+                self.assertIn("_run_native.stdout_close: SystemExit", expected.__notes__)
+
     def test_trace_close_cancellation_wins_over_ordinary_pipe_failure(self):
         class Guard:
             executable_fd, loader_fd=71,72

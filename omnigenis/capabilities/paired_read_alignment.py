@@ -1449,9 +1449,13 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
         raise initiating_error from None
     finally:
         active_error = initiating_error
+        # An interruption during group cleanup may already be unwinding this
+        # command. A successful command can run inside an unrelated caller's except.
+        escaping_error = sys.exc_info()[1] if active_error is not None else None
         finalization_error = None
         receipt["wall_seconds"] = round(time.monotonic() - started, 6)
-        cleanup_cancellation = None
+        cleanup_cancellation = (escaping_error if isinstance(escaping_error, (KeyboardInterrupt, SystemExit))
+                                else None)
         if proc is not None:
             for stream, stage in ((proc.stdout, "stdout_close"), (proc.stderr, "stderr_close")):
                 try:
@@ -1515,8 +1519,8 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     preserved_error.add_note("_run_native.receipt: " + type(storage_error).__name__[:64])
             except BaseException:
                 pass
-        if cleanup_cancellation is not None and not isinstance(active_error, (KeyboardInterrupt, SystemExit)):
-            raise cleanup_cancellation
+        if first_cancellation is not None and first_cancellation is not escaping_error:
+            raise first_cancellation
         if finalization_error is not None:
             raise finalization_error
     return receipt
