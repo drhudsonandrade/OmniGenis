@@ -122,12 +122,18 @@ class UnclassifiedInitialCensusOpen(Exception):
     """Incomplete UNKNOWN observation, never a proved leaf or a phase retry."""
 
 
+def _require_clean_read(error):
+    if hasattr(error,'proc_read_cleanup'):
+        raise error
+
+
 def _absent(pid, pin):
     # ENOENT on a fresh path is not an identity witness. The old proc inode
     # must no longer supply stat AND there must not be a replacement by number.
     try:
         _stat(pin, pid)
     except GONE as gone:
+        _require_clean_read(gone)
         try:
             os.stat('/proc/'+str(pid), follow_symlinks=False)
         except GONE:
@@ -184,6 +190,10 @@ class Measurement:
     def note_read_failure(self, pid, err):
         self.obs.setdefault('first_read_failure',dict(pid=pid,stage=self.obs['stage'],
                             error=type(err).__name__,errno=err.errno,message=str(err)[:256]))
+        # A failed directory close prevents treating a vanished member as recoverable.
+        if isinstance(err,GONE):
+            _require_clean_read(err)
+            if self.a.active_scan.get('pin_cleanup_errors'): raise err
 
     def identity(self, pid, info):
         require(self.unclassified_pid is None or self.unclassified_pid not in (pid, info[0]),
@@ -326,13 +336,12 @@ class Measurement:
                 proof=self.departure(pid)
                 self.obs.setdefault('census_departures',[]).append(proof)
                 continue
-            try:
+            with self.scan_fd(pid,fd):
                 if pid in first or info[0] in first or pid in self.known:
                     self.remember(pid,fd,info); found[pid]=info
                 # A child seen before its parent must also prevent treating
                 # that parent as a leaf, irrespective of directory order.
                 self.parents.add(info[0])
-            finally: os.close(fd)
         return found
 
     def exit_transition(self, pid, before, after):
@@ -467,6 +476,7 @@ class Measurement:
                 fresh=os.stat('/proc/'+str(pid),follow_symlinks=False)
                 current,_=_stat(fd,pid)
             except (OSError,ValueError,TypeError,KeyError) as error:
+                _require_clean_read(error)
                 audit.update(probe_error='post_open_identity',probe_errno=getattr(error,'errno',None))
                 return
             if not os.path.samestat(inode,fresh) or current!=info:
@@ -496,7 +506,8 @@ class Measurement:
             # Readiness is not admission. Still require the original proof.
             try:
                 _stat(fd,pid)
-            except GONE:
+            except GONE as gone:
+                _require_clean_read(gone)
                 original_absence('same_group_ready_and_pinned_stat_gone')
         finally:
             os.close(h)
@@ -755,7 +766,7 @@ class Accounting:
                     if not hasattr(exc,'refused_ns'): exc.refused_ns=clock()
                     obs.update(end_ns=clock(),error=type(exc).__name__+': '+str(exc)[:1024])
                     if isinstance(exc,OSError) and 'pid' in obs: scan.note_read_failure(obs['pid'],exc)
-                    if assisted_replacement:
+                    if assisted_replacement or self.active_scan.get('pin_cleanup_errors'):
                         raise
                     special=obs.get('terminal_group_recheck',{})
                     if special.get('result')=='original_pinned_absence':
@@ -812,7 +823,8 @@ class Accounting:
         for pid,(old_fd,old) in self.previous.items():
             try:
                 info,_=_stat(old_fd,pid)
-            except GONE:
+            except GONE as gone:
+                _require_clean_read(gone)
                 _absent(pid,old_fd)
                 require(pid not in current, 'detected sampled PID reuse')
                 continue
@@ -852,8 +864,14 @@ class Accounting:
             rows=self.solo(); self.check_previous({self.owner:(None,None)})
             _close_tree(self.previous)
         else:
-            rows=self.combined(child,bounded,closing,launch,scheduled_periodic=scheduled_periodic,
-                               validate_helper=helper_eligible)
+            try:
+                rows=self.combined(child,bounded,closing,launch,scheduled_periodic=scheduled_periodic,
+                                   validate_helper=helper_eligible)
+            except ClosingBodyExit as observed:
+                # The monitor may accept this terminal observation only after clean release.
+                if self.active_scan.get('pin_cleanup_errors'):
+                    raise self.latch(observed) from observed
+                raise
         bounded()
         if progress is not None:
             h.update(last_units=_units(progress), last_read_ns=clock())
@@ -1347,6 +1365,8 @@ def _child(body,sock,root,root_handle,wake_write,cfg,deadline,lib,setup_stage):
                 policy=cfg['split_write']
                 if kind=='ask' and value in ('capture','install') and policy is not None:
                     _accept_split_grant(sock,seq,now,policy)
+                    sample_start,_=packet[2]
+                    _grant_reserve(cfg,clock(),sample_start,deadline)
         except BaseException as exc:
             if failure is None: failure=exc
             raise failure

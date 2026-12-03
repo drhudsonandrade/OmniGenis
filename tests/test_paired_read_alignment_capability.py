@@ -404,12 +404,14 @@ def _fixture_retire_adopted(end):
         time.sleep(.005)
     raise AssertionError('fixture descendants did not retire')
 
-def _fixture_watch(action, budget, w, cancel_r, actor_mask):
+def _fixture_watch(action, budget, w, cancel_r, actor_mask, stop_fd):
     _fixture_adopt_orphans()
     actor=os.fork()
     if actor==0:
         os.close(w)
         os.close(cancel_r)
+        if stop_fd is not None:
+            os.close(stop_fd)
         try:
             signal.pthread_sigmask(signal.SIG_SETMASK, actor_mask)
             action()
@@ -417,8 +419,9 @@ def _fixture_watch(action, budget, w, cancel_r, actor_mask):
             print(f'fixture actor failure: {type(e).__name__}: {e}',file=sys.stderr,flush=True)
             os._exit(1)
         os._exit(0)
+    cancellation_fds=[cancel_r] if stop_fd is None else [cancel_r,stop_fd]
     status=_fixture_wait(actor,time.monotonic()+budget,
-                         cancelled=lambda: bool(select.select([cancel_r],[],[],0)[0]))
+                         cancelled=lambda: bool(select.select(cancellation_fds,[],[],0)[0]))
     timeout=status is None
     end=time.monotonic()+3
     if timeout:
@@ -430,7 +433,7 @@ def _fixture_watch(action, budget, w, cancel_r, actor_mask):
     os.write(w,outcome+b':'+str(count).encode())
     os._exit(0)
 
-def _run_fixture_watchdog(action, *, budget=24):
+def _run_fixture_watchdog(action, *, budget=24, stop_fd=None):
     if len(os.listdir('/proc/self/task'))!=1: raise AssertionError('fixture watchdog needs a single caller thread')
     r,w=os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
     try:
@@ -453,7 +456,7 @@ def _run_fixture_watchdog(action, *, budget=24):
         raise
     if pid==0:
         os.close(r); os.close(cancel_w)
-        try: _fixture_watch(action,budget,w,cancel_r,previous_mask)
+        try: _fixture_watch(action,budget,w,cancel_r,previous_mask,stop_fd)
         except BaseException as e:
             print(f'fixture watchdog refusal: {type(e).__name__}: {e}',file=sys.stderr,flush=True)
             os._exit(1)
@@ -489,8 +492,8 @@ def _run_fixture_watchdog(action, *, budget=24):
         if cancel_w is not None: os.close(cancel_w)
 
 
-def _fixture_terminal_sigint_probe():
-    r,w=os.pipe2(os.O_CLOEXEC)
+def _fixture_terminal_sigint_probe(stop_fd=None):
+    r,w=os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
     child=[]
     def stall():
         if os.fork()==0:
@@ -502,9 +505,14 @@ def _fixture_terminal_sigint_probe():
             os._exit(0)
         time.sleep(10)
     try:
-        _run_fixture_watchdog(stall,budget=8)
+        outcome,_=_run_fixture_watchdog(stall,budget=8,stop_fd=stop_fd)
+        if outcome=='timeout' and stop_fd is not None and select.select([stop_fd],[],[],0)[0]:
+            return  # The outer test requested and waited for watchdog cleanup.
     except KeyboardInterrupt:
-        child.append(int(os.read(r,64)))
+        try: payload=os.read(r,64)
+        except BlockingIOError:
+            raise RuntimeError("detached PID was not published before the interrupt") from None
+        child.append(int(payload))
         try: fd=os.pidfd_open(child[0])
         except ProcessLookupError: pass
         else:
@@ -518,28 +526,130 @@ def _fixture_terminal_sigint_probe():
     raise RuntimeError("foreground interrupt was not propagated")
 
 
+def _fixture_own_close(stack,close,label):
+    def on_exit(exc_type,error,traceback):
+        try: close()
+        except BaseException as cleanup_error:
+            if error is None:
+                raise
+            error.add_note(label+": "+type(cleanup_error).__name__)
+    stack.push(on_exit)
+
+
+def _retire_fixture_probe(run,request_stop,child_pin,error):
+    try:
+        request_stop()
+    except BaseException as cleanup_error:
+        error.add_note("fixture cancellation pipe: "+type(cleanup_error).__name__)
+    try:
+        status=run.wait(timeout=6)
+    except BaseException as cleanup_error:
+        error.add_note("fixture watchdog retirement not verified: "+type(cleanup_error).__name__)
+        # Keep the subreaper alive even when the PID has not been published.
+        try:
+            run.kill()
+            run.wait(timeout=3)
+        except BaseException as wrapper_error:
+            error.add_note("fixture wrapper retirement: "+type(wrapper_error).__name__)
+    else:
+        if status==0:
+            return
+        error.add_note("fixture wrapper cleanup exited with status "+str(status))
+    if child_pin is not None:
+        try: signal.pidfd_send_signal(child_pin,signal.SIGKILL)
+        except ProcessLookupError: pass
+        except BaseException as cleanup_error:
+            error.add_note("detached fixture cleanup: "+type(cleanup_error).__name__)
+
+
 class FixtureWatchdogContractTests(unittest.TestCase):
     def test_terminal_sigint_retires_adopted_detached_child(self):
         code=("import runpy,sys; "
-              "runpy.run_path(sys.argv[1])['_fixture_terminal_sigint_probe']()")
+              "runpy.run_path(sys.argv[1])['_fixture_terminal_sigint_probe'](int(sys.argv[2]))")
         self.assertTrue(hasattr(os,"pidfd_open"))
-        with subprocess.Popen([sys.executable,*("-O",)*sys.flags.optimize,"-B","-c",code,__file__],
-                              start_new_session=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE) as run:
-            child_pin=None
+        with ExitStack() as owned:
+            stop_r,stop_w=os.pipe2(os.O_CLOEXEC)
+            def request_stop():
+                nonlocal stop_w
+                if stop_w is not None:
+                    fd,stop_w=stop_w,None
+                    os.close(fd)
+            _fixture_own_close(owned,lambda:os.close(stop_r),"fixture control reader")
+            _fixture_own_close(owned,request_stop,"fixture control writer")
+            run=child_pin=None
             try:
+                run=subprocess.Popen([sys.executable,*("-O",)*sys.flags.optimize,"-B","-c",code,__file__,str(stop_r)],
+                                     pass_fds=(stop_r,),start_new_session=True,
+                                     stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+                _fixture_own_close(owned,run.stdout.close,"fixture stdout")
+                _fixture_own_close(owned,run.stderr.close,"fixture stderr")
                 self.assertTrue(select.select([run.stdout],[],[],4)[0],"detached fixture not ready")
                 line=run.stdout.readline()
                 child_pin=os.pidfd_open(int(line))
+                _fixture_own_close(owned,lambda:os.close(child_pin),"detached fixture pidfd close")
                 os.killpg(run.pid,signal.SIGINT)
                 _,err=run.communicate(timeout=7)
                 self.assertEqual(run.returncode,0,err.decode(errors="replace"))
-            finally:
-                if run.poll() is None:
-                    os.killpg(run.pid,signal.SIGKILL)
-                if child_pin is not None:
-                    try: signal.pidfd_send_signal(child_pin,signal.SIGKILL)
-                    except ProcessLookupError: pass
-                    finally: os.close(child_pin)
+            except BaseException as error:
+                if run is not None:
+                    _retire_fixture_probe(run,request_stop,child_pin,error)
+                raise
+
+    def test_readiness_failure_requests_watchdog_cleanup_before_escalation(self):
+        for stalled in (False,True):
+            with self.subTest(stalled=stalled), patch.object(subprocess,"Popen") as launch, \
+                 patch.object(select,"select",return_value=([],[],[])), patch.object(os,"killpg") as group_signal, \
+                 patch.object(os,"pidfd_open") as pin:
+                run=launch.return_value
+                run.__enter__.return_value=run
+                run.stdout,run.stderr=io.BytesIO(),io.BytesIO()
+                run.poll.return_value=None
+                events=[]
+                def wait(*,timeout):
+                    control,=launch.call_args.kwargs["pass_fds"]
+                    observer=select.poll()
+                    observer.register(control,select.POLLHUP)
+                    events.append(("wait",timeout,bool(observer.poll(0))))
+                    if stalled and len(events)==1:
+                        raise subprocess.TimeoutExpired("probe",timeout)
+                    return 0
+                run.wait.side_effect=wait
+                run.kill.side_effect=lambda:events.append(("kill wrapper",))
+                with self.assertRaisesRegex(AssertionError,"detached fixture not ready") as caught:
+                    self.test_terminal_sigint_retires_adopted_detached_child()
+                self.assertEqual(events,[("wait",6,True)] + ([("kill wrapper",),("wait",3,True)] if stalled else []))
+                self.assertEqual(getattr(caught.exception,"__notes__",[]),
+                                 ["fixture watchdog retirement not verified: TimeoutExpired"] if stalled else [])
+                group_signal.assert_not_called()
+                pin.assert_not_called()
+
+    def test_fixture_probe_pidfd_close_preserves_first_failure(self):
+        real_close=os.close
+        for primary in (None,RuntimeError("handoff failed")):
+            with self.subTest(primary=primary), patch.object(subprocess,"Popen") as launch:
+                run=launch.return_value
+                run.__enter__.return_value=run
+                run.stdout,run.stderr=io.BytesIO(b"123\n"),io.BytesIO()
+                run.returncode=run.wait.return_value=0
+                run.communicate.return_value=(b"",b"")
+                run.communicate.side_effect=primary
+                close_error=OSError("pidfd close failed")
+                attempted=[]
+                def close(fd):
+                    if fd==88001:
+                        attempted.append(fd)
+                        raise close_error
+                    real_close(fd)
+                with patch.object(select,"select",return_value=([run.stdout],[],[])), \
+                     patch.object(os,"pidfd_open",return_value=88001), patch.object(os,"killpg"), \
+                     patch.object(signal,"pidfd_send_signal"), patch.object(os,"close",side_effect=close):
+                    expected=close_error if primary is None else primary
+                    with self.assertRaises(type(expected)) as caught:
+                        self.test_terminal_sigint_retires_adopted_detached_child()
+                    self.assertIs(caught.exception,expected)
+                    self.assertEqual(attempted,[88001])
+                    if primary is not None:
+                        self.assertIn("detached fixture pidfd close: OSError",primary.__notes__)
 
     def test_fixture_watchdog_reaps_on_wrapper_cancellation(self):
         r,w=os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)

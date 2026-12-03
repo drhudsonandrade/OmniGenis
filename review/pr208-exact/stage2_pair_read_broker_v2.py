@@ -53,7 +53,9 @@ def phase(stream,pin,*,end,invoke=invoke_gh):
         require(remaining>0,'live relay phase elapsed')
         rr,_,_=select.select([stream],[],[],min(remaining,.020))
         if not rr: check();continue
-        if stream.recv(1,socket.MSG_PEEK)==b'': break
+        if stream.recv(1,socket.MSG_PEEK)==b'':
+            require(time.monotonic()<end,'live relay phase elapsed')
+            break
         require(len(rows)<MAX_SEQ,'too many phase requests')
         server.handle_one(lambda raw:dispatch(raw,projection=m,restrict=restricted_gh,invoke=run,
                          remaining=lambda:min(120,max(0,end-time.monotonic()))),check=check,deadline=end)

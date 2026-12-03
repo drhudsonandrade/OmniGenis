@@ -5,6 +5,7 @@ from unittest.mock import patch
 sys.path[:0]=[str(Path(__file__).resolve().parent)]
 import busy_overlap_trial as busy
 import stage2_fixture_peer as peer
+import stage2_pair_read_broker_v2 as read_broker
 import stage2_relay_channel as channel
 import namespace_proc_view as proc
 import pair_namespace_relay_read as pair
@@ -12,6 +13,193 @@ import supervisor_namespace_overlap_v2 as supervisor
 import verify_stage2_relay_read as verifier
 
 class Boundaries(unittest.TestCase):
+    def test_flat_census_preserves_duplication_refusal_during_member_close(self):
+        for fail_dup,fail_close in ((True,True),(True,False),(False,True),(False,False)):
+            with self.subTest(dup=fail_dup,close=fail_close), tempfile.TemporaryDirectory() as directory:
+                account = supervisor.Accounting(10,1000,8*supervisor.PAGESIZE,dict(
+                    interval_ns=100,max_scan_ns=100,max_gap_ns=100,cancelled=lambda:None))
+                account.receipt['fork_begin_ns'] = 10
+                owner = account.owner
+                child, leaf = owner+1, owner+2
+                root = Path(directory)
+                for pid,parent in ((owner,0),(child,owner),(leaf,child)):
+                    task = root/str(pid)/'task'/str(pid)
+                    task.mkdir(parents=True)
+                    (task/'children').write_text(str(child) if pid==owner else '')
+                    fields = ['S']+['0']*21
+                    fields[1], fields[19], fields[21] = str(parent),'20','1'
+                    (root/str(pid)/'stat').write_text(f'{pid} (member) '+' '.join(fields))
+                child_edges = root/str(child)/'task'/str(child)/'children'
+                leaf_path = '/proc/'+str(leaf)
+                real_open, real_close, real_dup, real_scandir = os.open, os.close, os.dup, os.scandir
+                dup_error, close_error = OSError(24,'duplicate member'), OSError(5,'close member')
+                owned, events = {}, []
+                now = [47]
+
+                def scandir(path):
+                    if path=='/proc':
+                        # The new leaf appears between the rooted and flat observations.
+                        child_edges.write_text(str(leaf))
+                        return real_scandir(root)
+                    return real_scandir(path)
+
+                def open_proc(path,flags,*,dir_fd=None):
+                    target = root/path[6:] if path.startswith('/proc/') else path
+                    fd = real_open(target,flags,dir_fd=dir_fd)
+                    if path==leaf_path and not events:
+                        owned[fd]='member'
+                        events.append('open member')
+                    return fd
+
+                def dup(fd):
+                    if owned.get(fd)!='member':
+                        return real_dup(fd)
+                    events.append('dup member')
+                    if fail_dup: raise dup_error
+                    pin = real_dup(fd)
+                    owned[pin]='pin'
+                    return pin
+
+                def close(fd):
+                    name = owned.pop(fd,None)
+                    real_close(fd)
+                    if name is not None:
+                        events.append('close '+name)
+                    if name=='member':
+                        now[0] += 1
+                        if fail_close: raise close_error
+
+                with patch.object(os,'open',side_effect=open_proc), patch.object(os,'scandir',side_effect=scandir), \
+                     patch.object(os,'dup',side_effect=dup), patch.object(os,'close',side_effect=close), \
+                     patch.object(supervisor,'clock',side_effect=lambda:now[0]), \
+                     patch.object(time,'clock_gettime_ns',return_value=0):
+                    try:
+                        if fail_dup or fail_close:
+                            with self.assertRaises(OSError) as stopped:
+                                account.sample('periodic',child)
+                            primary = dup_error if fail_dup else close_error
+                            self.assertIs(stopped.exception,primary)
+                            receipt = account.latch(stopped.exception).receipt
+                            self.assertEqual(receipt['failure'],'OSError: '+str(primary))
+                            self.assertEqual(receipt['failure_errno'],primary.errno)
+                            self.assertEqual(receipt['failure_ns'],47 if fail_dup else 48)
+                            scan = receipt['incomplete_scan']
+                            self.assertEqual(scan['attempts'][0]['stage'],'independent PPID census')
+                            self.assertEqual(scan.get('pin_cleanup_errors',[]),
+                                             [dict(pid=leaf,error='OSError',errno=5)] if fail_dup and fail_close else [])
+                            self.assertEqual(receipt['preliminary_restarts'],0)
+                            self.assertEqual(receipt['samples'],[])
+                        else:
+                            sample = account.sample('periodic',child)
+                            self.assertEqual({r['pid'] for r in sample['members']},{owner,child,leaf})
+                            self.assertEqual(account.receipt['preliminary_restarts'],1)
+                    finally:
+                        supervisor._close_tree(account.previous)
+                expected = ['open member','dup member','close member']
+                self.assertEqual(events,expected if fail_dup else expected+['close pin'])
+                self.assertEqual(owned,{})
+
+    def test_measurement_recovery_requires_verified_cleanup(self):
+        for kind in ('leaf','directory gone','field gone','pinned absence','closing'):
+            for close_fails in (True,False):
+                with self.subTest(kind=kind,close_fails=close_fails), tempfile.TemporaryFile() as source:
+                    account = supervisor.Accounting(10,1000,8*supervisor.PAGESIZE,dict(
+                        interval_ns=100,max_gap_ns=100,max_scan_ns=100,cancelled=lambda:None))
+                    child,leaf = account.owner+1,account.owner+2
+                    members = {account.owner:(0,11,False),child:(account.owner,12,False)}
+                    account.receipt['fork_begin_ns'] = 10
+                    gone = FileNotFoundError(2,'original proc read')
+                    transition = supervisor.LeafTransition('pinned leaf departed')
+                    terminal = supervisor.ClosingBodyExit(child,12)
+                    close_error = OSError(5,'release failed')
+                    calls, released = [], []
+                    owned = None
+                    real_close = os.close
+
+                    def close(fd):
+                        nonlocal owned
+                        real_close(fd)
+                        if fd==owned:
+                            owned = None
+                            released.append(fd)
+                            if close_fails: raise close_error
+
+                    def partial(scan,obs,closing):
+                        nonlocal owned
+                        scan.obs = obs
+                        calls.append(obs)
+                        if len(calls)==1:
+                            obs.update(stage='pinned member observation',pid=leaf)
+                            owned = os.dup(source.fileno())
+                            if kind=='closing':
+                                # Retained pins unwind after combined's recovery handler.
+                                scan.stack.enter_context(scan.scan_fd(leaf,owned))
+                                raise terminal
+                            if kind=='leaf':
+                                with scan.scan_fd(leaf,owned):
+                                    raise transition
+                            try:
+                                if kind=='directory gone':
+                                    with scan.scan_fd(leaf,owned):
+                                        raise gone
+                                with patch.object(os,'open',return_value=owned), patch.object(os,'read',side_effect=gone):
+                                    if kind=='pinned absence':
+                                        with patch.object(os,'stat',side_effect=FileNotFoundError(2,'absent PID')):
+                                            supervisor._absent(leaf,source.fileno())
+                                    else:
+                                        supervisor._read(source.fileno(),'children',65536)
+                            except supervisor.GONE as observed:
+                                scan.note_read_failure(leaf,observed)
+                            raise transition
+                        for pid,info in members.items():
+                            scan.remember(pid,source.fileno(),info)
+                            obs['members'].append(supervisor._record(pid,info,1))
+                        return members
+
+                    with patch.object(supervisor.Measurement,'run',partial), patch.object(os,'close',side_effect=close), \
+                         patch.object(supervisor,'clock',return_value=47):
+                        try:
+                            if close_fails or kind=='closing':
+                                accepted = (supervisor.SupervisionError,supervisor.ClosingBodyExit,
+                                            supervisor.LeafTransition,FileNotFoundError)
+                                with self.assertRaises(accepted) as stopped:
+                                    account.sample('periodic',child)
+                                if kind=='closing' and not close_fails:
+                                    self.assertIs(stopped.exception,terminal)
+                                    self.assertIsNone(account.first_failure)
+                                else:
+                                    expected = transition if kind=='leaf' else terminal if kind=='closing' else gone
+                                    if kind=='closing':
+                                        self.assertIsInstance(stopped.exception,supervisor.SupervisionError)
+                                        self.assertIs(stopped.exception.__cause__,expected)
+                                        receipt = stopped.exception.receipt
+                                    else:
+                                        self.assertIs(stopped.exception,expected)
+                                        receipt = account.latch(stopped.exception).receipt
+                                    self.assertEqual(receipt['failure'],type(expected).__name__+': '+str(expected))
+                                    self.assertEqual(receipt['failure_errno'],getattr(expected,'errno',None))
+                                    self.assertEqual(receipt['failure_ns'],47)
+                                    self.assertEqual(receipt['incomplete_scan']['attempts'],calls)
+                                    if kind in ('field gone','pinned absence'):
+                                        self.assertEqual(receipt['cleanup'],['secondary: '+repr(close_error)])
+                                    else:
+                                        self.assertEqual(receipt['incomplete_scan']['pin_cleanup_errors'],
+                                                         [dict(pid=leaf,error='OSError',errno=5)])
+                                self.assertEqual(len(calls),1)
+                                self.assertEqual(account.receipt['preliminary_restarts'],0)
+                                self.assertEqual(account.receipt['samples'],[])
+                            else:
+                                sample = account.sample('periodic',child)
+                                self.assertEqual(account.receipt['samples'],[sample])
+                                self.assertEqual(sample['incomplete_measurements'],[calls[0]])
+                                self.assertEqual(sample['member_count'],2)
+                                self.assertEqual(len(calls),2)
+                                self.assertEqual(account.receipt['preliminary_restarts'],1)
+                        finally:
+                            supervisor._close_tree(account.previous)
+                            if owned is not None: real_close(owned)
+                    self.assertEqual(len(released),1)
+
     def test_solo_preserves_first_refusal_during_directory_cleanup(self):
         pid = os.getpid()
         proc_path = '/proc/'+str(pid)
@@ -493,21 +681,35 @@ class Boundaries(unittest.TestCase):
                             supervisor._monitor(account, child, parent, object())
                         self.assertNotIn('headroom_admission', account.receipt)
 
+    @contextmanager
+    def child_protocol(self):
+        # Exercise the real child protocol in-process without changing caller state.
+        with supervisor.ExitStack() as fixtures:
+            child,parent=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
+            fixtures.enter_context(child)
+            fixtures.enter_context(parent)
+            child.setblocking(False)
+            parent.setblocking(False)
+            root_handle,wake=os.pipe()
+            fixtures.callback(os.close,root_handle)
+            fixtures.callback(os.close,wake)
+            for obj,name in ((supervisor,'_prctl'),(supervisor,'_scheduler'),(os,'dup2'),
+                             (os,'register_at_fork'),(signal,'signal'),(signal,'set_wakeup_fd'),
+                             (signal,'pthread_sigmask')):
+                fixtures.enter_context(patch.object(obj,name))
+            fixtures.enter_context(patch.object(supervisor,'_flag',return_value=0))
+            fixtures.enter_context(patch.object(supervisor,'_open_fds',
+                return_value={0,1,2,child.fileno(),root_handle,wake}))
+            yield fixtures,child,parent,root_handle,wake
+
     def test_child_rechecks_cleanup_reserve_at_body_dispatch(self):
         send,receive=supervisor._send,supervisor._receive
         reserve_error='dispatch lacks next-scan and shared cleanup reserve'
         for admitted,dispatch,deadline,error in (
                 (125,139,210,None), (125,140,210,reserve_error), (141,141,210,reserve_error),
                 (150,150,300,None), (125,151,300,'body callable dispatch missed transfer tick')):
-            with self.subTest(admitted=admitted,dispatch=dispatch,deadline=deadline), supervisor.ExitStack() as fixtures:
-                child,parent=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
-                fixtures.enter_context(child)
-                fixtures.enter_context(parent)
-                child.setblocking(False)
-                parent.setblocking(False)
-                root_handle,wake=os.pipe()
-                fixtures.callback(os.close,root_handle)
-                fixtures.callback(os.close,wake)
+            with self.subTest(admitted=admitted,dispatch=dispatch,deadline=deadline), self.child_protocol() as protocol:
+                fixtures,child,parent,root_handle,wake=protocol
                 now=80
                 packets,body_calls=[],[]
                 def close_memory():
@@ -536,14 +738,6 @@ class Boundaries(unittest.TestCase):
                 cfg=dict(tick=100,interval_ns=50,max_scan_ns=10,reap_ns=10,max_gap_ns=100,
                          parent_only_fds=(),cancelled=lambda:None,split_write=None,
                          memory=types.SimpleNamespace(close=close_memory))
-                # Keep this test in-process while exercising the real child protocol.
-                for obj,name in ((supervisor,'_prctl'),(supervisor,'_scheduler'),(os,'dup2'),
-                                 (os,'register_at_fork'),(signal,'signal'),(signal,'set_wakeup_fd'),
-                                 (signal,'pthread_sigmask')):
-                    fixtures.enter_context(patch.object(obj,name))
-                fixtures.enter_context(patch.object(supervisor,'_flag',return_value=0))
-                fixtures.enter_context(patch.object(supervisor,'_open_fds',
-                    return_value={0,1,2,child.fileno(),root_handle,wake}))
                 fixtures.enter_context(patch.object(supervisor,'clock',side_effect=lambda:now))
                 fixtures.enter_context(patch.object(supervisor,'_send',side_effect=child_send))
                 fixtures.enter_context(patch.object(supervisor,'_receive',side_effect=child_receive))
@@ -553,6 +747,60 @@ class Boundaries(unittest.TestCase):
                     self.assertEqual((result,body_calls,packets[2:]),(0,[dispatch],[['done',2,'result']]))
                 else:
                     self.assertEqual((result,body_calls,packets[2:]),(1,[],[['error',2,'ValueError: '+error]]))
+
+    def test_split_acceptance_rechecks_reserve_before_returning_to_work(self):
+        send,receive=supervisor._send,supervisor._receive
+        for target,resumed,deadline,error in (
+                ('capture',139,210,None), ('capture',140,210,'dispatch lacks next-scan and shared cleanup reserve'),
+                ('install',170,400,None), ('install',171,400,'dispatch lacks next scan freshness reserve')):
+            with self.subTest(target=target,resumed=resumed), self.child_protocol() as protocol:
+                fixtures,child,parent,root_handle,wake=protocol
+                now=80
+                packets,returned=[],[]
+                target_sequence=2 if target=='capture' else 3
+                def child_receive(sock):
+                    nonlocal now
+                    packet=receive(sock)
+                    if packet[:2]==['grant',1]:
+                        now=110
+                    return packet
+                def child_send(sock,packet):
+                    nonlocal now
+                    send(sock,packet)
+                    kind,n,value=receive(parent)
+                    packets.append([kind,n,value])
+                    if kind=='hello':
+                        send(parent,['bootstrap',1,100])
+                        send(parent,['grant',1,110])
+                    elif kind=='ask':
+                        sample=[now,now]
+                        if value==target:
+                            sample=[130,134]
+                            now=135
+                        send(parent,['grant',n,sample])
+                    elif kind=='split-accepted' and n==target_sequence:
+                        now=resumed
+                    elif kind=='done':
+                        send(parent,['grant',n,now])
+                def body(admit):
+                    for label in ('capture','install'):
+                        admit(label)
+                        returned.append(label)
+                    return 'result'
+                cfg=dict(tick=100,interval_ns=50,max_scan_ns=10,reap_ns=10,max_gap_ns=100,
+                         parent_only_fds=(),cancelled=lambda:None,memory=types.SimpleNamespace(close=lambda:None),
+                         split_write={'cutoff_ns':137 if target=='install' else 200})
+                fixtures.enter_context(patch.object(supervisor,'clock',side_effect=lambda:now))
+                fixtures.enter_context(patch.object(supervisor,'_send',side_effect=child_send))
+                fixtures.enter_context(patch.object(supervisor,'_receive',side_effect=child_receive))
+                result=supervisor._child(body,child,os.getppid(),root_handle,wake,cfg,deadline,None,[None])
+                self.assertEqual(packets.count(['split-accepted',target_sequence,135]),1)
+                if error is None:
+                    self.assertEqual((result,returned,packets[-1]),(0,['capture','install'],['done',4,'result']))
+                else:
+                    expected_labels=[] if target=='capture' else ['capture']
+                    self.assertEqual((result,returned,packets[-1]),
+                                     (1,expected_labels,['error',target_sequence+1,'ValueError: '+error]))
 
     def test_late_counter_not_read_twice(self):
         ticks=iter((0,8_000_000,9_000_000))
@@ -1158,6 +1406,36 @@ class LedgerProof(unittest.TestCase):
                         replay(inner,outer)
                 replay({},{})
 class SecondPhaseWait(unittest.TestCase):
+    def test_phase_accepts_populated_eof_only_before_deadline(self):
+        args=['/repos/drhudsonandrade/OmniGenis/pulls/208','--method','GET']
+        request=json.dumps(dict(api_args=args,timeout_s=1)).encode()
+        reply='{"id":208}'
+        for eof_time in (99.999,100.0,100.001):
+            with self.subTest(eof_time=eof_time):
+                now=99.9
+                server,client=socket.socketpair()
+                pin,worker=socket.socketpair()
+                class TimedStream(socket.socket):
+                    def recv(self,size,flags=0):
+                        nonlocal now
+                        data=super().recv(size,flags)
+                        if flags==socket.MSG_PEEK and data==b'':
+                            now=eof_time
+                            worker.close()
+                        return data
+                with server,client,pin,worker,TimedStream(fileno=server.detach()) as stream:
+                    client.sendall(channel.HEADER.pack(1,len(request))+request)
+                    client.shutdown(socket.SHUT_WR)
+                    with patch.object(read_broker.time,'monotonic',side_effect=lambda:now), \
+                         patch.object(read_broker,'restricted_gh',side_effect=lambda projection,invoke:invoke):
+                        def phase():
+                            return read_broker.phase(stream,pin,end=100.0,invoke=lambda *a,**kw:reply)
+                        if eof_time<100:
+                            self.assertEqual(phase(),[read_broker.ledger_entry([str(read_broker.tr.GH),'api',*args],reply)])
+                        else:
+                            with self.assertRaisesRegex(ValueError,'live relay phase elapsed'):
+                                phase()
+
     def test_missing_worker_stops_before_accept(self):
         listener=types.SimpleNamespace(settimeout=lambda _ :self.fail('attempted accept'))
         def retired():raise ValueError('worker retired')
