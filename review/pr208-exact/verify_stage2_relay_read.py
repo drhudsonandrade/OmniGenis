@@ -3,6 +3,7 @@ import hashlib,json,re,sys
 from pathlib import Path
 import inventory_projection as m
 HEX=re.compile(r'[0-9a-f]{64}')
+SOURCE_KEYS=frozenset(('reader','supervisor','config','base_replay','group_replay'))
 READER_WALL_NS=120_000_000_000
 READER_CUTOFF_NS=122_000_000_000
 def need(ok,msg):
@@ -43,6 +44,10 @@ def verify(root,broker,*,run_id,worker_unit):
         need(all(type(stamp) is int for stamp in (started,boot,entry,returned,deadline))
              and 0 < started <= boot <= entry < returned < deadline <= started+READER_CUTOFF_NS
              and deadline-boot==READER_WALL_NS, 'invalid observation interval')
+        inputs=o.get('inputs')
+        need(isinstance(inputs,dict) and inputs.keys()==SOURCE_KEYS
+             and all(isinstance(value,str) and HEX.fullmatch(value) for value in inputs.values()),
+             'invalid source identity')
         if old:
             need(all(old[k]==o[k] for k in ('tx','lock','inputs')) and old['returned']<o['started'],'broken pairing')
         old=o

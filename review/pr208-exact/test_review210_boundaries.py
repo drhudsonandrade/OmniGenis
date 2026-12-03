@@ -12,6 +12,89 @@ import supervisor_namespace_overlap_v2 as supervisor
 import verify_stage2_relay_read as verifier
 
 class Boundaries(unittest.TestCase):
+    def test_proc_read_keeps_first_refusal_and_records_close_error(self):
+        for case in ('first read','second read','cap','close only','read only','success'):
+            with self.subTest(case=case):
+                account = supervisor.Accounting(10,1000,8192,dict(interval_ns=100))
+                read_error = OSError(5,'proc read failed')
+                close_error = OSError(9,'proc close failed')
+                reads = {'first read':[read_error], 'second read':[b'a',read_error],
+                         'cap':[b'ab'], 'read only':[read_error]}.get(case,[b'a',b''])
+                now = [47]
+                def close(fd):
+                    now[0] = 48
+                    if case not in ('read only','success'):
+                        raise close_error
+                with patch.object(os,'open',return_value=51), patch.object(os,'read',side_effect=reads), \
+                     patch.object(os,'close',side_effect=close) as close_fd, \
+                     patch.object(supervisor,'clock',side_effect=lambda:now[0]):
+                    if case=='success':
+                        self.assertEqual(supervisor._read(50,'stat',1),b'a')
+                    else:
+                        with self.assertRaises((ValueError,OSError)) as caught:
+                            supervisor._read(50,'stat',1)
+                        primary = caught.exception
+                        if case=='cap':
+                            self.assertEqual(str(primary),'procfs field cap')
+                        else:
+                            self.assertIs(primary,close_error if case=='close only' else read_error)
+                        receipt = account.latch(primary).receipt
+                        self.assertEqual(receipt['failure'],type(primary).__name__+': '+str(primary))
+                        self.assertEqual(receipt['failure_errno'],getattr(primary,'errno',None))
+                        self.assertEqual(receipt['failure_ns'],48 if case=='close only' else 47)
+                        self.assertEqual(receipt['cleanup'],['secondary: '+repr(close_error)]
+                                         if case in ('first read','second read','cap') else [])
+                    close_fd.assert_called_once_with(51)
+
+    def test_closed_launch_keeps_first_refusal_when_closing_directories(self):
+        from contextlib import nullcontext
+        root_info, child_info = (0,10,False), (1,11,False)
+        for case in ('extra TID','child edge','close only','success'):
+            with self.subTest(case=case):
+                account = supervisor.Accounting(10,1000,8192,dict(interval_ns=100))
+                account.owner = 1
+                account.previous = {1:(81,root_info),2:(82,child_info)}
+                account.active_scan = {'attempts':[]}
+                closed = []
+                close_errors = {fd:OSError(code,'close '+str(fd)) for fd,code in ((11,5),(21,9),(31,16))}
+                def close(fd):
+                    closed.append(fd)
+                    if case!='success' and fd in close_errors:
+                        raise close_errors[fd]
+                def entries(tasks):
+                    tids = ([1,3] if case=='extra TID' else [1]) if tasks==21 else [2]
+                    return nullcontext([types.SimpleNamespace(name=str(tid)) for tid in tids])
+                children = [b'' if case=='child edge' else b'2',b'']
+                with supervisor.ExitStack() as stack:
+                    scan = supervisor.Measurement(account,2,lambda:None,stack)
+                    scan.obs = {}
+                    account.active_scan['attempts'].append(scan.obs)
+                    stack.enter_context(patch.object(scan,'open_info',side_effect=[(11,root_info),(12,child_info)]))
+                    stack.enter_context(patch.object(os,'open',side_effect=[21,31,22,32]))
+                    stack.enter_context(patch.object(os,'fstat',return_value=types.SimpleNamespace(st_dev=3,st_ino=4)))
+                    stack.enter_context(patch.object(os,'scandir',side_effect=entries))
+                    stack.enter_context(patch.object(supervisor,'_stat',side_effect=[(root_info,None),(child_info,None)]))
+                    stack.enter_context(patch.object(supervisor,'_read',side_effect=children))
+                    stack.enter_context(patch.object(os,'close',side_effect=close))
+                    custody = types.SimpleNamespace(launch_witness=lambda:{'ino':1})
+                    if case=='success':
+                        self.assertEqual(scan.launch_endpoint(custody,root_info,[]),{1:root_info,2:child_info})
+                        self.assertEqual(closed,[31,21,11,32,22,12])
+                        continue
+                    with self.assertRaises((OSError,ValueError)) as caught:
+                        scan.launch_endpoint(custody,root_info,[])
+                if case=='close only':
+                    self.assertIs(caught.exception,close_errors[31])
+                else:
+                    reason = 'extra or incorrect closed launch TID' if case=='extra TID' else 'unexpected closed launch child edge'
+                    self.assertEqual(str(caught.exception),reason)
+                receipt = account.latch(caught.exception).receipt
+                self.assertEqual(receipt['failure'],type(caught.exception).__name__+': '+str(caught.exception))
+                self.assertEqual(closed,[21,11] if case=='extra TID' else [31,21,11])
+                secondary = closed[1:] if case=='close only' else closed
+                self.assertEqual(receipt['incomplete_scan']['pin_cleanup_errors'],
+                                 [dict(pid=1,error='OSError',errno=close_errors[fd].errno) for fd in secondary])
+
     def test_rooted_census_preserves_refusal_when_closing_member(self):
         from contextlib import nullcontext
         root_info = (0,11,False)
@@ -481,6 +564,48 @@ class Boundaries(unittest.TestCase):
                     poll.assert_called_once_with([22],[],[],15/1e9)
                     if ready: witness.assert_called_once_with(os.P_PIDFD,22,supervisor.OBSERVE)
 
+    def test_closing_wait_rechecks_budget_and_cancellation_after_preemption(self):
+        millisecond=1_000_000
+        child=types.SimpleNamespace(pid=8,handle=22,pin=types.SimpleNamespace(
+            birth=9,proof=lambda *_:{'terminal':True}))
+        terminal=types.SimpleNamespace(si_pid=8,si_code=os.CLD_EXITED,si_status=0)
+        for outcome in ('timely','unreadable','cancelled'):
+            with self.subTest(outcome=outcome):
+                now=10*millisecond
+                waits=[]
+                cancelled=KeyboardInterrupt()
+                def check():
+                    if outcome=='cancelled' and waits: raise cancelled
+                    return now
+                account=types.SimpleNamespace(active_scan={'start_ns':0},last_start=0,
+                    deadline=100*millisecond,cfg={'max_scan_ns':120*millisecond,
+                    'max_gap_ns':120*millisecond,'reap_ns':10*millisecond},check=check)
+                def poll(readers, _writers, _exceptions, timeout):
+                    nonlocal now
+                    self.assertEqual(readers,[22])
+                    if not waits: now+=70*millisecond
+                    duration=round(timeout*1e9)
+                    waits.append(duration)
+                    now+=duration
+                    return ([22] if outcome=='timely' and now>=82*millisecond else [],[],[])
+                with patch.object(supervisor.select,'select',side_effect=poll), \
+                     patch.object(supervisor.os,'waitid',return_value=terminal) as witness:
+                    if outcome=='timely':
+                        proof=supervisor._prove_closing_exit(account,child)
+                        self.assertEqual(proof['checked_ns'],82*millisecond)
+                        witness.assert_called_once_with(os.P_PIDFD,22,supervisor.OBSERVE)
+                    elif outcome=='unreadable':
+                        with self.assertRaises(ValueError): supervisor._prove_closing_exit(account,child)
+                        self.assertEqual(now,90*millisecond)
+                        witness.assert_not_called()
+                    else:
+                        with self.assertRaises(KeyboardInterrupt) as caught:
+                            supervisor._prove_closing_exit(account,child)
+                        self.assertIs(caught.exception,cancelled)
+                        self.assertEqual(len(waits),1)
+                        witness.assert_not_called()
+                self.assertTrue(all(0<delay<=millisecond for delay in waits))
+
     def test_group_readiness_only_rebuilds_after_original_pin_is_proven_absent(self):
         leaf=310
         info=(120,900,True)
@@ -729,6 +854,8 @@ class LedgerProof(unittest.TestCase):
                 return dict(path=str(p),bytes=len(raw),sha256=hashlib.sha256(raw).hexdigest())
             endpoint='/repos/drhudsonandrade/OmniGenis/pulls/208'
             raw_a=b'{"id": 208}'; raw_b=b'{"id":208}'
+            names=('reader','supervisor','config','base_replay','group_replay')
+            inputs={name:hashlib.sha256(name.encode()).hexdigest() for name in names}
             self.assertEqual(json.loads(raw_a),json.loads(raw_b))
             for i,role in enumerate(('before','after'),1):
                 started=300_000_000_000*i
@@ -740,13 +867,43 @@ class LedgerProof(unittest.TestCase):
                     pagination_complete=True,native_transports=refs,raw_transport_sha256=[verifier.sha(raw_a)]*2))
                 full=store(root/(role+'-full.json'),dict(role=role,tx=run,boot=boot,entry=boot+1,deadline=boot+pair.WALL,
                     snapshot=snap,record=dict(custody_confirmation=dict(no_debt=True))))
-                store(root/(role+'-observation.json'),dict(role=role,tx=run,worker_unit=unit,lock=[3,4],inputs={'pin':'test'},
+                store(root/(role+'-observation.json'),dict(role=role,tx=run,worker_unit=unit,lock=[3,4],inputs=inputs,
                     started=started,returned=started+5,sha256=full['sha256'],exit=0,waited=True,lease_held=True))
                 row=dict(argv_sha256=verifier.m.digest([endpoint,'--method','GET']),response_sha256=verifier.m.digest(json.loads(raw_a)),
                          raw_sha256=verifier.sha(raw_a))
                 broker['broker_phases'].append(dict(role=role,requests=[row.copy(),row.copy()]))
             def check(x):return verifier.verify(root,x,run_id=run,worker_unit=unit)
             yield root,broker,store,check,raw_b
+
+    def test_source_identity_requires_five_matching_canonical_digests(self):
+        with self.paired_ledger() as (root,broker,store,check,_):
+            paths=[root/(role+'-observation.json') for role in ('before','after')]
+            observations=[json.loads(path.read_bytes()) for path in paths]
+            pins=observations[0]['inputs']
+            self.assertEqual(check(broker)[0],[2,2])
+            for name,changes in (
+                ('empty map',dict(inputs={})), ('missing field',{}), ('list',dict(inputs=list(pins))),
+                ('missing key',dict(inputs={k:v for k,v in pins.items() if k!='config'})),
+                ('extra key',dict(inputs=dict(pins,extra=pins['reader']))),
+                ('uppercase',dict(inputs=dict(pins,reader='A'*64))),
+                ('short',dict(inputs=dict(pins,supervisor='1'*63))),
+                ('nonhex',dict(inputs=dict(pins,base_replay='z'*64))),
+                ('nonstring',dict(inputs=dict(pins,group_replay=None))),
+            ):
+                with self.subTest(case=name):
+                    for path,observation in zip(paths,observations):
+                        changed=observation.copy()
+                        del changed['inputs']
+                        store(path,dict(changed,**changes))
+                    with self.assertRaisesRegex(ValueError,'invalid source identity'):
+                        check(broker)
+            store(paths[0],observations[0])
+            store(paths[1],dict(observations[1],inputs={}))
+            with self.assertRaisesRegex(ValueError,'invalid source identity'):
+                check(broker)
+            store(paths[1],dict(observations[1],inputs=dict(pins,reader=pins['config'])))
+            with self.assertRaisesRegex(ValueError,'broken pairing'):
+                check(broker)
 
     def test_nonce_boolean_and_exact_original_bytes(self):
         with self.paired_ledger() as (root,broker,store,check,raw_b):

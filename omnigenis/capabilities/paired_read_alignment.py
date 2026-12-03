@@ -1131,7 +1131,8 @@ class _RuntimeTrace:
             try:
                 os.close(fd)
             except BaseException as error:
-                if failure is None:
+                if failure is None or (isinstance(error, (KeyboardInterrupt, SystemExit))
+                                       and not isinstance(failure, (KeyboardInterrupt, SystemExit))):
                     failure = error
                 if len(notes) < 8:
                     notes.append("_RuntimeTrace.close: " + type(error).__name__[:64])
@@ -1930,7 +1931,8 @@ class _ObservedResources:
             try:
                 os.close(fd)
             except BaseException as error:
-                if failure is None:
+                if failure is None or (isinstance(error, (KeyboardInterrupt, SystemExit))
+                                       and not isinstance(failure, (KeyboardInterrupt, SystemExit))):
                     failure = error
                 if len(notes) < 8:
                     notes.append("_ObservedResources.close: " + type(error).__name__[:64])

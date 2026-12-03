@@ -737,6 +737,44 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                     snapshot.close()
                     self.assertEqual([c.args for c in close.call_args_list], [(31,), (32,)])
 
+    def check_owner_close_precedence(self, make_owner, stage):
+        cases = (
+            ((OSError(), KeyboardInterrupt(), SystemExit(7)), 1),
+            ((OSError(), SystemExit(7), KeyboardInterrupt()), 1),
+            ((KeyboardInterrupt(), SystemExit(7), OSError()), 0),
+            ((OSError(), ValueError(), OSError()), 0),
+        )
+        for failures, index in cases:
+            with self.subTest(errors=[type(error).__name__ for error in failures]):
+                expected = failures[index]
+                expected.add_note("earlier observation")
+                owner = make_owner()
+                with patch.object(self.api.os, "close", side_effect=failures) as close_fd:
+                    with self.assertRaises(type(expected)) as caught:
+                        owner.close()
+                    self.assertIs(caught.exception, expected)
+                    owner.close()
+                self.assertEqual([call.args for call in close_fd.call_args_list], [(31,), (32,), (33,)])
+                self.assertEqual(expected.__notes__, ["earlier observation"] +
+                                 [stage + ": " + type(error).__name__ for error in failures])
+
+    def test_runtime_trace_close_preserves_first_cancellation(self):
+        def make_trace():
+            trace = object.__new__(self.api._RuntimeTrace)
+            trace.images = {role: (fd, None, None) for role, fd in
+                            (("executable", 31), ("loader", 32), ("library", 33), ("alias", 32))}
+            return trace
+
+        self.check_owner_close_precedence(make_trace, "_RuntimeTrace.close")
+
+    def test_observed_resources_close_preserves_first_cancellation(self):
+        def make_resources():
+            guard = SimpleNamespace(loader_fd=33)
+            return self.api._ObservedResources((), {}, {}, (), self.work, (31, 32),
+                                               runtime_guards={"bwa": guard, "samtools": guard})
+
+        self.check_owner_close_precedence(make_resources, "_ObservedResources.close")
+
     def test_receipt_storage_preserves_an_earlier_cancellation(self):
         for early in (True,False):
             with self.subTest(early=early), tempfile.TemporaryDirectory() as d:

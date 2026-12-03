@@ -80,9 +80,14 @@ def _read(fd, path, cap):
     try:
         raw = os.read(src, cap + 1)
         require(len(raw) <= cap and not os.read(src, 1), 'procfs field cap')
-        return raw
-    finally:
-        os.close(src)
+    except BaseException as primary:
+        if not hasattr(primary,'refused_ns'): primary.refused_ns=clock()
+        try: os.close(src)
+        except BaseException as cleanup:
+            primary.proc_read_cleanup = 'secondary: '+repr(cleanup)[:512]
+        raise
+    os.close(src)
+    return raw
 
 
 def _stat(fd, pid, *, rss=False):
@@ -502,7 +507,7 @@ class Measurement:
             self.obs.update(stage='closed launch identity', pid=pid)
             with ExitStack() as stack:
                 fd, info = self.open_info(pid)
-                stack.callback(os.close, fd)
+                stack.enter_context(self.scan_fd(pid,fd))
                 require(not info[2], 'exited closed launch member')
                 if pid == self.a.owner:
                     require(info == root_identity, 'entry publisher identity changed')
@@ -515,8 +520,7 @@ class Measurement:
                              proc_dev=inode.st_dev, proc_ino=inode.st_ino, tids=[])
                 endpoint['members'].append(actor)
                 self.obs['stage'] = 'closed launch task edges'
-                tasks = os.open('task', DIR, dir_fd=fd)
-                stack.callback(os.close, tasks)
+                tasks = stack.enter_context(self.scan_fd(pid,os.open('task', DIR, dir_fd=fd)))
                 with os.scandir(tasks) as entries:
                     for ent in entries:
                         self.check()
@@ -524,8 +528,7 @@ class Measurement:
                         actor['tids'].append(int(ent.name))
                         require(actor['tids'] == [pid], 'extra or incorrect closed launch TID')
                 require(actor['tids'] == [pid], 'closed launch leader TID missing')
-                task = os.open(str(pid), DIR, dir_fd=tasks)
-                stack.callback(os.close, task)
+                task = stack.enter_context(self.scan_fd(pid,os.open(str(pid), DIR, dir_fd=tasks)))
                 require(_stat(task, pid)[0] == info, 'closed launch task identity changed')
                 raw = _read(task, 'children', 65536).split()
                 require(len(raw) <= MAX_MEMBERS, 'closed launch children cap')
@@ -696,6 +699,8 @@ class Accounting:
         if self.first_failure is None:
             now=getattr(exc,'refused_ns',clock())
             self.first_failure = f'{type(exc).__name__}: {str(exc)[:1024]}'
+            if hasattr(exc,'proc_read_cleanup'):
+                self.receipt['cleanup'].append(exc.proc_read_cleanup)
             self.receipt.update(automatic_retry=False,attempt_reusable=False,publication_allowed=False,failure_ns=now, failure_errno=getattr(exc, 'errno', None), since_last_complete_end_ns=now-self.last_end,
                                 incomplete_scan=self.active_scan)
         if 'custody_confirmation' in self.receipt:
@@ -1613,10 +1618,15 @@ def _acknowledge_grant(sock, n, stamp, *, done, policy, record, split_grant=None
 def _prove_closing_exit(a,child):
     cutoff=min(a.active_scan['start_ns']+a.cfg['max_scan_ns'],
                a.last_start+a.cfg['max_gap_ns'],a.deadline-a.cfg['reap_ns'])
-    now=a.check()
-    require(now<=cutoff,'closing observation expired')
-    ready=select.select([child.handle],[],[],(cutoff-now)/1e9)[0]
-    require(child.handle in ready and a.check()<=cutoff,'closing body not terminal within scan budget')
+    while True:
+        remaining=cutoff-a.check()
+        require(remaining>=0,'closing observation expired')
+        # Recheck cancellation and the cutoff between waits, including after preemption.
+        wait_ns=min(remaining,1_000_000)
+        if child.handle in select.select([child.handle],[],[],wait_ns/1e9)[0]:
+            break
+        require(wait_ns<remaining,'closing body not terminal within scan budget')
+    require(a.check()<=cutoff,'closing body not terminal within scan budget')
     proof=child.pin.proof(a,a.check)
     terminal=os.waitid(os.P_PIDFD,child.handle,OBSERVE)
     require(proof['terminal'] and terminal is not None and terminal.si_pid==child.pid and
