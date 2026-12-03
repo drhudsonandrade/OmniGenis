@@ -1426,11 +1426,21 @@ class Custody:
             for _ in range(16):
                 require(clock()<cutoff,'producer drain cutoff exhausted')
                 if channel=='wake': raw=os.read(wake,4096)
-                else: raw=sock.recv(MAX_PACKET)
+                else:
+                    try:
+                        raw=sock.recv(MAX_PACKET)
+                    except ConnectionResetError as exc:
+                        if not refusal or exc.errno!=errno.ECONNRESET:
+                            raise
+                        # An unread queued grant can reset the peer before EOF.
+                        ret=self.a.receipt['retirement']
+                        ret['peer_resets']=ret.get('peer_resets',0)+1
+                        continue
                 if not raw:
                     if channel=='peer':
-                        poll=select.poll(); poll.register(sock,select.POLLRDHUP|select.POLLHUP)
-                        require(poll.poll(0),'empty packet without peer EOF')
+                        eof_flags=select.POLLRDHUP|select.POLLHUP
+                        poll=select.poll(); poll.register(sock,eof_flags)
+                        require(any(flags & eof_flags for _,flags in poll.poll(0)),'empty packet without peer EOF')
                     setattr(self,channel+'_eof',True); break
                 require(refusal,'unexpected producer data at terminal handoff')
             else: raise ValueError('producer drain evidence cap')
@@ -1647,8 +1657,10 @@ def _monitor(a,child,sock,wake):
             h.update(scan_sequence=sample['sequence'],scan_cpu_ns=sample['scan_cpu_ns'],full_rooted_global=True,
                      body_pid=child.pid,nice=cfg['nice'],work_block_bytes=len(WORK_BLOCK))
             now=a.check(); require(now<transfer,'late busy permission')
-            _send(sock,['grant',1,sample['end_ns']]); h['sent_ns']=clock()
-            require(h['sent_ns']<=transfer,'late busy permission send')
+            h['sent_ns']=now
+            _send(sock,['grant',1,sample['end_ns']])
+            # The child can accept a queued grant before the parent resumes.
+            h['send_return_ns']=clock()
             child.launch_state='awaiting start receipt'
             cfg['memory'].close()
         elif not waiting and now>=due and child.handle not in ready:
@@ -1680,7 +1692,8 @@ def _monitor(a,child,sock,wake):
             if child.launch_state=='awaiting start receipt':
                 h=r['headroom_attempt']
                 require(kind=='started' and type(n) is int and n==1 and type(value) is int and
-                        h['scan_end_ns']<=value<=transfer and value<=clock(),'invalid first real dispatch receipt')
+                        h['scan_end_ns']<=h['sent_ns']<=value<=transfer and value<=clock(),
+                        'invalid first real dispatch receipt')
                 h['child_admitted_ns']=value
                 r['headroom_admission']=dict(h); child.launch_state='released'
                 continue
@@ -1724,6 +1737,8 @@ def _monitor(a,child,sock,wake):
                 split_grant=None
                 if kind=='ask' and policy is not None and label in ('capture','install'):
                     split_grant=_split_capture_install_gate(a,label,n,sample,clock())
+                if kind=='ask':
+                    a.check()
                 _acknowledge_grant(sock,n,stamp,done=kind=='done',policy=policy,record=r,
                                    split_grant=split_grant)
                 if kind=='done':
@@ -1801,6 +1816,13 @@ def supervise(body, *, entry_ns, deadline_ns, rss_limit, settings, validate_help
         except BaseException as exc:
             if a.first_failure is None: raise a.latch(exc) from exc
             r['cleanup'].append('secondary: '+repr(exc)[:512])
+    def close_at_handoff(fn,*args):
+        def close(exc_type,primary,traceback):
+            try: fn(*args)
+            except BaseException as exc:
+                if primary is None: raise
+                r['cleanup'].append('secondary: '+repr(exc)[:512])
+        return close
     def tail_guard():
         a.check(); require(not _root_view(a) and _empty_wait(),'root-only membership or all-eligible wait debt')
         require(child.waited and child.peer_eof and child.wake_eof,'lost prior body/writer proof')
@@ -1816,10 +1838,13 @@ def supervise(body, *, entry_ns, deadline_ns, rss_limit, settings, validate_help
             root_handle=os.pidfd_open(a.owner); stack.callback(release,os.close,root_handle)
             _pidfd_name(root_handle,a.owner); signal.pidfd_send_signal(root_handle,0)
             sock,peer=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
-            stack.callback(release,sock.close); stack.callback(release,peer.close)
-            sock.setblocking(False); peer.setblocking(False)
-            wake,write=os.pipe2(os.O_CLOEXEC|os.O_NONBLOCK); stack.callback(release,os.close,wake)
-            try:
+            stack.callback(release,sock.close)
+            with ExitStack() as handoff:
+                handoff.push(close_at_handoff(peer.close))
+                sock.setblocking(False); peer.setblocking(False)
+                wake,write=os.pipe2(os.O_CLOEXEC|os.O_NONBLOCK)
+                handoff.push(close_at_handoff(os.close,write))
+                stack.callback(release,os.close,wake)
                 memory=mmap.mmap(-1,PAGESIZE); stack.callback(release,memory.close); cfg['memory']=memory
                 cfg['child_fds']={fd:_fd_identity(fd) for fd in (root_handle,peer.fileno(),write)}
                 base_fds={0,1,2,*cfg['parent_only_fds']}
@@ -1844,8 +1869,6 @@ def supervise(body, *, entry_ns, deadline_ns, rss_limit, settings, validate_help
                                          errno=errno_value if type(errno_value) is int else None)])
                             except BaseException: pass
                     os._exit(code)
-            finally:
-                os.close(write); peer.close()
             child.handle=os.pidfd_open(child.pid); stack.callback(release,os.close,child.handle)
             proc=os.open('/proc/'+str(child.pid),DIR); stack.callback(release,os.close,proc)
             child.pin=DirectPin(child.pid,proc,child.handle)

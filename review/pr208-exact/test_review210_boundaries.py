@@ -55,6 +55,64 @@ class Boundaries(unittest.TestCase):
             with self.subTest(extra=extra), self.assertRaises(ValueError):
                 proc.select_mount(hidden + mounts + extra,b'42')
 
+    def test_parent_handoff_closes_both_endpoints_before_retirement(self):
+        open_fds = supervisor._open_fds
+        inherited = open_fds() - {0,1,2}
+        make_pipe, real_close = os.pipe2, os.close
+        write_error = OSError(5,'write close')
+        peer_error = OSError(5,'peer close')
+        fork_error = OSError(11,'fork refused')
+        for fork_failure, write_failure, peer_failure in (
+            (None,write_error,None), (None,write_error,peer_error),
+            (None,None,peer_error), (fork_error,write_error,peer_error),
+        ):
+            with self.subTest(fork=fork_failure,write=write_failure,peer=peer_failure):
+                events, eof, writer = [], [], []
+                parent, endpoint = socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
+                def pipe(flags):
+                    wake, write = make_pipe(flags)
+                    writer.append(write)
+                    return wake, write
+                def close_fd(fd):
+                    real_close(fd)
+                    if fd in writer:
+                        events.append('write')
+                        if write_failure is not None: raise write_failure
+                def close_peer():
+                    events.append('peer')
+                    endpoint.close()
+                    if peer_failure is not None: raise peer_failure
+                def retire(custody,sock,wake):
+                    events.append('retire')
+                    try: eof.append(sock.recv(1) == b'')
+                    except BlockingIOError: eof.append(False)
+                def setup(a):
+                    a.cfg['lib'] = None
+                    a.receipt['entry_custody'] = {}
+                peer = types.SimpleNamespace(setblocking=endpoint.setblocking,fileno=endpoint.fileno,close=close_peer)
+                settings = dict(supervisor.TIMING,cancelled=lambda:None,parent_only_fds=())
+                now = supervisor.clock()
+                with parent, endpoint, supervisor.ExitStack() as fixtures:
+                    for name, value in (('_invoked_by', None), ('clock', lambda:now),
+                            ('_open_fds', lambda:open_fds()-inherited), ('_visibility',lambda:None),
+                            ('_setup',setup), ('_reserve',lambda *args:None), ('_prctl',lambda *args:None),
+                            ('_root_view',lambda a:[]), ('_empty_wait',lambda:True)):
+                        fixtures.enter_context(patch.object(supervisor,name,value))
+                    fixtures.enter_context(patch.object(supervisor.Accounting,'sample',return_value={'end_ns':now}))
+                    fixtures.enter_context(patch.object(supervisor.Custody,'retire',retire))
+                    fixtures.enter_context(patch.object(socket,'socketpair',return_value=(parent,peer)))
+                    fixtures.enter_context(patch.object(os,'pipe2',pipe))
+                    fixtures.enter_context(patch.object(os,'close',close_fd))
+                    fixtures.enter_context(patch.object(os,'fork',side_effect=fork_failure,return_value=42424))
+                    with self.assertRaises(supervisor.SupervisionError) as caught:
+                        supervisor.supervise(lambda _:None,entry_ns=now,deadline_ns=now+10**10,
+                                             rss_limit=2**25,settings=settings)
+                self.assertEqual(events,['write','peer','retire'])
+                self.assertEqual(eof,[True])
+                errors = [e for e in (fork_failure,write_failure,peer_failure) if e is not None]
+                self.assertIs(caught.exception.__cause__,errors[0])
+                self.assertEqual(caught.exception.receipt['cleanup'],['secondary: '+repr(e) for e in errors[1:]])
+
     def test_failed_pin_replacement_closes_each_owned_descriptor_once(self):
         first = {1:'first',2:'second'}
         for duplicate_failure in (False,True):
@@ -83,6 +141,42 @@ class Boundaries(unittest.TestCase):
                 self.assertCountEqual(closed,[121] if duplicate_failure else [11,12,121,122])
                 self.assertEqual(set(previous),{1,2} if duplicate_failure else set())
 
+    def test_busy_dispatch_uses_child_timestamp_across_late_send_return(self):
+        # Scan ends at 120, grant begins at 122, and the parent resumes at 160.
+        send = supervisor._send
+        for admitted in (125, 150, 121, 151):
+            parent, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            with self.subTest(admitted=admitted), parent, peer:
+                now = [122]
+                child = types.SimpleNamespace(launch_state='restricted', pid=2, handle=object())
+                h = dict(scan_end_ns=120, first_units=0, last_units=2)
+                cfg = dict(tick=100, interval_ns=50, max_scan_ns=10, max_gap_ns=100, reap_ns=10,
+                           nice=0, memory=types.SimpleNamespace(close=lambda:None))
+                sample = dict(sequence=2, start_ns=110, end_ns=120, scan_cpu_ns=9, member_count=2)
+                account = types.SimpleNamespace(cfg=cfg, receipt={'headroom_attempt':h}, deadline=1000,
+                    last_start=110, next_tick=150, check=lambda:now[0], sample=lambda *a, **kw:sample)
+                def queue_grant(sock, packet):
+                    send(sock, packet)
+                    self.assertEqual(supervisor._receive(peer), ['grant',1,120])
+                    send(peer, ['started',1,admitted])
+                    now[0] = 160
+                ready = [([],[],[]), ([parent],[],[]), StopIteration()]
+                with patch.object(supervisor.select, 'select', side_effect=ready), \
+                     patch.object(supervisor, '_live_gate', return_value=122), \
+                     patch.object(supervisor, '_scheduler'), patch.object(supervisor, 'clock', side_effect=lambda:now[0]), \
+                     patch.object(supervisor, '_send', side_effect=queue_grant):
+                    if 122 <= admitted <= 150:
+                        with self.assertRaises(StopIteration):
+                            supervisor._monitor(account, child, parent, object())
+                        self.assertEqual(child.launch_state, 'released')
+                        receipt = account.receipt['headroom_admission']
+                        self.assertEqual((receipt['sent_ns'],receipt['child_admitted_ns'],receipt['send_return_ns']),
+                                         (122,admitted,160))
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'invalid first real dispatch receipt'):
+                            supervisor._monitor(account, child, parent, object())
+                        self.assertNotIn('headroom_admission', account.receipt)
+
     def test_late_counter_not_read_twice(self):
         ticks=iter((0,8_000_000,9_000_000))
         counts=iter((0,2))
@@ -90,6 +184,48 @@ class Boundaries(unittest.TestCase):
                                    pause=lambda _:None,cutoff=8_000_000)
         self.assertEqual(data['observed_units'],0)
         self.assertEqual(next(counts),2)
+    def test_refusal_peer_reset_requires_later_eof_within_drain_bound(self):
+        reset=ConnectionResetError(supervisor.errno.ECONNRESET,'unread queued grant')
+        for case in ('reset then EOF','empty packet without hangup','reset cap','normal handoff'):
+            with self.subTest(case=case):
+                account=types.SimpleNamespace(receipt={'failure_ns':0,'body_wait4':{'returned_ns':0}},
+                    cfg={'grace_ns':1,'reap_ns':10,'lib':None},deadline=10,owner=1,check_previous=lambda _:None)
+                child=supervisor.Custody(account)
+                child.pid=2
+                child.waited=child.set_here=child.wake_eof=True
+                sock,peer_sock=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
+                with sock,peer_sock, patch.object(supervisor,'clock',return_value=0), \
+                     patch.object(supervisor,'_root_view',return_value=[]), patch.object(supervisor,'_empty_wait',return_value=True), \
+                     patch.object(supervisor,'_prctl') as restore, patch.object(supervisor,'_flag',return_value=0):
+                    if case!='empty packet without hangup':
+                        peer_sock.close()
+                    calls=[]
+                    def receive(_):
+                        calls.append(None)
+                        if len(calls)==1 or case=='reset cap':
+                            raise reset
+                        return b''
+                    peer=types.SimpleNamespace(recv=receive,fileno=sock.fileno)
+                    if case=='normal handoff':
+                        with self.assertRaises(ConnectionResetError):
+                            child.streams(peer,None,10,refusal=False)
+                        self.assertFalse(child.peer_eof)
+                        continue
+                    if case=='reset then EOF':
+                        child.retire(peer,None)
+                        self.assertEqual(account.receipt['retirement']['status'],'REFUSED_RETIRED')
+                        self.assertTrue(child.peer_eof)
+                        self.assertEqual(len(calls),2)
+                        restore.assert_called_once()
+                    else:
+                        reason='producer drain evidence cap' if case=='reset cap' else 'empty packet without peer EOF'
+                        with self.assertRaisesRegex(ValueError,reason):
+                            child.retire(peer,None)
+                        self.assertFalse(child.peer_eof)
+                        self.assertTrue(account.receipt['retirement']['quarantine'])
+                        restore.assert_not_called()
+                    self.assertEqual(account.receipt['retirement']['peer_resets'],16 if case=='reset cap' else 1)
+
     def test_pid_only_mount_refused(self):
         with self.assertRaisesRegex(ValueError,'restricted procfs'):
             proc.select_mount(b'42 1 0:1 / /proc rw - proc proc rw,subset=pid\n',b'42')
@@ -230,6 +366,41 @@ class Boundaries(unittest.TestCase):
                              [['grant', 2, [20,22]], ['grant', 3, [40,42]]])
         self.assertEqual([(g['label'], g['sent_ns'], g['send_return_ns']) for g in record['split_write_grants']],
                          [('capture',24,25), ('install',44,45)])
+
+    def test_parent_cancellation_at_ordinary_ask_withholds_grant(self):
+        child=types.SimpleNamespace(pid=12,handle=13,launch_state='awaiting hello',launch_witness=lambda:{'ino':22})
+        cfg=dict(tick=1000,interval_ns=10,reap_ns=10,max_gap_ns=2000,max_scan_ns=10,split_write=None)
+        cancelled=False
+        sends=[]
+        def check():
+            if cancelled:
+                raise ValueError('parent cancellation')
+            return 2
+        def live_gate(*unused):
+            nonlocal cancelled
+            stamp=check()
+            if child.launch_state=='released':
+                cancelled=True
+            return stamp
+        def ready(*unused):
+            if sends:
+                # The initial busy handshake was admitted; isolate the next ordinary checkpoint.
+                child.launch_state='released'
+            return [14],[],[]
+        def send(sock,packet):
+            sends.append(packet[0])
+            if packet[0]=='grant':
+                self.fail('cancelled ordinary ask grant was written')
+        sample=dict(start_ns=1,end_ns=2,sequence=1)
+        account=types.SimpleNamespace(cfg=cfg,check=check,deadline=5000,last_start=1,next_tick=1000,
+                                      receipt={},sample=lambda *args,**kw:sample)
+        with patch.object(supervisor.select,'select',side_effect=ready), \
+             patch.object(supervisor,'_live_gate',side_effect=live_gate), patch.object(supervisor,'clock',return_value=2), \
+             patch.object(signal,'pidfd_send_signal'), patch.object(supervisor,'_send',side_effect=send), \
+             patch.object(supervisor,'_receive',side_effect=[('hello',1,None),('ask',2,'checkpoint')]):
+            with self.assertRaisesRegex(ValueError,'parent cancellation'):
+                supervisor._monitor(account,child,14,15)
+        self.assertEqual(sends,['bootstrap'])
 
     def test_child_acceptance_is_the_split_grant_cutoff(self):
         policy = {'cutoff_ns':80}
