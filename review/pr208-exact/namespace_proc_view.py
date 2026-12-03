@@ -6,23 +6,44 @@ def need(ok,msg):
 
 def select_mount(data,active_id):
     need(len(data)<=2**20,'mountinfo cap')
-    rows=[]
+    parents={}
+    children={}
+    numeric=set()
+    visible=None
     for line in data.splitlines():
         left,right=line.split(b' - ',1)
         fields=left.split()
         fs=right.split()
-        mid,_,_,root,location,vfs=fields[:6]
-        need(not (location.startswith(b'/proc/') and location.split(b'/')[2].isdigit()),
-             'overmounted proc PID')
+        mid,parent,_,root,location,vfs=fields[:6]
+        need(mid.isdigit() and parent.isdigit() and mid not in parents,'invalid or duplicate mount ID')
+        parents[mid]=(parent,location)
+        children.setdefault(parent,[]).append(mid)
+        if location.startswith(b'/proc/') and location.split(b'/')[2].isdigit():
+            numeric.add(mid)
         if mid==active_id:
-            rows.append((root,location,vfs,fs))
-    need(len(rows)==1,'ambiguous visible procfs mount ID')
-    root,mount,vfs,fields=rows[0]
+            visible=(root,location,vfs,fs)
+    need(visible is not None,'missing visible procfs mount ID')
+    root,mount,vfs,fields=visible
     need(root==b'/' and mount==b'/proc' and fields[0]==b'proc',
          'visible mount is not full procfs at /proc')
     options=(vfs+b','+fields[2]).split(b',')
     need(not any((o.startswith(b'hidepid=') and o!=b'hidepid=0') or o==b'subset=pid' for o in options),
          'restricted procfs visibility')
+    # A mount stacked at /proc has the covered mount as its parent.
+    # Only descendants proved to belong to a covered layer can be ignored.
+    covered=set()
+    parent=parents[active_id][0]
+    while parent in parents and parents[parent][1]==b'/proc':
+        need(parent!=active_id and parent not in covered,'cyclic proc mount stack')
+        covered.add(parent)
+        parent=parents[parent][0]
+    pending=list(covered)
+    while pending:
+        for child in children.get(pending.pop(),()):
+            if child!=active_id and child not in covered:
+                covered.add(child)
+                pending.append(child)
+    need(numeric<=covered,'overmounted proc PID')
 
 def verify_visible_proc():
     need(os.readlink('/proc/self')==str(os.getpid()),'PID namespace/procfs mismatch')

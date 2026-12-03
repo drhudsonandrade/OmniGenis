@@ -3578,6 +3578,9 @@ def align_paired_fastq(
                 try:
                     owner.close()
                 except BaseException as cleanup_error:
+                    if (isinstance(cleanup_error, (KeyboardInterrupt, SystemExit))
+                            and not isinstance(preserved_error, (KeyboardInterrupt, SystemExit))):
+                        preserved_error = cleanup_error
                     notes.append("align_paired_fastq.failure_" + type(owner).__name__
                                  + ": " + type(cleanup_error).__name__[:64])
         if preserved_error is not None:
@@ -3588,6 +3591,8 @@ def align_paired_fastq(
                         preserved_error.add_note(note)
             except BaseException:
                 pass
+        if preserved_error is not initiating_error:
+            raise preserved_error from initiating_error
     result = _refusal(refusal_code, initiating_error=initiating_error)
     if workspace is not None:
         try:

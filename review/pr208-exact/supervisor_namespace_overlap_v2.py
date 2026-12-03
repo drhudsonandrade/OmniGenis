@@ -624,8 +624,16 @@ class Measurement:
 
 
 def _close_tree(tree):
-    for fd, _ in tree.values(): os.close(fd)
-    tree.clear()
+    first_error=None
+    for pid in tuple(tree):
+        fd,_=tree.pop(pid)
+        try:
+            os.close(fd)
+        except BaseException as error:
+            if first_error is None:
+                first_error=error
+    if first_error is not None:
+        raise first_error
 
 
 def _record(pid, identity, pages):
@@ -759,9 +767,14 @@ class Accounting:
                 current={}
                 try:
                     for pid,info in first.items(): current[pid]=os.dup(scan.known[pid][0]),info
-                except BaseException:
-                    _close_tree(current); raise
-                _close_tree(self.previous); self.previous=current
+                    _close_tree(self.previous)
+                except BaseException as original:
+                    try:
+                        _close_tree(current)
+                    except BaseException as cleanup:
+                        raise original from cleanup
+                    raise
+                self.previous=current
                 if assisted_replacement and self.cfg.get('readonly_collector_group_recheck') is True:
                     obs['terminal_replacement_end_ns']=clock()
                 return obs['members']

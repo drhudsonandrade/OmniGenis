@@ -11,6 +11,46 @@ import supervisor_namespace_overlap_v2 as supervisor
 import verify_stage2_relay_read as verifier
 
 class Boundaries(unittest.TestCase):
+    def test_pid_mounts_follow_visible_layer(self):
+        def row(mid,parent,path):
+            return f'{mid} {parent} 0:1 / {path} rw - proc proc rw\n'.encode()
+        mounts = row(42,41,'/proc') + row(40,1,'/proc') + row(41,40,'/proc')
+        hidden = row(51,50,'/proc/7/task') + row(50,40,'/proc/7') + row(52,41,'/proc/8')
+        proc.select_mount(hidden + mounts,b'42')
+        for extra in (row(53,42,'/proc/9'),row(53,999,'/proc/9'),
+                      row(53,54,'/proc/9')+row(54,53,'/proc/9/task'),
+                      row(53,55,'/proc/9/task')+row(55,42,'/proc/9')):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                proc.select_mount(hidden + mounts + extra,b'42')
+
+    def test_failed_pin_replacement_closes_each_owned_descriptor_once(self):
+        first = {1:'first',2:'second'}
+        for duplicate_failure in (False,True):
+            with self.subTest(duplicate_failure=duplicate_failure):
+                previous = {1:(11,'first'),2:(12,'second')}
+                account = types.SimpleNamespace(previous=previous,active_scan={'attempts':[]})
+                scan = types.SimpleNamespace(run=lambda *_:first,known={1:(21,),2:(22,)})
+                primary = OSError('original failure')
+                closed = []
+                def duplicate(fd):
+                    if duplicate_failure and fd == 22:
+                        raise primary
+                    return fd+100
+                def close(fd):
+                    closed.append(fd)
+                    if fd == 11:
+                        raise primary
+                    if fd == 121:
+                        raise OSError('replacement cleanup failure')
+                with patch.object(supervisor,'Measurement',return_value=scan), \
+                     patch.object(os,'dup',side_effect=duplicate), patch.object(os,'close',side_effect=close):
+                    with self.assertRaises(OSError) as caught:
+                        supervisor.Accounting.combined(account,2,lambda:None,False)
+                self.assertIs(caught.exception,primary)
+                self.assertIs(account.previous,previous)
+                self.assertCountEqual(closed,[121] if duplicate_failure else [11,12,121,122])
+                self.assertEqual(set(previous),{1,2} if duplicate_failure else set())
+
     def test_late_counter_not_read_twice(self):
         ticks=iter((0,8_000_000,9_000_000))
         counts=iter((0,2))

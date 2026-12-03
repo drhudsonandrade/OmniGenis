@@ -638,6 +638,41 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
             self.work / "bwa-mem2.sse41", self.work / "samtools", self.work,
         )
 
+    def test_failure_cleanup_preserves_first_cancellation_and_closes_both_owners(self):
+        refusal = lambda: self.api._Failure("input_identity_changed")
+        for initial, first, second, expected in (
+            (refusal(), OSError(), KeyboardInterrupt(), 2),
+            (refusal(), SystemExit(), KeyboardInterrupt(), 1),
+            (KeyboardInterrupt(), SystemExit(), OSError(), 0),
+            (refusal(), OSError(), ValueError(), None),
+        ):
+            with self.subTest(initial=type(initial), first=type(first), second=type(second)):
+                closed = []
+                def owner(name, error):
+                    def close():
+                        closed.append(name)
+                        raise error
+                    return SimpleNamespace(close=close)
+                r1, r2 = fixture_pair()
+                with ExitStack() as stack:
+                    for name, value in (("_snapshot_inputs", owner("snapshot", first)),
+                                        ("_read_group", {}), ("_observe_resources", owner("resources", second))):
+                        stack.enter_context(patch.object(self.api, name, return_value=value))
+                    stack.enter_context(patch.object(self.api, "_verify_snapshot", side_effect=initial))
+                    def align():
+                        return self.api.align_paired_fastq(r1, r2, bound_profile(r1, r2),
+                            execution_profile=execution_profile(), resources=self.unused_resources())
+                    if expected is None:
+                        result = align()
+                        self.assertEqual(result.to_dict()["canonical_payload"]["diagnostics"],
+                                         [{"code": "input_identity_changed"}])
+                    else:
+                        cancellation = (initial, first, second)[expected]
+                        with self.assertRaises(type(cancellation)) as caught:
+                            align()
+                        self.assertIs(caught.exception, cancellation)
+                self.assertEqual(closed, ["snapshot", "resources"])
+
     def public_refusal(self, r1, r2, profile, code):
         with patch.object(self.api, "_run_native", side_effect=AssertionError("Native execution must not occur")):
             result = self.api.align_paired_fastq(
