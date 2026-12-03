@@ -12,6 +12,57 @@ import supervisor_namespace_overlap_v2 as supervisor
 import verify_stage2_relay_read as verifier
 
 class Boundaries(unittest.TestCase):
+    def test_rooted_census_preserves_refusal_when_closing_member(self):
+        from contextlib import nullcontext
+        root_info = (0,11,False)
+        child_info = (1,12,False)
+        for case in ('parent edge','children read','TID close','member close'):
+            with self.subTest(case=case):
+                account = supervisor.Accounting(10,1000,8192,dict(interval_ns=100))
+                account.owner = 1
+                account.previous = {1:(41,root_info),2:(42,child_info)}
+                account.active_scan = {'attempts':[]}
+                read_error = OSError(5,'children read failed')
+                close_errors = {fd:OSError(9,'close '+str(fd)) for fd in (11,12,21,31)}
+                fail_fds = {'parent edge':(12,), 'children read':(31,21,11),
+                            'TID close':(31,21,11), 'member close':(11,)}[case]
+                closed = []
+                now = [47]
+                def close(fd):
+                    closed.append(fd)
+                    if fd in fail_fds:
+                        now[0] += 1
+                        raise close_errors[fd]
+                def children(*unused):
+                    if case=='children read': raise read_error
+                    return b'2' if case=='parent edge' else b''
+                with supervisor.ExitStack() as fixtures:
+                    scan = supervisor.Measurement(account,2,lambda:None,fixtures)
+                    scan.obs = {}
+                    account.active_scan['attempts'].append(scan.obs)
+                    fixtures.enter_context(patch.object(scan,'open_info',side_effect=[(11,root_info),(12,(3,12,False))]))
+                    fixtures.enter_context(patch.object(os,'open',side_effect=[21,31]))
+                    fixtures.enter_context(patch.object(os,'scandir',return_value=nullcontext([types.SimpleNamespace(name='1')])))
+                    fixtures.enter_context(patch.object(supervisor,'_read',side_effect=children))
+                    fixtures.enter_context(patch.object(supervisor,'clock',side_effect=lambda:now[0]))
+                    fixtures.enter_context(patch.object(os,'close',side_effect=close))
+                    with self.assertRaises((ValueError,OSError)) as caught:
+                        scan.rooted()
+                receipt = account.latch(caught.exception).receipt
+                if case=='parent edge':
+                    self.assertEqual(receipt['failure'],'ValueError: changed rooted parent edge')
+                    self.assertEqual(receipt['failure_ns'],47)
+                    self.assertIsNone(receipt['failure_errno'])
+                else:
+                    primary = read_error if case=='children read' else close_errors[fail_fds[0]]
+                    self.assertIs(caught.exception,primary)
+                    self.assertEqual(receipt['failure_errno'],primary.errno)
+                self.assertEqual(closed,[31,21,11,12] if case=='parent edge' else [31,21,11])
+                secondary = fail_fds if case in ('parent edge','children read') else fail_fds[1:]
+                self.assertEqual(receipt['incomplete_scan'].get('pin_cleanup_errors',[]),
+                                 [dict(pid=2 if case=='parent edge' else 1,error='OSError',errno=9)
+                                  for _ in secondary])
+
     def test_fresh_proc_close_failure_preserves_identity_refusal(self):
         pid, pinned, fresh = 37, 51, 52
         account = supervisor.Accounting(10,1000,8192,dict(interval_ns=100))
@@ -239,9 +290,9 @@ class Boundaries(unittest.TestCase):
                         with self.assertRaises(StopIteration):
                             supervisor._monitor(account, child, parent, object())
                         self.assertEqual(child.launch_state, 'released')
-                        receipt = account.receipt['headroom_admission']
-                        self.assertEqual((receipt['sent_ns'],receipt['child_admitted_ns'],receipt['send_return_ns']),
+                        self.assertEqual((h['sent_ns'],h['child_dispatch_ns'],h['send_return_ns']),
                                          (122,admitted,160))
+                        self.assertNotIn('headroom_admission', account.receipt)
                     else:
                         with self.assertRaisesRegex(ValueError, 'invalid first real dispatch receipt'):
                             supervisor._monitor(account, child, parent, object())
@@ -311,6 +362,69 @@ class Boundaries(unittest.TestCase):
         fake=Fake()
         with self.assertRaisesRegex(TimeoutError,'bounded cleanup'):pair.capture_publisher(fake,timeout=.1,reap_timeout=.2)
         self.assertEqual((fake.closed,fake.waits,fake.killed),(['stdout','stderr'],[.2],True))
+    @contextmanager
+    def isolated_pair_observer(self):
+        with tempfile.TemporaryDirectory() as d:
+            out=Path(d)
+            inventory=out/'inventory'
+            inventory.mkdir()
+            source=inventory/'path-scope.json'
+            source.write_bytes(b'{}')
+            manifest=inventory/'NS_PAIRED_READ_ONLY.sha256'
+            manifest_bytes=f'{pair.sha(source.read_bytes())}  {source.name}\n'.encode()
+            manifest.write_bytes(manifest_bytes)
+            unit='omnigenis-ns-offline-1-2.service'
+            def run(root,approved):
+                pair.pair(unit,root,approved,'fixture-namespace','1','a'*64)
+            with patch.object(pair,'HERE',inventory), patch.object(pair,'OUT',out), \
+                 patch.object(pair.ns,'anchor',return_value=((1,2),'/'+unit)), \
+                 patch.object(pair,'no_children',return_value=True), patch.object(pair.os,'listdir',return_value=['1']), \
+                 patch.object(pair.ctypes,'CDLL') as libc, patch.object(pair,'source_identity',return_value={}):
+                libc.return_value.prctl.return_value=0
+                yield out,manifest,pair.sha(manifest_bytes),run
+
+    def test_pair_checks_entries_from_the_approved_manifest_read(self):
+        with self.isolated_pair_observer() as (out,manifest,approved,run):
+            (manifest.parent/'path-scope.json').write_bytes(b'changed')
+            original_open=Path.open
+            for tag,pin,expected in (('outer','0'*64,'manifest drift'),('entry',approved,'pair source changed')):
+                opened=[]
+                def count_open(path,*args,**kwargs):
+                    if path==manifest:
+                        opened.append(path)
+                    return original_open(path,*args,**kwargs)
+                with self.subTest(tag=tag), patch.object(Path,'open',count_open):
+                    with self.assertRaisesRegex(RuntimeError,expected):
+                        run(out/('pair-scratch-ns-'+tag),pin)
+                    self.assertEqual(opened,[manifest])
+
+    def test_exit_71_retains_checkpoint_and_stops_without_exposing_unexpected_stderr(self):
+        detail=dict(admission=False,refusal='reader could not retire',startup_timing={'refusal_ns':10},
+                    overlap_wait=None,headroom=None,scan_label=None,scan_stage=None,relation=None,
+                    body_exit=None,entered_callback=False,retirement={'status':'refused'})
+        encoded=pair.jsonbytes(detail)
+        samples=(('valid',encoded+b'\n',detail),('empty',b'',None),
+                 ('warning',b'private diagnostic\n'+encoded,None),('encoding',b'\xffprivate',None),
+                 ('unexpected',b'{"secret":"private diagnostic"}',None),
+                 ('nonfinite',json.dumps(dict(detail,body_exit=float('nan'))).encode(),None),
+                 ('oversized',encoded.ljust(65537,b' '),None))
+        with self.isolated_pair_observer() as (out,_,approved,run):
+            for tag,err,inner in samples:
+                root=out/('pair-scratch-ns-'+tag)
+                publisher=types.SimpleNamespace(pid=123,returncode=71)
+                with self.subTest(tag=tag), patch.object(pair.subprocess,'Popen',return_value=publisher) as start, \
+                     patch.object(pair,'capture_publisher',return_value=(b'',err)):
+                    with self.assertRaisesRegex(RuntimeError,'reader refused; no next phase'):
+                        run(root,approved)
+                    start.assert_called_once()
+                    expected=dict(role='before',exit=71,observer_echild=True,admission=False)
+                    if inner is None:
+                        expected['inner_unparsed_sha256']=pair.sha(err)
+                    else:
+                        expected['inner']=inner
+                    self.assertEqual(json.loads((root/'refusal-before.json').read_bytes()),expected)
+                    self.assertFalse((root/'after-full.json').exists())
+
     def test_snapshot_parses_the_verified_bytes(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/'snap.json'
@@ -437,40 +551,88 @@ class Boundaries(unittest.TestCase):
         self.assertEqual([(g['label'], g['sent_ns'], g['send_return_ns']) for g in record['split_write_grants']],
                          [('capture',24,25), ('install',44,45)])
 
-    def test_parent_cancellation_at_ordinary_ask_withholds_grant(self):
-        child=types.SimpleNamespace(pid=12,handle=13,launch_state='awaiting hello',launch_witness=lambda:{'ino':22})
-        cfg=dict(tick=1000,interval_ns=10,reap_ns=10,max_gap_ns=2000,max_scan_ns=10,split_write=None)
+    def _monitor_body_packets(self, packets, receipt, sends, *, cancel_at_grant=False):
+        child=types.SimpleNamespace(pid=12,handle=13,launch_state='awaiting hello',launch_witness=lambda:{'ino':22},
+                                    reap=lambda _:True,streams=lambda *args,**kw:None)
+        cfg=dict(tick=100,interval_ns=50,reap_ns=10,max_gap_ns=100,max_scan_ns=10,nice=0,
+                 split_write=None,validate_helper_remeasurement=True,memory=types.SimpleNamespace(close=lambda:None))
+        sock,wake=14,15
+        now=80
         cancelled=False
-        sends=[]
+        schedule=iter([(80,[sock]),(110,[]),(128,[sock])] + [(130,[sock])]*len(packets) + [(135,[child.handle])])
+        def ready(*args):
+            nonlocal now
+            now,channels=next(schedule)
+            return channels,[],[]
         def check():
             if cancelled:
                 raise ValueError('parent cancellation')
-            return 2
-        def live_gate(*unused):
+            return now
+        def sample(label,*args,**kw):
+            nonlocal now
+            if label=='busy-admission':
+                receipt['headroom_attempt'].update(scan_end_ns=120,first_units=0,last_units=2)
+                account.next_tick=150
+                account.last_start=110
+                now=122
+                return dict(sequence=2,start_ns=110,end_ns=120,scan_cpu_ns=9,member_count=2)
+            return dict(sequence=1,start_ns=now-1,end_ns=now,member_count=2,
+                        members=[dict(pid=1,ppid=0,exited=False),dict(pid=12,ppid=1,exited=False)])
+        reserve=supervisor._grant_reserve
+        def grant_reserve(*args):
             nonlocal cancelled
-            stamp=check()
-            if child.launch_state=='released':
-                cancelled=True
-            return stamp
-        def ready(*unused):
-            if sends:
-                # The initial busy handshake was admitted; isolate the next ordinary checkpoint.
-                child.launch_state='released'
-            return [14],[],[]
-        def send(sock,packet):
-            sends.append(packet[0])
-            if packet[0]=='grant':
-                self.fail('cancelled ordinary ask grant was written')
-        sample=dict(start_ns=1,end_ns=2,sequence=1)
-        account=types.SimpleNamespace(cfg=cfg,check=check,deadline=5000,last_start=1,next_tick=1000,
-                                      receipt={},sample=lambda *args,**kw:sample)
+            reserve(*args)
+            cancelled=cancel_at_grant
+        account=types.SimpleNamespace(cfg=cfg,check=check,owner=1,deadline=1000,last_start=80,next_tick=100,
+                                      receipt=receipt,sample=sample,limit=2000)
+        receipt['body_wait4']=dict(exitcode=0,ru_maxrss_bytes=100)
         with patch.object(supervisor.select,'select',side_effect=ready), \
-             patch.object(supervisor,'_live_gate',side_effect=live_gate), patch.object(supervisor,'clock',return_value=2), \
-             patch.object(signal,'pidfd_send_signal'), patch.object(supervisor,'_send',side_effect=send), \
-             patch.object(supervisor,'_receive',side_effect=[('hello',1,None),('ask',2,'checkpoint')]):
-            with self.assertRaisesRegex(ValueError,'parent cancellation'):
-                supervisor._monitor(account,child,14,15)
-        self.assertEqual(sends,['bootstrap'])
+             patch.object(supervisor,'clock',side_effect=lambda:now), patch.object(signal,'pidfd_send_signal'), \
+             patch.object(supervisor,'_live_gate',side_effect=lambda *args:check()), patch.object(supervisor,'_scheduler'), \
+             patch.object(supervisor,'_grant_reserve',side_effect=grant_reserve), \
+             patch.object(supervisor,'_root_view',return_value=[]), patch.object(supervisor,'_empty_wait',return_value=True), \
+             patch.object(supervisor,'_send',side_effect=lambda _,packet:sends.append(packet)), \
+             patch.object(supervisor,'_receive',side_effect=[('hello',1,None),('started',1,125),*packets]):
+            return supervisor._monitor(account,child,sock,wake)
+
+    def test_started_receipt_requires_body_evidence_for_admission(self):
+        for packet in (('error',2,'body callable dispatch missed transfer tick'),('ask',2,'checkpoint'),
+                       ('validate-helper',2,None),('done',2,'result')):
+            with self.subTest(first_packet=packet[0]):
+                receipt,sends={},[]
+                if packet[0]=='error':
+                    with self.assertRaisesRegex(ValueError,'body callable dispatch missed transfer tick'):
+                        self._monitor_body_packets([packet],receipt,sends)
+                    self.assertNotIn('headroom_admission',receipt)
+                    attempt=receipt['headroom_attempt']
+                    self.assertEqual(attempt['child_dispatch_ns'],125)
+                    self.assertNotIn('child_admitted_ns',attempt)
+                else:
+                    packets=[packet] if packet[0]=='done' else [packet,('done',3,'result')]
+                    self.assertEqual(self._monitor_body_packets(packets,receipt,sends),'result')
+                    admission=receipt['headroom_admission']
+                    self.assertEqual(admission['child_admitted_ns'],125)
+                    self.assertEqual(admission['body_evidence'],dict(kind=packet[0],sequence=2))
+
+    def test_parent_cancellation_at_ordinary_ask_withholds_grant(self):
+        sends=[]
+        with self.assertRaisesRegex(ValueError,'parent cancellation'):
+            self._monitor_body_packets([('ask',2,'checkpoint')],{},sends,cancel_at_grant=True)
+        self.assertEqual(sends,[['bootstrap',1,100],['grant',1,120]])
+
+    def test_parent_cancellation_before_validate_helper_grant(self):
+        for cancel in (True,False):
+            with self.subTest(cancel=cancel):
+                sends=[]
+                packets=[('validate-helper',2,None),('done',3,'result')]
+                if cancel:
+                    with self.assertRaisesRegex(ValueError,'parent cancellation'):
+                        self._monitor_body_packets(packets,{},sends,cancel_at_grant=True)
+                    self.assertEqual(sends,[['bootstrap',1,100],['grant',1,120]])
+                else:
+                    self.assertEqual(self._monitor_body_packets(packets,{},sends),'result')
+                    self.assertEqual(sends,[['bootstrap',1,100],['grant',1,120],
+                                            ['grant',2,[129,130]],['grant',3,130]])
 
     def test_child_acceptance_is_the_split_grant_cutoff(self):
         policy = {'cutoff_ns':80}
@@ -624,8 +786,13 @@ class LedgerProof(unittest.TestCase):
                     with self.subTest(role=role,valid_boot=boot):
                         self.assertEqual(replay(dict(boot=boot,entry=boot,deadline=boot+pair.WALL),
                                                 dict(returned=boot+1))[0],[2,2])
+                # Only the first phase can start at zero without also breaking phase ordering.
+                if role == 'before':
+                    early_report = dict(boot=1, entry=2, deadline=1+pair.WALL)
+                    self.assertEqual(replay(early_report, dict(started=1, returned=3))[0], [2,2])
+                    with self.assertRaisesRegex(ValueError,'observation interval'):
+                        replay(early_report, dict(started=0, returned=3))
                 for reason,inner,outer in (
-                    ('zero start',{},dict(started=0)),
                     ('boot before start',dict(boot=start-1,deadline=start-1+pair.WALL),{}),
                     ('entry before boot',dict(entry=start),{}),
                     ('entry at return',dict(entry=observation['returned']),{}),

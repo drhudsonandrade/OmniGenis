@@ -134,6 +134,26 @@ def checkpoint(p,raw):
     with p.open('xb') as f:
         f.write(raw)
         f.flush();os.fsync(f.fileno())
+
+def refusal_bytes(role,code,observer_echild,err):
+    fail=dict(role=role,exit=code,observer_echild=observer_echild,admission=False)
+    if code==71:
+        # A reader emits one small JSON diagnostic. Keep unexpected stderr private.
+        limit=64<<10
+        line=err[:limit+1].partition(b'\n')[0]
+        if 0<len(line)<=limit:
+            try:
+                detail=json.loads(line.decode('utf-8'))
+                fields={'startup_timing','overlap_wait','headroom','scan_label','scan_stage','relation',
+                        'body_exit','entered_callback','refusal','retirement','admission'}
+                if (type(detail) is dict and detail.keys()==fields and detail['admission'] is False
+                        and type(detail['refusal']) is str and len(detail['refusal'])<=250):
+                    return jsonbytes(dict(fail,inner=detail))
+            except (ValueError,RecursionError):
+                pass
+        fail['inner_unparsed_sha256']=sha(err)
+    return jsonbytes(fail)
+
 def no_children():
     try:
         os.waitid(os.P_ALL,0,os.WEXITED|os.WNOHANG|os.WNOWAIT|0x40000000)
@@ -173,8 +193,9 @@ def pair(unit,root,approved,host_namespace,host_pid,run_id):
          'invalid fresh scratch directory')
     root.mkdir(mode=0o700)
     reserve(root)
-    need(sha((HERE/'NS_PAIRED_READ_ONLY.sha256').read_bytes())==approved,'pair input manifest drift')
-    for line in (HERE/'NS_PAIRED_READ_ONLY.sha256').read_text().splitlines():
+    manifest=(HERE/'NS_PAIRED_READ_ONLY.sha256').read_bytes()
+    need(sha(manifest)==approved,'pair input manifest drift')
+    for line in manifest.decode('utf-8').splitlines():
         digest,name=line.split('  ')
         p=HERE/name
         need(p.resolve() in {*(HERE/x for x in ('pair_namespace_relay_read.py','stage2_postgrant_relay_v2.py','stage2_relay_channel.py','stage2_relay_contract.py','namespace_boundary.py','namespace_proc_view.py','headroom_diagnostic.py','busy_overlap_trial.py','supervisor_namespace_overlap_v2.py','run_bound_inventory.py',
@@ -210,11 +231,7 @@ def pair(unit,root,approved,host_namespace,host_pid,run_id):
             pid=p.pid
             code=p.returncode
             if code or err or not no_children():
-                fail=dict(role=role,exit=code,observer_echild=no_children(),admission=False)
-                if code==71:
-                    failure=json.loads(err.splitlines()[0])
-                    fail['inner']=failure
-                checkpoint(root/('refusal-'+role+'.json'),jsonbytes(fail))
+                checkpoint(root/('refusal-'+role+'.json'),refusal_bytes(role,code,no_children(),err))
                 raise RuntimeError('reader refused; no next phase')
             obs=dict(role=role,tx=tx,worker_unit=unit,lock=tag,inputs=source_identity(),started=started,returned=returned,
                      waited=True,exit=code,pid=pid,lease_held=lease.held(),sha256=sha(raw))

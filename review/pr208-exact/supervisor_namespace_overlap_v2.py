@@ -20,7 +20,7 @@ import signal
 import socket
 import stat
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 
 clock = time.monotonic_ns
 DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
@@ -148,14 +148,7 @@ class Measurement:
         if pid not in self.known:
             require(len(self.known) < MAX_MEMBERS*MAX_MEASUREMENTS, 'measurement identity cap')
             pin = os.dup(fd)
-            def close_pin(exc_type, primary, traceback):
-                try:
-                    os.close(pin)
-                except BaseException as cleanup:
-                    if primary is None:
-                        raise
-                    self.note_pin_cleanup_error(pid,cleanup)
-            self.stack.push(close_pin)
+            self.stack.enter_context(self.scan_fd(pid,pin))
             self.known[pid] = pin, info
         self.parents.add(info[0])
         if info[2]: self.exited.add(pid)
@@ -164,6 +157,18 @@ class Measurement:
         errors = self.a.active_scan.setdefault('pin_cleanup_errors', [])
         if len(errors) < 8:
             errors.append(dict(pid=pid, error=type(err).__name__, errno=getattr(err,'errno',None)))
+
+    @contextmanager
+    def scan_fd(self, pid, fd):
+        try:
+            yield fd
+        except BaseException:
+            try: os.close(fd)
+            except BaseException as cleanup:
+                self.note_pin_cleanup_error(pid,cleanup)
+            raise
+        else:
+            os.close(fd)
 
     def note_read_failure(self, pid, err):
         self.obs.setdefault('first_read_failure',dict(pid=pid,stage=self.obs['stage'],
@@ -233,31 +238,29 @@ class Measurement:
             except GONE as exc:
                 self.note_read_failure(pid,exc)
                 self.changed(pid,self.departure(pid),'leaf departed at discovery')
-            try:
-                require(parent is None or info[0]==parent, 'changed rooted parent edge')
-                self.remember(pid,fd,info)
-                tree[pid]=info
-                with ExitStack() as group:
-                    tasks=os.open('task',DIR,dir_fd=fd); group.callback(os.close,tasks)
-                    with os.scandir(tasks) as it:
-                        for ent in it:
-                            self.check(); tids+=1
-                            require(tids<=MAX_TIDS and ent.name.isdecimal(), 'thread enumeration cap/identity')
-                            tid=os.open(ent.name,DIR,dir_fd=tasks)
-                            try: children=_read(tid,'children',65536).split()
-                            finally: os.close(tid)
-                            require(len(children)+len(pending)<=MAX_MEMBERS,'children enumeration cap')
-                            for raw in children:
-                                kid=int(raw)
-                                require(kid>0 and self.owed.get(kid,pid)==pid,'changed discovered parent')
-                                if kid in self.known:
-                                    require(kid not in self.departed and self.known[kid][1][0]==pid,
-                                            'rooted child reused or reparented')
-                                self.parents.add(pid); self.owed[kid]=pid; pending.append((kid,pid))
-            except GONE as exc:
-                self.note_read_failure(pid,exc)
-                self.changed(pid,self.departure(pid),'pinned leaf departed during task walk')
-            finally: os.close(fd)
+            with self.scan_fd(pid,fd):
+                try:
+                    require(parent is None or info[0]==parent, 'changed rooted parent edge')
+                    self.remember(pid,fd,info)
+                    tree[pid]=info
+                    with self.scan_fd(pid,os.open('task',DIR,dir_fd=fd)) as tasks:
+                        with os.scandir(tasks) as it:
+                            for ent in it:
+                                self.check(); tids+=1
+                                require(tids<=MAX_TIDS and ent.name.isdecimal(), 'thread enumeration cap/identity')
+                                with self.scan_fd(pid,os.open(ent.name,DIR,dir_fd=tasks)) as tid:
+                                    children=_read(tid,'children',65536).split()
+                                require(len(children)+len(pending)<=MAX_MEMBERS,'children enumeration cap')
+                                for raw in children:
+                                    kid=int(raw)
+                                    require(kid>0 and self.owed.get(kid,pid)==pid,'changed discovered parent')
+                                    if kid in self.known:
+                                        require(kid not in self.departed and self.known[kid][1][0]==pid,
+                                                'rooted child reused or reparented')
+                                    self.parents.add(pid); self.owed[kid]=pid; pending.append((kid,pid))
+                except GONE as exc:
+                    self.note_read_failure(pid,exc)
+                    self.changed(pid,self.departure(pid),'pinned leaf departed during task walk')
         self.leaves.update(tree.keys()-self.parents)
         return tree
 
@@ -1700,8 +1703,8 @@ def _monitor(a,child,sock,wake):
                 require(kind=='started' and type(n) is int and n==1 and type(value) is int and
                         h['scan_end_ns']<=h['sent_ns']<=value<=transfer and value<=clock(),
                         'invalid first real dispatch receipt')
-                h['child_admitted_ns']=value
-                r['headroom_admission']=dict(h); child.launch_state='released'
+                h['child_dispatch_ns']=value
+                child.launch_state='released'
                 continue
             require(type(n) is int and n==sequence+1, 'out-of-sequence supervision packet')
             require((sequence==0 and kind=='hello' and value is None and child.launch_state=='awaiting hello') or
@@ -1728,6 +1731,12 @@ def _monitor(a,child,sock,wake):
                                        scope='in-memory nonforking bootstrap only',pidfd=proof['ino'])
                 r['headroom_attempt']=dict(tick_ns=tick,transfer_cutoff_ns=transfer,bootstrap_begin_ns=began,bootstrap_sent_ns=sent)
             else:
+                if n==2:
+                    # The first authenticated body checkpoint or handoff proves
+                    # the child passed its post-started deadline check.
+                    h=r['headroom_attempt']
+                    h['child_admitted_ns']=h['child_dispatch_ns']
+                    r['headroom_admission']=dict(h,body_evidence=dict(kind=kind,sequence=n))
                 if helper:
                     _live_gate(a,child,wake)
                     sample=a.sample(label,child.pid,_helper_capability=_VALIDATE_HELPER_CAPABILITY,
@@ -1744,7 +1753,7 @@ def _monitor(a,child,sock,wake):
                 split_grant=None
                 if kind=='ask' and policy is not None and label in ('capture','install'):
                     split_grant=_split_capture_install_gate(a,label,n,sample,clock())
-                if kind=='ask':
+                if kind in ('ask','validate-helper'):
                     a.check()
                 _acknowledge_grant(sock,n,stamp,done=kind=='done',policy=policy,record=r,
                                    split_grant=split_grant)
