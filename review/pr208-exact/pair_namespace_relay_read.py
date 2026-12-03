@@ -72,7 +72,7 @@ def reader(unit,root,role,tx,shared,owner,nsdev,nsino,cgroup):
         def connect(**kw):
             return connect_unix(endpoint,expected_uid=1000,listener_uid=0,**kw)
         relay=PostGrantRelay(connect,gh=inv.GH,admit=limit,check=limit.check_alive,
-                            deadline=(deadline-s.TIMING['reap_ns'])/1e9)
+                            deadline=(deadline-s.TIMING['reap_ns'])/1e9,shared_deadline=True)
         try:
             raw_digests=[]
             def capture(*a,**kw):
@@ -239,23 +239,27 @@ def pair(unit,root,approved,host_namespace,host_pid,run_id):
                      wall_ns=WALL,clock_origin='boot')
             try:
                 bound=verify(raw,obs,exp,cfg=s.TIMING,page=os.sysconf('SC_PAGE_SIZE'),budget=MEM)
-            except ValueError as exc:
-                checkpoint(root/('refusal-'+role+'.json'),jsonbytes(dict(refusal=str(exc)[:250],admission=False)))
-                raise RuntimeError('verification refused; no next phase') from None
-            report=json.loads(raw)
-            need(tuple(report['record']['entry_custody']['pid_ns'])==ids and
-                 ns.boundary(ids,cgroup)==ids,'receipt namespace differs from observer')
-            ref=bound['snapshot']; expected_path=root/('capture-'+role)/'QUALIFIED_SNAPSHOT.json'
-            snap=parse_snapshot(expected_path,ref)
-            identity=snap['evidence_sha256']
-            need(snap['pagination_complete'] is True and len(snap['native_transports'])>1
-                 and inv.digest(inv.native_identity(snap))==identity,'native completeness or identity differs')
+                report=json.loads(raw)
+                need(tuple(report['record']['entry_custody']['pid_ns'])==ids and
+                     ns.boundary(ids,cgroup)==ids,'receipt namespace differs from observer')
+                ref=bound['snapshot']; expected_path=root/('capture-'+role)/'QUALIFIED_SNAPSHOT.json'
+                snap=parse_snapshot(expected_path,ref)
+                identity=snap['evidence_sha256']
+                need(snap['pagination_complete'] is True and len(snap['native_transports'])>1
+                     and inv.digest(inv.native_identity(snap))==identity,'native completeness or identity differs')
+                if result:
+                    need(result[0]['state']==identity,'GitHub changed between phases')
+            except Exception as exc:
+                refusal=RuntimeError('verification refused; no next phase')
+                try:
+                    checkpoint(root/('refusal-'+role+'.json'),jsonbytes(dict(refusal=str(exc)[:250],admission=False)))
+                except OSError as storage:
+                    refusal.add_note('refusal checkpoint failed: '+type(storage).__name__)
+                raise refusal from exc
             checkpoint(root/(role+'-full.json'),raw)
             checkpoint(root/(role+'-observation.json'),jsonbytes(obs))
             result.append(dict(role=role,read_count=len(snap['native_transports']),state=identity,
                                stdout_sha256=sha(raw),outer_echild=True,admission=False))
-            if len(result)==2:
-                need(result[0]['state']==result[1]['state'],'GitHub changed between phases')
     print(json.dumps(dict(phases=result,scope='isolated_read_only_candidate',admission=False)),flush=True)
 
 if __name__=='__main__':

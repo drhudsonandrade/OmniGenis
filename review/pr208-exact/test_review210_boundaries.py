@@ -1509,7 +1509,7 @@ class Boundaries(unittest.TestCase):
                          [('capture',24,25), ('install',44,45)])
 
     def _monitor_body_packets(self, packets, receipt, sends, *, cancel_at_grant=False):
-        child=types.SimpleNamespace(pid=12,handle=13,launch_state='awaiting hello',launch_witness=lambda:{'ino':22},
+        child=types.SimpleNamespace(pid=12,handle=13,launch_state='awaiting hello',wake_eof=False,launch_witness=lambda:{'ino':22},
                                     reap=lambda _:True,streams=lambda *args,**kw:None)
         cfg=dict(tick=100,interval_ns=50,reap_ns=10,max_gap_ns=100,max_scan_ns=10,nice=0,
                  split_write=None,validate_helper_remeasurement=True,memory=types.SimpleNamespace(close=lambda:None))
@@ -1755,6 +1755,305 @@ class Boundaries(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             with self.assertRaisesRegex(ValueError,'run identity'):
                 verifier.verify(Path(d), {'run_id':'b'*64, 'worker_unit':unit}, run_id='a'*64, worker_unit=unit)
+
+    def test_replacement_pin_rollback_records_secondary_close_errors(self):
+        for fail_close in (False,True):
+            with self.subTest(fail_close=fail_close):
+                account=supervisor.Accounting(10,1000,8192,dict(interval_ns=100))
+                account.previous={1:(11,(0,1,False)),2:(12,(1,2,False)),3:(13,(1,3,False))}
+                account.active_scan={'attempts':[]}
+                first={pid:info for pid,(_,info) in account.previous.items()}
+                scan=types.SimpleNamespace(run=lambda *_:first,known=account.previous)
+                primary=OSError(24,'duplicate refused')
+                def close(fd):
+                    if fail_close: raise OSError(5,'close refused')
+                with patch.object(supervisor,'Measurement',return_value=scan), \
+                     patch.object(os,'dup',side_effect=[101,102,primary]), patch.object(os,'close',side_effect=close) as closed:
+                    with self.assertRaises(OSError) as caught:
+                        account.combined(2,lambda:None,False)
+                    receipt=account.latch(caught.exception).receipt
+                self.assertIs(caught.exception,primary)
+                self.assertEqual(receipt['failure_errno'],24)
+                self.assertIn('duplicate refused',receipt['failure'])
+                self.assertEqual([call.args for call in closed.call_args_list],[(101,),(102,)])
+                self.assertEqual(set(account.previous),{1,2,3})
+                self.assertEqual(receipt['incomplete_scan'].get('pin_cleanup_errors',[]),
+                    [dict(pid=pid,error='OSError',errno=5) for pid in (1,2)] if fail_close else [])
+
+    def test_final_empty_closing_poll_checks_latched_cancellation(self):
+        for signal_during_poll in (True,False):
+            with self.subTest(cancelled=signal_during_poll):
+                now=100
+                cancelled=None
+                account=supervisor.Accounting(90,400,8192,dict(interval_ns=50,max_scan_ns=15,
+                    max_gap_ns=100,reap_ns=50,cancelled=lambda:cancelled))
+                account.active_scan={'start_ns':90}
+                account.work_active=True
+                def empty(readers,writers,errors,timeout):
+                    nonlocal now,cancelled
+                    self.assertEqual((readers,timeout),([22],5/1e9))
+                    now=105
+                    if signal_during_poll: cancelled=signal.SIGTERM
+                    return [],[],[]
+                with patch.object(supervisor,'clock',side_effect=lambda:now), \
+                     patch.object(supervisor.select,'select',side_effect=empty) as poll, patch.object(os,'waitid') as wait:
+                    reason='parent cancellation' if signal_during_poll else 'closing body not terminal within scan budget'
+                    with self.assertRaisesRegex(ValueError,reason) as caught:
+                        supervisor._prove_closing_exit(account,types.SimpleNamespace(handle=22))
+                    self.assertIn(reason,account.latch(caught.exception).receipt['failure'])
+                self.assertEqual(poll.call_count,1)
+                wait.assert_not_called()
+
+    def test_closing_monitor_retires_wake_eof_but_waits_for_original_pidfd(self):
+        sock,wake,pidfd=14,15,13
+        now=80
+        samples=[]
+        cfg=dict(tick=100,interval_ns=50,max_scan_ns=10,max_gap_ns=100,reap_ns=10,nice=0,
+                 split_write=None,memory=types.SimpleNamespace(close=lambda:None))
+        receipt={'body_wait4':dict(exitcode=0,ru_maxrss_bytes=100)}
+        child=types.SimpleNamespace(pid=12,handle=pidfd,launch_state='awaiting hello',wake_eof=False,
+              launch_witness=lambda:{'ino':22},reap=unittest.mock.Mock(return_value=True),streams=unittest.mock.Mock())
+        account=types.SimpleNamespace(cfg=cfg,owner=1,check=lambda:now,last_start=80,deadline=1000,
+                                      receipt=receipt,limit=2000,next_tick=100)
+        def sample(label,*args,**kwargs):
+            nonlocal now
+            samples.append(label)
+            if label=='busy-admission':
+                receipt['headroom_attempt'].update(scan_end_ns=120,first_units=0,last_units=2)
+                account.next_tick=150
+                account.last_start=110
+                now=122
+                return dict(sequence=2,start_ns=110,end_ns=120,scan_cpu_ns=9,member_count=2)
+            if label=='periodic': account.next_tick=200
+            return dict(sequence=len(samples),start_ns=now-1,end_ns=now)
+        account.sample=sample
+        schedule=iter(((80,[sock]),(110,[]),(128,[sock]),(130,[sock]),(133,[wake]),
+                       (150,[]),(150,[]),(155,[pidfd])))
+        def poll(channels,*unused):
+            nonlocal now
+            now,ready=next(schedule)
+            if child.wake_eof:
+                self.assertEqual(channels,[pidfd])
+                child.reap.assert_not_called()
+            return ready,[],[]
+        with patch.object(supervisor.select,'select',side_effect=poll), patch.object(os,'read',return_value=b'') as read, \
+             patch.object(supervisor,'clock',side_effect=lambda:now), patch.object(signal,'pidfd_send_signal'), \
+             patch.object(supervisor,'_scheduler'), patch.object(supervisor,'_live_gate',side_effect=lambda *args:now), \
+             patch.object(supervisor,'_root_view',return_value=[]), patch.object(supervisor,'_empty_wait',return_value=True), \
+             patch.object(supervisor,'_send'), patch.object(supervisor,'_receive',
+                 side_effect=[('hello',1,None),('started',1,125),('done',2,'result')]):
+            self.assertEqual(supervisor._monitor(account,child,sock,wake),'result')
+        self.assertEqual(samples,['body-start','busy-admission','body-handoff','periodic'])
+        read.assert_called_once_with(wake,4096)
+        child.reap.assert_called_once_with(account.deadline)
+        child.streams.assert_called_once_with(sock,wake,account.deadline,refusal=False)
+
+    def test_queued_started_authenticates_before_due_periodic_census(self):
+        class CensusObserved(Exception): pass
+        for value,valid in ((122,True),(150,True),(121,False),(151,False),(True,False)):
+            with self.subTest(value=value):
+                sock,wake,pidfd=14,15,13
+                headroom=dict(scan_end_ns=120,sent_ns=122,send_return_ns=160)
+                child=types.SimpleNamespace(pid=12,handle=pidfd,launch_state='awaiting start receipt')
+                cfg=dict(tick=100,interval_ns=50,max_gap_ns=100,reap_ns=10)
+                account=types.SimpleNamespace(cfg=cfg,receipt={'headroom_attempt':headroom},last_start=110,
+                    deadline=1000,next_tick=150,check=lambda:160,sample=unittest.mock.Mock(side_effect=CensusObserved))
+                with patch.object(supervisor,'clock',return_value=160), \
+                     patch.object(supervisor.select,'select',return_value=([sock],[],[])) as poll, \
+                     patch.object(supervisor,'_receive',return_value=('started',1,value)) as read:
+                    if valid:
+                        with self.assertRaises(CensusObserved):
+                            supervisor._monitor(account,child,sock,wake)
+                        self.assertEqual(child.launch_state,'released')
+                        self.assertEqual(headroom['child_dispatch_ns'],value)
+                        account.sample.assert_called_once_with('periodic',child.pid,
+                            _periodic_capability=supervisor._PERIODIC_REMEASUREMENT_CAPABILITY)
+                    else:
+                        with self.assertRaisesRegex(ValueError,'invalid first real dispatch receipt'):
+                            supervisor._monitor(account,child,sock,wake)
+                        self.assertNotIn('child_dispatch_ns',headroom)
+                        account.sample.assert_not_called()
+                    poll.assert_called_once_with([wake,pidfd,sock],[],[],0)
+                    read.assert_called_once_with(sock)
+                self.assertNotIn('headroom_admission',account.receipt)
+
+
+    def test_final_phase_refusals_checkpoint_before_success_files(self):
+        with self.isolated_pair_observer() as (out,_,approved,run):
+            for fault in ('missing','hash','namespace','native','between phases','success'):
+                with self.subTest(fault=fault):
+                    root=out/('pair-scratch-ns-'+fault.replace(' ','-'))
+                    started=[]
+                    def start(cmd,**kwargs):
+                        started.append(cmd[7])
+                        return types.SimpleNamespace(pid=123,returncode=0)
+                    def verify(raw,obs,exp,**kwargs):
+                        role=obs['role']
+                        path=root/('capture-'+role)/'QUALIFIED_SNAPSHOT.json'
+                        state='new' if fault=='between phases' and role=='after' else 'fixed'
+                        snap=pair.jsonbytes(dict(pagination_complete=True,native_transports=[1,2],
+                            fixture_state=state,evidence_sha256='invalid' if fault=='native' else pair.inv.digest(state)))
+                        path.parent.mkdir()
+                        if fault!='missing': path.write_bytes(snap)
+                        return {'snapshot':dict(path=str(path),bytes=len(snap),sha256='0'*64 if fault=='hash' else pair.sha(snap))}
+                    report=pair.jsonbytes({'record':{'entry_custody':{'pid_ns':[1,2]}}})
+                    with patch.object(pair.subprocess,'Popen',side_effect=start), \
+                         patch.object(pair,'capture_publisher',return_value=(report,b'')), \
+                         patch.object(pair,'verify',side_effect=verify), \
+                         patch.object(pair.inv,'native_identity',side_effect=lambda snap:snap['fixture_state']), \
+                         patch.object(pair.ns,'boundary',return_value=(1,3) if fault=='namespace' else (1,2)):
+                        if fault=='success':
+                            run(root,approved)
+                            self.assertEqual(started,['before','after'])
+                            self.assertFalse(list(root.glob('refusal-*.json')))
+                            self.assertTrue((root/'after-observation.json').is_file())
+                        else:
+                            with self.assertRaises((OSError,ValueError,RuntimeError)):
+                                run(root,approved)
+                            refused='after' if fault=='between phases' else 'before'
+                            self.assertEqual(started,['before','after'] if refused=='after' else ['before'])
+                            evidence=json.loads((root/('refusal-'+refused+'.json')).read_bytes())
+                            self.assertIs(evidence['admission'],False)
+                            self.assertTrue(evidence['refusal'])
+                            self.assertFalse((root/(refused+'-full.json')).exists())
+                            self.assertFalse((root/(refused+'-observation.json')).exists())
+                            if refused=='after': self.assertTrue((root/'before-full.json').is_file())
+
+    def test_accept_refreshes_timeout_after_worker_liveness_probe(self):
+        for probe_end,expected in ((.991,.009),(1.0,None),(1.01,None)):
+            with self.subTest(probe_end=probe_end):
+                now=.95
+                delays=[]
+                def alive():
+                    nonlocal now
+                    now=probe_end
+                stream=unittest.mock.Mock()
+                listener=unittest.mock.Mock()
+                listener.settimeout.side_effect=delays.append
+                listener.accept.return_value=(stream,None)
+                with patch.object(peer.time,'monotonic',side_effect=lambda:now), \
+                     patch.object(peer,'check_peer',return_value=21):
+                    if expected is None:
+                        with self.assertRaisesRegex(ValueError,'relay accept deadline'):
+                            peer.accept_one(listener,'omnigenis-ns-offline-1-2.service',1.0,alive=alive)
+                        listener.accept.assert_not_called()
+                        self.assertEqual(delays,[])
+                    else:
+                        self.assertEqual(peer.accept_one(listener,'omnigenis-ns-offline-1-2.service',1.0,
+                                                         alive=alive),(stream,21))
+                        self.assertEqual(len(delays),1)
+                        self.assertAlmostEqual(delays[0],expected)
+
+    def test_broker_command_preserves_refusal_and_releases_all_owners(self):
+        for primary,fail in ((KeyboardInterrupt(),{'kill','reap','stdout','stderr','pin'}),
+                             (ValueError('bounded read refused'),{'reap'}),
+                             (None,{'stdout','stderr'}),(None,set())):
+            with self.subTest(primary=type(primary).__name__,fail=sorted(fail)):
+                events=[]
+                errors={name:OSError(5,name) for name in fail}
+                if 'reap' in fail: errors['reap']=subprocess.TimeoutExpired(['gh'],.5)
+                def action(name):
+                    events.append(name)
+                    if name in errors: raise errors[name]
+                def wait(*,timeout):
+                    self.assertEqual(timeout,.5)
+                    action('reap')
+                def bounded(*args):
+                    if primary is not None: raise primary
+                    return '{}'
+                proc=types.SimpleNamespace(poll=lambda:None if primary is not None else 0,
+                    kill=lambda:action('kill'),wait=wait,stdout=types.SimpleNamespace(close=lambda:action('stdout')),
+                    stderr=types.SimpleNamespace(close=lambda:action('stderr')))
+                with patch.object(read_broker.tr,'get_pin',return_value=29), \
+                     patch.object(read_broker.subprocess,'Popen',return_value=proc), \
+                     patch.object(read_broker.tr,'bounded',side_effect=bounded), \
+                     patch.object(read_broker.os,'close',side_effect=lambda fd:action('pin')):
+                    def invoke():
+                        return read_broker.invoke_gh([str(read_broker.tr.GH),'api'],cwd=None,env=None,
+                                                     timeout=4,check=lambda:None)
+                    if primary is not None or fail:
+                        with self.assertRaises(BaseException) as stopped: invoke()
+                        self.assertIs(stopped.exception,primary if primary is not None else errors['stdout'])
+                        self.assertEqual(len(getattr(stopped.exception,'__notes__',[])),
+                                         len(fail) if primary is not None else len(fail)-1)
+                    else:
+                        self.assertEqual(invoke(),'{}')
+                self.assertEqual(events,(['kill'] if primary is not None else [])+['reap','stdout','stderr','pin'])
+
+    def test_postgrant_relay_preserves_original_deadline_at_broker_command(self):
+        import stage2_postgrant_relay_v2 as relay_module
+        args=['/repos/drhudsonandrade/OmniGenis/pulls/208','--method','GET']
+        reply='{"id":208}'
+        for arrival in (101.25,104.0):
+            with self.subTest(arrival=arrival), supervisor.ExitStack() as stack:
+                client,server=socket.socketpair()
+                pin,peer_pin=socket.socketpair()
+                for sock in (client,server,pin,peer_pin): stack.enter_context(sock)
+                now=100.0
+                commands=[]
+                def grant(label):
+                    nonlocal now
+                    self.assertEqual(label,'helper')
+                    now=100.75
+                def connect(*,cutoff,check):
+                    nonlocal now
+                    self.assertEqual(cutoff,104.0)
+                    now=101.0
+                    return client
+                relay=relay_module.PostGrantRelay(connect,gh=read_broker.tr.GH,admit=grant,
+                                                  check=lambda:None,deadline=120)
+                relay.shared_deadline=True
+                stack.callback(relay.close)
+                original_recv=channel._recv
+                def receive(sock,seq,bound,deadline,check):
+                    nonlocal now
+                    if sock is client:
+                        now=arrival
+                        # The complete request is already on the local stream.
+                        wire=server.recv(4096,socket.MSG_PEEK)
+                        frame_seq,size=channel.HEADER.unpack(wire[:channel.HEADER.size])
+                        self.assertEqual((frame_seq,size),(1,len(wire)-channel.HEADER.size))
+                        self.assertEqual(json.loads(wire[channel.HEADER.size:]).get('deadline_monotonic_s'),104.0)
+                        client.shutdown(socket.SHUT_WR)
+                        def invoke(argv,*,cwd,timeout,env,check,deadline):
+                            nonlocal now
+                            self.assertEqual(argv,[str(read_broker.tr.GH),'api',*args])
+                            self.assertAlmostEqual(timeout,104-arrival)
+                            now+=.25  # Preemption after parsing and before command entry.
+                            return read_broker.invoke_gh(argv,cwd=cwd,timeout=timeout,env=env,
+                                                         check=check,deadline=deadline)
+                        rows=read_broker.phase(server,pin,end=120,invoke=invoke,shared_deadline=True)
+                        self.assertEqual(len(rows),1)
+                    return original_recv(sock,seq,bound,deadline,check)
+                def bounded(proc,cutoff,limit,check):
+                    commands.append(cutoff)
+                    check()
+                    return reply
+                proc=unittest.mock.Mock()
+                proc.poll.return_value=0
+                stack.enter_context(patch.object(channel.time,'monotonic',side_effect=lambda:now))
+                stack.enter_context(patch.object(channel,'_recv',side_effect=receive))
+                stack.enter_context(patch.object(read_broker.tr,'get_pin',side_effect=lambda:os.dup(pin.fileno())))
+                stack.enter_context(patch.object(read_broker.tr,'bounded',side_effect=bounded))
+                stack.enter_context(patch.object(read_broker.subprocess,'Popen',return_value=proc))
+                if arrival==104:
+                    with self.assertRaisesRegex(ValueError,'client deadline'):
+                        relay([str(read_broker.tr.GH),'api',*args],cwd=None,timeout=4,env={})
+                    self.assertEqual(commands,[])
+                else:
+                    self.assertEqual(relay([str(read_broker.tr.GH),'api',*args],cwd=None,timeout=4,env={}),reply)
+                    self.assertEqual(commands,[104.0])
+        from stage2_relay_contract import dispatch
+        base=dict(api_args=args,timeout_s=4)
+        for extra in ({},{'deadline_monotonic_s':True},{'deadline_monotonic_s':100.0},
+                      {'deadline_monotonic_s':105.0},{'deadline_monotonic_s':float('nan')}):
+            with self.subTest(invalid_cutoff=extra), patch.object(channel.time,'monotonic',return_value=100.0):
+                invoke=unittest.mock.Mock()
+                with self.assertRaises(ValueError):
+                    dispatch(json.dumps(dict(base,**extra)).encode(),projection=read_broker.m,
+                             restrict=read_broker.restricted_gh,invoke=invoke,remaining=lambda:10,shared_deadline=True)
+                invoke.assert_not_called()
+
 class LedgerProof(unittest.TestCase):
     @contextmanager
     def paired_ledger(self):
@@ -1777,6 +2076,7 @@ class LedgerProof(unittest.TestCase):
                 refs=[store(cap/('NATIVE_%03d.json'%j),d1) for j in (1,2)]
                 snap=store(cap/'QUALIFIED_SNAPSHOT.json',dict(evidence_sha256=verifier.m.digest({'test':1}),
                     pagination_complete=True,native_transports=refs,raw_transport_sha256=[verifier.sha(raw_a)]*2))
+                snap['path']=f'/run/ogn-stage2-output/pair-scratch-ns-1-2/capture-{role}/QUALIFIED_SNAPSHOT.json'
                 entry,deadline=boot+1,boot+pair.WALL
                 full=store(root/(role+'-full.json'),dict(role=role,tx=run,boot=boot,entry=entry,deadline=deadline,
                     snapshot=snap,record=dict(entry_ns=entry,deadline_ns=deadline,custody_confirmation=dict(no_debt=True))))
@@ -1787,6 +2087,47 @@ class LedgerProof(unittest.TestCase):
                 broker['broker_phases'].append(dict(role=role,requests=[row.copy(),row.copy()]))
             def check(x):return verifier.verify(root,x,run_id=run,worker_unit=unit)
             yield root,broker,store,check,raw_b
+
+    def test_verifier_checks_lock_identity_shape_in_each_phase(self):
+        with self.paired_ledger() as (root,broker,store,check,_):
+            paths=[root/(role+'-observation.json') for role in ('before','after')]
+            originals=[json.loads(p.read_bytes()) for p in paths]
+            self.assertEqual(check(broker)[0],[2,2])
+            for indexes in ((0,),(1,),(0,1)):
+                for lock in (None,[],[3],[3,4,5],[True,4],[3,'4'],[-1,4],{}):
+                    with self.subTest(indexes=indexes,lock=lock):
+                        for i,path in enumerate(paths):
+                            obs=originals[i].copy()
+                            if i in indexes:
+                                obs['lock']=lock
+                            store(path,obs)
+                        with self.assertRaisesRegex(ValueError,'invalid lock identity'):
+                            check(broker)
+            store(paths[0],originals[0])
+            store(paths[1],dict(originals[1],lock=[3,5]))
+            with self.assertRaisesRegex(ValueError,'broken pairing'):
+                check(broker)
+
+    def test_verifier_binds_snapshot_path_to_source_unit_and_phase(self):
+        with self.paired_ledger() as (root,broker,store,check,_):
+            self.assertEqual(check(broker)[0],[2,2])
+            for role,other in (('before','after'),('after','before')):
+                full=root/(role+'-full.json')
+                observation=root/(role+'-observation.json')
+                report=json.loads(full.read_bytes())
+                obs=json.loads(observation.read_bytes())
+                path=report['snapshot']['path']
+                for wrong in (None,path.replace('capture-'+role,'capture-'+other),
+                              path.replace('ns-1-2','ns-1-3'),path.replace('QUALIFIED_', ''),
+                              str(root/('capture-'+role)/'QUALIFIED_SNAPSHOT.json')):
+                    with self.subTest(role=role,path=wrong):
+                        snapshot=dict(report['snapshot'],path=wrong)
+                        digest=store(full,dict(report,snapshot=snapshot))['sha256']
+                        store(observation,dict(obs,sha256=digest))
+                        with self.assertRaisesRegex(ValueError,'snapshot receipt path'):
+                            check(broker)
+                store(full,report)
+                store(observation,obs)
 
     def test_source_identity_requires_five_matching_canonical_digests(self):
         with self.paired_ledger() as (root,broker,store,check,_):
@@ -1965,10 +2306,14 @@ class SecondPhaseWait(unittest.TestCase):
 
     def test_unavailable_peer_wait_is_bounded(self):
         slices=[]; checks=[]
-        listener=types.SimpleNamespace(settimeout=slices.append)
-        def empty(): raise socket.timeout()
-        listener.accept=empty
-        with patch.object(peer.time,'monotonic',side_effect=[0.0,.02,.08,.1]):
+        now=0.0
+        resumes=iter((.02,.08,.1))
+        def empty():
+            nonlocal now
+            now=next(resumes)
+            raise socket.timeout()
+        listener=types.SimpleNamespace(settimeout=slices.append,accept=empty)
+        with patch.object(peer.time,'monotonic',side_effect=lambda:now):
             with self.assertRaisesRegex(ValueError,'accept deadline'):
                 peer.accept_one(listener,'omnigenis-ns-offline-1-2.service',.1,alive=lambda:checks.append(1))
         self.assertEqual(len(checks),3)

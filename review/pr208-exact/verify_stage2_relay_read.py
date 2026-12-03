@@ -29,6 +29,8 @@ def verify(root,broker,*,run_id,worker_unit):
     need(HEX.fullmatch(run_id) is not None and re.fullmatch(r'omnigenis-ns-offline-[0-9]+-[0-9]+\.service',worker_unit) is not None
          and broker.get('run_id')==run_id and broker.get('worker_unit')==worker_unit,'broker run identity differs')
     need(not list(root.glob('refusal*.json')) and broker.get('admission') is False,'refused or not read-only')
+    unit_suffix=worker_unit.removeprefix('omnigenis-ns-offline-').removesuffix('.service')
+    producer_root=Path('/run/ogn-stage2-output')/('pair-scratch-ns-'+unit_suffix)
     phases=broker['broker_phases']
     need([p['role'] for p in phases]==['before','after'],'relay phases differ')
     snapshots=[]; old=None; counts=[]
@@ -53,11 +55,17 @@ def verify(root,broker,*,run_id,worker_unit):
         need(isinstance(inputs,dict) and inputs.keys()==SOURCE_KEYS
              and all(isinstance(value,str) and HEX.fullmatch(value) for value in inputs.values()),
              'invalid source identity')
+        lock=o.get('lock')
+        need(isinstance(lock,list) and len(lock)==2 and all(type(n) is int and n>=0 for n in lock),
+             'invalid lock identity')
         if old:
             need(all(old[k]==o[k] for k in ('tx','lock','inputs')) and old['returned']<o['started'],'broken pairing')
         old=o
         capture=root/('capture-'+role)
-        snapraw=(capture/'QUALIFIED_SNAPSHOT.json').read_bytes()
+        snapshot_name='QUALIFIED_SNAPSHOT.json'
+        expected_path=producer_root/('capture-'+role)/snapshot_name
+        need(d['snapshot'].get('path')==str(expected_path),'invalid snapshot receipt path')
+        snapraw=(capture/snapshot_name).read_bytes()
         need(d['snapshot']['sha256']==sha(snapraw) and d['snapshot']['bytes']==len(snapraw),'snapshot not bound')
         snap=json.loads(snapraw)
         need(snap['pagination_complete'] is True and m.digest(m.native_identity(snap))==snap['evidence_sha256'],'invalid native snapshot')

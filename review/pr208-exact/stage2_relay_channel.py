@@ -62,13 +62,16 @@ class Channel:
         return self.seq
 
 class Client(Channel):
-    def query(self,args,duration,*,check,admit,deadline):
+    def query(self,args,duration,*,check,admit,deadline,shared_deadline=False):
         try:
             check()
             admit("helper")
             check()
             seq=self._next()
-            data=json.dumps(dict(api_args=args,timeout_s=duration),allow_nan=False,separators=(",",":")).encode()
+            request=dict(api_args=args,timeout_s=duration)
+            if shared_deadline:
+                request['deadline_monotonic_s']=deadline
+            data=json.dumps(request,allow_nan=False,separators=(",",":")).encode()
             _send(self.s,seq,data,MAX_REQUEST,deadline,check)
             return _recv(self.s,seq,MAX_RESPONSE,deadline,check).decode("utf-8")
         except BaseException:
@@ -76,13 +79,14 @@ class Client(Channel):
             raise
 
 class Server(Channel):
-    def handle_one(self,dispatch,*,check,deadline):
+    def handle_one(self,dispatch,*,check,deadline,response_deadline=None):
         try:
             seq=self._next()
             data=_recv(self.s,seq,MAX_REQUEST,deadline,check)
             check()
             out=dispatch(data)
             check()
+            if response_deadline is not None: deadline=min(deadline,response_deadline())
             _send(self.s,seq,out.encode("utf-8"),MAX_RESPONSE,deadline,check)
         except BaseException:
             self.close()

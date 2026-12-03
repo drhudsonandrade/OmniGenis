@@ -1,5 +1,6 @@
 """Qualification-only bound GitHub reader. No write transport."""
 import hashlib,json,os,re,select,socket,subprocess,sys,time
+from contextlib import ExitStack
 from pathlib import Path
 here=Path(__file__).resolve().parent
 sys.path[:0]=[str(here),str(here.parent/'source')]
@@ -19,21 +20,32 @@ def scoped(scope):
     path=Path('/sys/fs/cgroup/system.slice')/scope
     require(os.statvfs(path).f_flag & os.ST_RDONLY,'broker cgroup mount is writable')
 
-def invoke_gh(argv,*,cwd,timeout,env,check):
+def invoke_gh(argv,*,cwd,timeout,env,check,deadline=None):
     require(cwd is None and env is None and argv[:2]==[str(tr.GH),'api'],'invalid broker invocation')
     end=time.monotonic()+timeout
-    fd=tr.get_pin()
-    try:
+    if deadline is not None: end=min(end,deadline)
+    with ExitStack() as owners:
+        def own(label,action,*args,**kwargs):
+            def finish(_kind,primary,_traceback):
+                try: action(*args,**kwargs)
+                except BaseException as cleanup:
+                    if primary is None: raise
+                    primary.add_note('broker '+label+' failed: '+type(cleanup).__name__)
+            owners.push(finish)
+        fd=tr.get_pin()
+        own('executable pin close',os.close,fd)
         check()
         require(time.monotonic()<end,'broker command deadline')
         p=subprocess.Popen(argv,executable=f'/proc/self/fd/{fd}',pass_fds=(fd,),env=ENV,
                            stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
-        try: return tr.bounded(p,end,m.MAX_JSON,check)
-        finally:
+        own('stderr close',p.stderr.close)
+        own('stdout close',p.stdout.close)
+        def retire():
             if p.poll() is None:
-                p.kill();p.wait(timeout=.5)
-            p.stdout.close();p.stderr.close()
-    finally: os.close(fd)
+                p.kill()
+        own('reap',p.wait,timeout=.5)
+        own('kill',retire)
+        return tr.bounded(p,end,m.MAX_JSON,check)
 
 def ledger_entry(argv,result):
     j=json.loads(result)
@@ -41,14 +53,21 @@ def ledger_entry(argv,result):
     return dict(argv_sha256=m.digest(argv[2:]),response_sha256=m.digest(j),
                 raw_sha256=hashlib.sha256(result.encode()).hexdigest())
 
-def phase(stream,pin,*,end,invoke=invoke_gh):
+def phase(stream,pin,*,end,invoke=invoke_gh,shared_deadline=False):
     server=Server(stream); rows=[]
-    def check(): guard_alive(pin,end)
-    def run(argv,*,cwd,timeout,env):
-        result=invoke(argv,cwd=cwd,timeout=timeout,env=env,check=check)
+    request_end=end
+    def check(): guard_alive(pin,request_end)
+    def run(argv,*,cwd,timeout,env,deadline=None):
+        nonlocal request_end
+        if shared_deadline:
+            request_end=min(end,deadline)
+            result=invoke(argv,cwd=cwd,timeout=timeout,env=env,check=check,deadline=request_end)
+        else:
+            result=invoke(argv,cwd=cwd,timeout=timeout,env=env,check=check)
         rows.append(ledger_entry(argv,result))
         return result
     while True:
+        request_end=end
         remaining=end-time.monotonic()
         require(remaining>0,'live relay phase elapsed')
         rr,_,_=select.select([stream],[],[],min(remaining,.020))
@@ -58,7 +77,8 @@ def phase(stream,pin,*,end,invoke=invoke_gh):
             break
         require(len(rows)<MAX_SEQ,'too many phase requests')
         server.handle_one(lambda raw:dispatch(raw,projection=m,restrict=restricted_gh,invoke=run,
-                         remaining=lambda:min(120,max(0,end-time.monotonic()))),check=check,deadline=end)
+                         remaining=lambda:min(120,max(0,end-time.monotonic())),shared_deadline=shared_deadline),
+                         check=check,deadline=end,response_deadline=lambda:request_end)
     require(rows,'live relay received no requests')
     return rows
 
@@ -83,7 +103,7 @@ def serve(listener,worker,scope,run_id):
         else:
             stream,pin=accept_one(listener,worker,min(end,time.monotonic()+8),alive=lambda:expect_worker(worker))
         try:
-            with stream: rows=phase(stream,pin,end=min(end,time.monotonic()+120))
+            with stream: rows=phase(stream,pin,end=min(end,time.monotonic()+120),shared_deadline=True)
             phases.append(dict(role=role,requests=rows))
         finally: os.close(pin)
     ledger=Path('/run/ogn-stage2-ledger')/('broker-'+worker+'.json')

@@ -662,13 +662,15 @@ class Measurement:
         return first
 
 
-def _close_tree(tree):
+def _close_tree(tree, *, rollback_account=None):
     first_error=None
     for pid in tuple(tree):
         fd,_=tree.pop(pid)
         try:
             os.close(fd)
         except BaseException as error:
+            if rollback_account is not None:
+                _note_pin_cleanup_error(rollback_account,pid,error)
             if first_error is None:
                 first_error=error
     if first_error is not None:
@@ -811,7 +813,7 @@ class Accounting:
                     _close_tree(self.previous)
                 except BaseException as original:
                     try:
-                        _close_tree(current)
+                        _close_tree(current,rollback_account=self)
                     except BaseException as cleanup:
                         raise original from cleanup
                     raise
@@ -1651,15 +1653,18 @@ def _acknowledge_grant(sock, n, stamp, *, done, policy, record, split_grant=None
 def _prove_closing_exit(a,child):
     cutoff=min(a.active_scan['start_ns']+a.cfg['max_scan_ns'],
                a.last_start+a.cfg['max_gap_ns'],a.deadline-a.cfg['reap_ns'])
+    now=a.check()
     while True:
-        remaining=cutoff-a.check()
+        remaining=cutoff-now
         require(remaining>=0,'closing observation expired')
         # Recheck cancellation and the cutoff between waits, including after preemption.
         wait_ns=min(remaining,MAX_PARENT_POLL_NS)
-        if child.handle in select.select([child.handle],[],[],wait_ns/1e9)[0]:
+        ready=select.select([child.handle],[],[],wait_ns/1e9)[0]
+        now=a.check()
+        if child.handle in ready:
             break
         require(wait_ns<remaining,'closing body not terminal within scan budget')
-    require(a.check()<=cutoff,'closing body not terminal within scan budget')
+    require(now<=cutoff,'closing body not terminal within scan budget')
     proof=child.pin.proof(a,a.check)
     terminal=os.waitid(os.P_PIDFD,child.handle,OBSERVE)
     require(proof['terminal'] and terminal is not None and terminal.si_pid==child.pid and
@@ -1667,6 +1672,14 @@ def _prove_closing_exit(a,child):
     checked=a.check()
     require(checked<=cutoff,'late closing terminal proof')
     return dict(pid=child.pid,start_ticks=child.pin.birth,checked_ns=checked,proof=proof)
+
+
+def _body_packet(sock,sequence):
+    kind,n,value=_receive(sock)
+    if kind=='error':
+        require(type(n) is int and n==sequence+1,'out-of-sequence error')
+        raise ValueError('body error: '+str(value)[:1200])
+    return kind,n,value
 
 
 def _monitor(a,child,sock,wake):
@@ -1677,7 +1690,7 @@ def _monitor(a,child,sock,wake):
         waiting=child.launch_state in ('awaiting hello','restricted')
         due=tick if waiting else a.next_tick
         until=min(due,a.deadline-cfg['reap_ns'],a.last_start+cfg['max_gap_ns'])
-        channels=[wake,child.handle]
+        channels=[child.handle] if done and child.wake_eof else [wake,child.handle]
         if not done: channels.append(sock)
         # Prepare the descriptors before sampling the remaining wait budget.
         wait_ns=min(MAX_PARENT_POLL_NS,max(0,until-clock()))
@@ -1717,7 +1730,17 @@ def _monitor(a,child,sock,wake):
             h['send_return_ns']=clock()
             child.launch_state='awaiting start receipt'
             cfg['memory'].close()
-        elif not waiting and now>=due and child.handle not in ready:
+        if child.launch_state=='awaiting start receipt' and sock in ready:
+            kind,n,value=_body_packet(sock,sequence)
+            h=r['headroom_attempt']
+            require(kind=='started' and type(n) is int and n==1 and type(value) is int and
+                    h['scan_end_ns']<=h['sent_ns']<=value<=transfer and value<=clock(),
+                    'invalid first real dispatch receipt')
+            h['child_dispatch_ns']=value
+            child.launch_state='released'
+            ready=set(ready)-{sock}
+            now=a.check()
+        if not waiting and now>=due and child.handle not in ready:
             a.closing_body_pid=child.pid if done and cfg.get('readonly_collector_group_recheck') is True else None
             try:
                 a.sample('periodic',child.pid,
@@ -1733,24 +1756,13 @@ def _monitor(a,child,sock,wake):
             finally:
                 a.closing_body_pid=None
         if sock in ready:
-            kind,n,value=_receive(sock)
-            if kind=='error':
-                require(type(n) is int and n==sequence+1,'out-of-sequence error')
-                raise ValueError('body error: '+str(value)[:1200])
+            kind,n,value=_body_packet(sock,sequence)
             if kind=='split-accepted':
                 require(child.launch_state=='released' and n==sequence,'misplaced split acceptance')
                 _confirm_split_grant(r,n,value,cfg['split_write'],a.check())
                 continue
             grants=r.get('split_write_grants')
             require(not grants or grants[-1]['accepted_ns'] is not None,'missing split acceptance')
-            if child.launch_state=='awaiting start receipt':
-                h=r['headroom_attempt']
-                require(kind=='started' and type(n) is int and n==1 and type(value) is int and
-                        h['scan_end_ns']<=h['sent_ns']<=value<=transfer and value<=clock(),
-                        'invalid first real dispatch receipt')
-                h['child_dispatch_ns']=value
-                child.launch_state='released'
-                continue
             require(type(n) is int and n==sequence+1, 'out-of-sequence supervision packet')
             require((sequence==0 and kind=='hello' and value is None and child.launch_state=='awaiting hello') or
                     (sequence>0 and kind in ('ask','done','validate-helper') and child.launch_state=='released'), 'invalid handoff state')

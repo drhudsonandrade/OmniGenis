@@ -1259,12 +1259,17 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
     proc, usage, code, trace = None, None, None, None
     initiating_error = None
     reaped, killed_at, last_disk = False, None, started
+    leader_may_be_reaped = False
     last_usage, members = started - 0.025, []
     cleanup_errors, trace_reaping_verified = [], False
+    retirement_cancellation = None
     cleanup_deadline = None
     remaining_group_member_ids, group_exit_verified = None, False
 
     def note_cleanup_failure(stage, error):
+        nonlocal retirement_cancellation
+        if retirement_cancellation is None and isinstance(error, (KeyboardInterrupt, SystemExit)):
+            retirement_cancellation = error
         cleanup_errors.append({
             "stage": stage, "exception_type": type(error).__name__,
             "diagnostic": error.code if isinstance(error, _Failure) else "native_execution_failed",
@@ -1300,7 +1305,11 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                 os.set_blocking(stream.fileno(), False)
                 selector.register(stream, selectors.EVENT_READ, (target, name, maximum))
             while True:
-                events = trace.drain() if trace is not None else 0
+                events = 0
+                if trace is not None:
+                    leader_may_be_reaped = True
+                    events = trace.drain()
+                    leader_may_be_reaped = trace.leader_exit is not None
                 pause = (0 if events else 0.001) if trace is not None else 0.025
                 for key, _ in selector.select(timeout=pause):
                     part = os.read(key.fileobj.fileno(), 65536)
@@ -1323,7 +1332,9 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                             proc.returncode = trace.leader_exit
                             receipt["exit_code"] = proc.returncode
                     else:
+                        leader_may_be_reaped = True
                         pid, wait_status, child_usage = os.wait4(proc.pid, os.WNOHANG)
+                        leader_may_be_reaped = bool(pid)
                         if pid:
                             reaped, just_reaped, usage = True, True, child_usage
                             proc.returncode = os.waitstatus_to_exitcode(wait_status)
@@ -1383,14 +1394,22 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
         if proc is not None:
             if cleanup_deadline is None:
                 cleanup_deadline = time.monotonic() + 5
-            try:
-                _signal_group(proc.pid, signal.SIGKILL)
-            except (OSError, _Failure) as cleanup_error:
-                note_cleanup_failure("signal_group", cleanup_error)
+            for attempt in range(2):
+                try:
+                    _signal_group(proc.pid, signal.SIGKILL)
+                except (KeyboardInterrupt, SystemExit) as cleanup_error:
+                    note_cleanup_failure("signal_group", cleanup_error)
+                    # A second attempt is safe while this unreaped direct child
+                    # still owns the group ID and the original cleanup budget lasts.
+                    if attempt == 0 and not leader_may_be_reaped and time.monotonic() < cleanup_deadline:
+                        continue
+                except (OSError, _Failure) as cleanup_error:
+                    note_cleanup_failure("signal_group", cleanup_error)
+                break
             if trace is not None:
                 try:
                     trace.kill_and_reap(cleanup_deadline)
-                except (OSError, _Failure) as cleanup_error:
+                except (OSError, _Failure, KeyboardInterrupt, SystemExit) as cleanup_error:
                     note_cleanup_failure("kill_and_reap", cleanup_error)
                 else:
                     trace_reaping_verified = trace.leader is not None
@@ -1408,7 +1427,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                             if wait_leader:
                                 note_cleanup_failure("leader_wait", cleanup_error)
                                 wait_leader = False
-                        except (OSError, _Failure) as cleanup_error:
+                        except (OSError, _Failure, KeyboardInterrupt, SystemExit) as cleanup_error:
                             note_cleanup_failure("group_child_wait", cleanup_error)
                             wait_children = wait_leader = False
                         else:
@@ -1420,7 +1439,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     if observe_group:
                         try:
                             _, _, remaining_group_member_ids = _group_usage(proc.pid)
-                        except (OSError, _Failure) as cleanup_error:
+                        except (OSError, _Failure, KeyboardInterrupt, SystemExit) as cleanup_error:
                             remaining_group_member_ids = None
                             note_cleanup_failure("group_observation", cleanup_error)
                             observe_group = False
@@ -1436,7 +1455,11 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                         if observe_group:
                             note_cleanup_failure("group_wait", _Failure("native_execution_failed"))
                         break
-                    time.sleep(0.01)
+                    try:
+                        time.sleep(0.01)
+                    except (KeyboardInterrupt, SystemExit) as cleanup_error:
+                        note_cleanup_failure("group_wait", cleanup_error)
+                        break
             if usage is not None:
                 receipt["final_maxrss_bytes"] = int(usage.ru_maxrss) * 1024
                 receipt["user_seconds"], receipt["system_seconds"] = usage.ru_utime, usage.ru_stime
@@ -1455,8 +1478,9 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
         escaping_error = sys.exc_info()[1] if active_error is not None else None
         finalization_error = None
         receipt["wall_seconds"] = round(time.monotonic() - started, 6)
-        cleanup_cancellation = (escaping_error if isinstance(escaping_error, (KeyboardInterrupt, SystemExit))
-                                else None)
+        cleanup_cancellation = retirement_cancellation
+        if cleanup_cancellation is None and isinstance(escaping_error, (KeyboardInterrupt, SystemExit)):
+            cleanup_cancellation = escaping_error
         if proc is not None:
             for stream, stage in ((proc.stdout, "stdout_close"), (proc.stderr, "stderr_close")):
                 try:

@@ -38,7 +38,10 @@ def accept_one(listener,unit,cut,*,alive=None):
     while True:
         remaining=cut-time.monotonic()
         require(remaining>0,'relay accept deadline')
-        if alive is not None: alive()
+        if alive is not None:
+            alive()
+            remaining=cut-time.monotonic()
+            require(remaining>0,'relay accept deadline')
         listener.settimeout(remaining if alive is None else min(remaining,.05))
         try:
             s,_=listener.accept()

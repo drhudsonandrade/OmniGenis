@@ -35,16 +35,18 @@ def connect_unix(path, *, expected_uid, listener_uid, cutoff, check):
         raise
 
 class PostGrantRelay:
-    def __init__(self, connector, *, gh, admit, check, deadline):
+    def __init__(self, connector, *, gh, admit, check, deadline,shared_deadline=False):
         self.connector=connector; self.gh=str(gh); self.admit=admit
         self.check=check; self.deadline=deadline; self.client=None; self.ended=False
+        self.shared_deadline=shared_deadline
     def __call__(self,argv,*,cwd,timeout,env):
+        started=time.monotonic()
         try:
             require(not self.ended and cwd is None and type(argv) is list and argv[:2]==[self.gh,'api'],
                     'invalid relay invocation')
             require(type(timeout) in (float,int) and 0<timeout<=60,'invalid read time')
             self.check()
-            cutoff=min(time.monotonic()+timeout,self.deadline)
+            cutoff=min(started+timeout,self.deadline)
             if time.monotonic()>=cutoff: raise TimeoutError('read budget')
             self.admit('helper')
             self.check()
@@ -57,7 +59,11 @@ class PostGrantRelay:
                     raise
             # The exact same operation obtained its helper grant above,
             # including before the first connection could be opened.
-            return self.client.query(argv[2:],timeout,check=self.check,admit=_already_granted,deadline=cutoff)
+            self.check()
+            remaining=cutoff-time.monotonic()
+            if remaining<=0: raise TimeoutError('read budget before relay request')
+            return self.client.query(argv[2:],min(timeout,remaining),check=self.check,admit=_already_granted,deadline=cutoff,
+                                     shared_deadline=self.shared_deadline)
         except BaseException:
             self.close()
             raise
