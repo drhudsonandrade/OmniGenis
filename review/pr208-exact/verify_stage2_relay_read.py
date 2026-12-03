@@ -3,6 +3,8 @@ import hashlib,json,re,sys
 from pathlib import Path
 import inventory_projection as m
 HEX=re.compile(r'[0-9a-f]{64}')
+READER_WALL_NS=120_000_000_000
+READER_CUTOFF_NS=122_000_000_000
 def need(ok,msg):
     if not ok: raise ValueError(msg)
 def sha(b): return hashlib.sha256(b).hexdigest()
@@ -36,8 +38,11 @@ def verify(root,broker,*,run_id,worker_unit):
         need(o['sha256']==sha(raw) and o['role']==d['role']==role and o['tx']==d['tx']==run_id and o.get('worker_unit')==worker_unit and
              type(o['exit']) is int and o['exit']==0 and o['waited'] is True and o['lease_held'] is True and d['record']['custody_confirmation']['no_debt'] is True,
              'invalid publisher evidence')
-        need(type(o.get('started')) is int and type(o.get('returned')) is int
-             and 0 <= o['started'] <= o['returned'], 'invalid observation interval')
+        started,returned=o.get('started'),o.get('returned')
+        boot,entry,deadline=d.get('boot'),d.get('entry'),d.get('deadline')
+        need(all(type(stamp) is int for stamp in (started,boot,entry,returned,deadline))
+             and 0 < started <= boot <= entry < returned < deadline <= started+READER_CUTOFF_NS
+             and deadline-boot==READER_WALL_NS, 'invalid observation interval')
         if old:
             need(all(old[k]==o[k] for k in ('tx','lock','inputs')) and old['returned']<o['started'],'broken pairing')
         old=o

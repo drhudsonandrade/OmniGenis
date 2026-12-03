@@ -154,13 +154,16 @@ class Measurement:
                 except BaseException as cleanup:
                     if primary is None:
                         raise
-                    errors = self.a.active_scan.setdefault('pin_cleanup_errors', [])
-                    if len(errors) < 8:
-                        errors.append(dict(pid=pid, error=type(cleanup).__name__, errno=getattr(cleanup,'errno',None)))
+                    self.note_pin_cleanup_error(pid,cleanup)
             self.stack.push(close_pin)
             self.known[pid] = pin, info
         self.parents.add(info[0])
         if info[2]: self.exited.add(pid)
+
+    def note_pin_cleanup_error(self, pid, err):
+        errors = self.a.active_scan.setdefault('pin_cleanup_errors', [])
+        if len(errors) < 8:
+            errors.append(dict(pid=pid, error=type(err).__name__, errno=getattr(err,'errno',None)))
 
     def note_read_failure(self, pid, err):
         self.obs.setdefault('first_read_failure',dict(pid=pid,stage=self.obs['stage'],
@@ -211,7 +214,10 @@ class Measurement:
             return fd, info
         except BaseException as exc:
             if not hasattr(exc,'refused_ns'): exc.refused_ns=clock()
-            os.close(fd); raise
+            try: os.close(fd)
+            except BaseException as cleanup:
+                self.note_pin_cleanup_error(pid,cleanup)
+            raise
 
     def rooted(self):
         tree = {}
@@ -1715,7 +1721,8 @@ def _monitor(a,child,sock,wake):
                 require(now<tick and a.next_tick==tick,'missed fixed restricted startup tick')
                 began=clock(); require(began<tick,'restricted grant expired')
                 _send(sock,['bootstrap',1,tick]); sent=clock()
-                require(sent<tick,'restricted bootstrap missed fixed tick')
+                # The child checks receipt before tick. The busy census also
+                # verifies its first chunk; send return is only a parent timestamp.
                 child.launch_state='restricted'
                 r['launch_grant']=dict(sequence=n,sample_sequence=sample['sequence'],stamp_ns=sample['end_ns'],
                                        scope='in-memory nonforking bootstrap only',pidfd=proof['ino'])

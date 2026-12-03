@@ -1,4 +1,5 @@
 import copy,hashlib,json,os,socket,sys,signal,subprocess,tempfile,time,types,unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 sys.path[:0]=[str(Path(__file__).resolve().parent)]
@@ -11,6 +12,30 @@ import supervisor_namespace_overlap_v2 as supervisor
 import verify_stage2_relay_read as verifier
 
 class Boundaries(unittest.TestCase):
+    def test_fresh_proc_close_failure_preserves_identity_refusal(self):
+        pid, pinned, fresh = 37, 51, 52
+        account = supervisor.Accounting(10,1000,8192,dict(interval_ns=100))
+        account.previous[pid] = (pinned,(1,32,False))
+        obs = {'stage':'rooted discovery','pid':pid}
+        account.active_scan = {'attempts':[obs]}
+        inodes = {pinned:types.SimpleNamespace(st_dev=3,st_ino=100),
+                  fresh:types.SimpleNamespace(st_dev=3,st_ino=101)}
+        with supervisor.ExitStack() as stack:
+            scan = supervisor.Measurement(account,1,lambda:None,stack)
+            scan.obs = obs
+            with patch.object(os,'open',return_value=fresh), patch.object(os,'fstat',side_effect=inodes.__getitem__), \
+                 patch.object(os,'close',side_effect=OSError(5,'close failed')) as close_fd, \
+                 patch.object(supervisor,'clock',return_value=47):
+                with self.assertRaises((ValueError,OSError)) as caught:
+                    scan.open_info(pid)
+            close_fd.assert_called_once_with(fresh)
+        refusal = account.latch(caught.exception).receipt
+        self.assertEqual(refusal['failure'],'ValueError: detected numeric PID reuse: 37')
+        self.assertEqual(refusal['failure_ns'],47)
+        self.assertIsNone(refusal['failure_errno'])
+        self.assertEqual(obs['identity_conflict'],dict(pid=pid,previous_inode=(3,100),observed_inode=(3,101)))
+        self.assertEqual(refusal['incomplete_scan']['pin_cleanup_errors'],[dict(pid=pid,error='OSError',errno=5)])
+
     def test_scan_pin_close_preserves_census_refusal(self):
         for census_error in (ValueError('census refused'), None):
             with self.subTest(census_error=census_error):
@@ -140,6 +165,51 @@ class Boundaries(unittest.TestCase):
                 self.assertIs(account.previous,previous)
                 self.assertCountEqual(closed,[121] if duplicate_failure else [11,12,121,122])
                 self.assertEqual(set(previous),{1,2} if duplicate_failure else set())
+
+    def test_bootstrap_return_after_tick_uses_first_child_chunk(self):
+        class CensusReached(Exception): pass
+        send = supervisor._send
+        for first_chunk in (99, 100):
+            parent, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            with self.subTest(first_chunk=first_chunk), parent, peer:
+                tick, now = 100, [80]
+                memory = bytearray(16)
+                cfg = dict(tick=tick, interval_ns=50, max_scan_ns=10, max_gap_ns=100,
+                           reap_ns=10, memory=memory)
+                child = types.SimpleNamespace(pid=2, handle=object(), launch_state='awaiting hello',
+                                              launch_witness=lambda:{'ino':20})
+                account = types.SimpleNamespace(cfg=cfg, receipt={}, deadline=1000, last_start=60,
+                                                next_tick=tick, check=lambda:now[0])
+                def sample(label, *args, **kwargs):
+                    if label=='body-start':
+                        return dict(sequence=2, end_ns=75)
+                    self.assertEqual(label,'busy-admission')
+                    return supervisor.Accounting.sample(account,label,*args,**kwargs)
+                account.sample = sample
+                def combined(*args, **kwargs):
+                    raise CensusReached
+                account.combined = combined
+                def queue_bootstrap(sock, packet):
+                    send(sock, packet)
+                    self.assertEqual(supervisor._receive(peer), ['bootstrap',1,tick])
+                    now[0] = first_chunk
+                    supervisor._busy_chunk(memory)
+                    now[0] = 110
+                send(peer, ['hello',1,None])
+                with patch.object(supervisor.select,'select',side_effect=[([parent],[],[]),([],[],[])]), \
+                     patch.object(supervisor.signal,'pidfd_send_signal'), \
+                     patch.object(supervisor,'_live_gate',side_effect=lambda *args:now[0]), \
+                     patch.object(supervisor,'clock',side_effect=lambda:now[0]), \
+                     patch.object(supervisor,'_send',side_effect=queue_bootstrap):
+                    if first_chunk < tick:
+                        with self.assertRaises(CensusReached):
+                            supervisor._monitor(account,child,parent,object())
+                    else:
+                        with self.assertRaisesRegex(ValueError,'body not busy before scheduled tick'):
+                            supervisor._monitor(account,child,parent,object())
+                h = account.receipt['headroom_attempt']
+                self.assertEqual((h['bootstrap_begin_ns'],h['first_chunk_ns'],h['bootstrap_sent_ns']),
+                                 (80,first_chunk,110))
 
     def test_busy_dispatch_uses_child_timestamp_across_late_send_return(self):
         # Scan ends at 120, grant begins at 122, and the parent resumes at 160.
@@ -482,11 +552,13 @@ class Boundaries(unittest.TestCase):
             send.assert_called_once_with(None,['grant',3,100])
 
     def test_rejects_other_run_even_before_reading_any_snapshot(self):
+        unit = 'omnigenis-ns-offline-1-2.service'
         with tempfile.TemporaryDirectory() as d:
             with self.assertRaisesRegex(ValueError,'run identity'):
-                verifier.verify(Path(d),{'run_id':'b'*64},run_id='a'*64,worker_unit='omnigenis-ns-offline-1-2.service')
+                verifier.verify(Path(d), {'run_id':'b'*64, 'worker_unit':unit}, run_id='a'*64, worker_unit=unit)
 class LedgerProof(unittest.TestCase):
-    def test_nonce_boolean_and_exact_original_bytes(self):
+    @contextmanager
+    def paired_ledger(self):
         run='a'*64; unit='omnigenis-ns-offline-1-2.service'
         with tempfile.TemporaryDirectory() as d, patch.object(verifier.m,'native_identity',return_value={'test':1}):
             root=Path(d); broker=dict(run_id=run,worker_unit=unit,admission=False,broker_phases=[])
@@ -497,18 +569,25 @@ class LedgerProof(unittest.TestCase):
             raw_a=b'{"id": 208}'; raw_b=b'{"id":208}'
             self.assertEqual(json.loads(raw_a),json.loads(raw_b))
             for i,role in enumerate(('before','after'),1):
+                started=300_000_000_000*i
+                boot=started+1
                 cap=root/('capture-'+role);cap.mkdir()
                 d1=dict(endpoint=endpoint,method='GET',query=None,pagination=None,response=json.loads(raw_a),public_write=False)
                 refs=[store(cap/('NATIVE_%03d.json'%j),d1) for j in (1,2)]
                 snap=store(cap/'QUALIFIED_SNAPSHOT.json',dict(evidence_sha256=verifier.m.digest({'test':1}),
                     pagination_complete=True,native_transports=refs,raw_transport_sha256=[verifier.sha(raw_a)]*2))
-                full=store(root/(role+'-full.json'),dict(role=role,tx=run,snapshot=snap,record=dict(custody_confirmation=dict(no_debt=True))))
+                full=store(root/(role+'-full.json'),dict(role=role,tx=run,boot=boot,entry=boot+1,deadline=boot+pair.WALL,
+                    snapshot=snap,record=dict(custody_confirmation=dict(no_debt=True))))
                 store(root/(role+'-observation.json'),dict(role=role,tx=run,worker_unit=unit,lock=[3,4],inputs={'pin':'test'},
-                    started=10*i,returned=10*i+5,sha256=full['sha256'],exit=0,waited=True,lease_held=True))
+                    started=started,returned=started+5,sha256=full['sha256'],exit=0,waited=True,lease_held=True))
                 row=dict(argv_sha256=verifier.m.digest([endpoint,'--method','GET']),response_sha256=verifier.m.digest(json.loads(raw_a)),
                          raw_sha256=verifier.sha(raw_a))
                 broker['broker_phases'].append(dict(role=role,requests=[row.copy(),row.copy()]))
             def check(x):return verifier.verify(root,x,run_id=run,worker_unit=unit)
+            yield root,broker,store,check,raw_b
+
+    def test_nonce_boolean_and_exact_original_bytes(self):
+        with self.paired_ledger() as (root,broker,store,check,raw_b):
             self.assertEqual(check(broker)[0],[2,2])
             for role in ('before','after'):
                 path=root/(role+'-observation.json')
@@ -527,6 +606,40 @@ class LedgerProof(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'run identity'):check(fake)
             p=root/'after-observation.json'; v=json.loads(p.read_bytes());v['waited']=1; store(p,v)
             with self.assertRaisesRegex(ValueError,'publisher evidence'):check(broker)
+
+    def test_publisher_clock_matches_each_observation(self):
+        with self.paired_ledger() as (root,broker,store,check,_):
+            for role in ('before','after'):
+                report_path=root/(role+'-full.json')
+                observation_path=root/(role+'-observation.json')
+                report=json.loads(report_path.read_bytes())
+                observation=json.loads(observation_path.read_bytes())
+                start=observation['started']
+                cutoff=start+122_000_000_000
+                def replay(changed_report,changed_observation):
+                    ref=store(report_path,dict(report,**changed_report))
+                    store(observation_path,dict(observation,sha256=ref['sha256'],**changed_observation))
+                    return check(broker)
+                for boot in (start,cutoff-pair.WALL):
+                    with self.subTest(role=role,valid_boot=boot):
+                        self.assertEqual(replay(dict(boot=boot,entry=boot,deadline=boot+pair.WALL),
+                                                dict(returned=boot+1))[0],[2,2])
+                for reason,inner,outer in (
+                    ('zero start',{},dict(started=0)),
+                    ('boot before start',dict(boot=start-1,deadline=start-1+pair.WALL),{}),
+                    ('entry before boot',dict(entry=start),{}),
+                    ('entry at return',dict(entry=observation['returned']),{}),
+                    ('return at deadline',{},dict(returned=report['deadline'])),
+                    ('wall duration',dict(deadline=report['deadline']-1),{}),
+                    ('beyond cutoff',dict(boot=cutoff+1-pair.WALL,entry=cutoff+1-pair.WALL,deadline=cutoff+1),
+                                     dict(returned=cutoff+2-pair.WALL)),
+                    ('noninteger boot',dict(boot=float(report['boot'])),{}),
+                    ('noninteger entry',dict(entry=float(report['entry'])),{}),
+                    ('noninteger deadline',dict(deadline=float(report['deadline'])),{}),
+                ):
+                    with self.subTest(role=role,reason=reason), self.assertRaisesRegex(ValueError,'observation interval'):
+                        replay(inner,outer)
+                replay({},{})
 class SecondPhaseWait(unittest.TestCase):
     def test_missing_worker_stops_before_accept(self):
         listener=types.SimpleNamespace(settimeout=lambda _ :self.fail('attempted accept'))
