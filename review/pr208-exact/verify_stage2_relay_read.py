@@ -2,10 +2,10 @@
 import hashlib,json,re,sys
 from pathlib import Path
 import inventory_projection as m
+from stage2_relay_contract import READER_CUTOFF_NS,paired_scratch_name
 HEX=re.compile(r'[0-9a-f]{64}')
 SOURCE_KEYS=frozenset(('reader','supervisor','config','base_replay','group_replay'))
 READER_WALL_NS=120_000_000_000
-READER_CUTOFF_NS=122_000_000_000
 def need(ok,msg):
     if not ok: raise ValueError(msg)
 def sha(b): return hashlib.sha256(b).hexdigest()
@@ -26,11 +26,10 @@ def api_args(row):
     return args
 
 def verify(root,broker,*,run_id,worker_unit):
-    need(HEX.fullmatch(run_id) is not None and re.fullmatch(r'omnigenis-ns-offline-[0-9]+-[0-9]+\.service',worker_unit) is not None
+    need(HEX.fullmatch(run_id) is not None
          and broker.get('run_id')==run_id and broker.get('worker_unit')==worker_unit,'broker run identity differs')
     need(not list(root.glob('refusal*.json')) and broker.get('admission') is False,'refused or not read-only')
-    unit_suffix=worker_unit.removeprefix('omnigenis-ns-offline-').removesuffix('.service')
-    producer_root=Path('/run/ogn-stage2-output')/('pair-scratch-ns-'+unit_suffix)
+    producer_root=Path('/run/ogn-stage2-output')/paired_scratch_name(worker_unit)
     phases=broker['broker_phases']
     need([p['role'] for p in phases]==['before','after'],'relay phases differ')
     snapshots=[]; old=None; counts=[]

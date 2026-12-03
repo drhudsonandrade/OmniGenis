@@ -1,14 +1,21 @@
 """Stage 2 relay protocol, offline qualification only; no socket or credentials."""
 import json
 import math
+import re
 import time
 
+READER_CUTOFF_NS = 122_000_000_000
 MAX_REQUEST = 16384
 MAX_RESPONSE = 16 * 1024 * 1024
 
 def require(ok, message):
     if not ok:
         raise ValueError(message)
+
+def paired_scratch_name(unit):
+    match=re.fullmatch(r'omnigenis-ns-offline-([0-9]+-[0-9]+)\.service',unit) if type(unit) is str else None
+    require(match is not None,'invalid paired worker unit')
+    return 'pair-scratch-ns-'+match.group(1)
 
 def _no_duplicates(items):
     result={}

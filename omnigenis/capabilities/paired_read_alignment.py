@@ -1065,48 +1065,77 @@ class _RuntimeTrace:
         except ProcessLookupError:
             pass
 
+    def _reap_ready(self, end):
+        # The bootstrap owns a fresh session/process group. Native setpgid/setsid
+        # and untraced clones are refused. A scoped wait also finds children
+        # whose creation events were lost when their parents received SIGKILL.
+        progress = group_empty = False
+        try:
+            waited, status, usage = os.wait4(-self.leader, os.WNOHANG | self._WALL)
+        except ChildProcessError:
+            group_empty = True
+        else:
+            if waited:
+                self._cleanup_status(waited, status, usage)
+                progress = True
+        for tid in tuple(self.tids):
+            if time.monotonic() >= end:
+                break
+            try:
+                waited, status, usage = os.wait4(tid, os.WNOHANG | self._WALL)
+            except ChildProcessError:
+                self.tids.discard(tid)
+                continue
+            if waited:
+                self._cleanup_status(waited, status, usage)
+                progress = True
+        return group_empty and not self.tids, progress
+
     def kill_and_reap(self, cleanup_deadline=None):
+        self.retirement_verified = False
         if self.leader is None:
             return
         end = time.monotonic() + 5 if cleanup_deadline is None else cleanup_deadline
         _require(type(end) in (int, float) and math.isfinite(end), "native_execution_failed")
-        for tid in tuple(self.tids):
-            try:
-                os.kill(tid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        group_empty = False
-        while True:
-            progress = False
-            # The bootstrap owns a fresh session/process group. Native
-            # setpgid/setsid and untraced clones are refused before execution.
-            # This wait also finds a child whose creation event was lost when
-            # its parent received SIGKILL. Never consume an unrelated child.
-            try:
-                waited, status, usage = os.wait4(-self.leader, os.WNOHANG | self._WALL)
-            except ChildProcessError:
-                group_empty = True
-            else:
-                group_empty = False
-                if waited:
-                    self._cleanup_status(waited, status, usage)
-                    progress = True
+        # An already-retired leader with no tracked children still gets one
+        # nonblocking group observation when entering with an expired budget.
+        confirm_empty_on_entry = not self.tids and self.leader_exit is not None and time.monotonic() >= end
+        cancellation = None
+        try:
             for tid in tuple(self.tids):
                 try:
-                    waited, status, usage = os.wait4(tid, os.WNOHANG | self._WALL)
-                except ChildProcessError:
-                    self.tids.discard(tid)
-                    continue
-                if waited:
-                    self._cleanup_status(waited, status, usage)
-                    progress = True
-            if group_empty and not self.tids:
-                return
-            if time.monotonic() >= end:
-                break
-            if not progress:
-                time.sleep(0.001)
-        raise _Failure("native_execution_failed")
+                    os.kill(tid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except (KeyboardInterrupt, SystemExit) as error:
+                    if cancellation is None:
+                        cancellation = error
+            first_observation = True
+            while first_observation or time.monotonic() <= end:
+                first_observation = False
+                try:
+                    empty, progress = self._reap_ready(end)
+                    remaining = end - time.monotonic()
+                    if empty:
+                        self.retirement_verified = self.leader_exit is not None and (remaining >= 0 or confirm_empty_on_entry)
+                        break
+                    if remaining <= 0:
+                        break
+                    if not progress:
+                        time.sleep(min(0.001, remaining))
+                except (KeyboardInterrupt, SystemExit) as error:
+                    if cancellation is None:
+                        cancellation = error
+                    if time.monotonic() >= end:
+                        break
+            _require(self.retirement_verified, "native_execution_failed")
+        except (OSError, _Failure) as cleanup_error:
+            if cancellation is None:
+                raise
+            cancellation.add_note("trace retirement not verified: " + type(cleanup_error).__name__)
+            raise cancellation from cleanup_error
+        if cancellation is not None:
+            raise cancellation
 
     def receipt(self):
         return {"method": "ptrace-syscall-image-binding-v1",
@@ -1411,15 +1440,22 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     trace.kill_and_reap(cleanup_deadline)
                 except (OSError, _Failure, KeyboardInterrupt, SystemExit) as cleanup_error:
                     note_cleanup_failure("kill_and_reap", cleanup_error)
+                    trace_reaping_verified = getattr(trace, "retirement_verified", False)
                 else:
-                    trace_reaping_verified = trace.leader is not None
+                    trace_reaping_verified = trace.leader is not None and trace.leader_exit is not None
                 usage = trace.leader_usage
                 proc.returncode = trace.leader_exit
                 reaped = proc.returncode is not None
                 receipt["exit_code"] = proc.returncode
             else:
                 wait_leader, wait_children, observe_group = not reaped, True, True
-                while True:
+                first_observation = True
+                while first_observation or time.monotonic() <= cleanup_deadline:
+                    # Normal shutdown can use all of its budget with the leader
+                    # reaped and one adopted child still awaiting its final wait.
+                    confirm_initial_group = first_observation and reaped
+                    first_observation = False
+                    wait_interrupted = False
                     if wait_children:
                         try:
                             waited, wait_status, child_usage = os.wait4(-proc.pid, os.WNOHANG)
@@ -1427,7 +1463,10 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                             if wait_leader:
                                 note_cleanup_failure("leader_wait", cleanup_error)
                                 wait_leader = False
-                        except (OSError, _Failure, KeyboardInterrupt, SystemExit) as cleanup_error:
+                        except (KeyboardInterrupt, SystemExit) as cleanup_error:
+                            note_cleanup_failure("group_child_wait", cleanup_error)
+                            wait_interrupted = True
+                        except (OSError, _Failure) as cleanup_error:
                             note_cleanup_failure("group_child_wait", cleanup_error)
                             wait_children = wait_leader = False
                         else:
@@ -1436,30 +1475,37 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                                 proc.returncode = os.waitstatus_to_exitcode(wait_status)
                                 receipt["exit_code"] = proc.returncode
                                 wait_leader = False
-                    if observe_group:
+                    confirm_initial_group = confirm_initial_group and not wait_interrupted
+                    if observe_group and (confirm_initial_group or time.monotonic() <= cleanup_deadline):
                         try:
                             _, _, remaining_group_member_ids = _group_usage(proc.pid)
-                        except (OSError, _Failure, KeyboardInterrupt, SystemExit) as cleanup_error:
+                        except (KeyboardInterrupt, SystemExit) as cleanup_error:
+                            remaining_group_member_ids = None
+                            note_cleanup_failure("group_observation", cleanup_error)
+                        except (OSError, _Failure) as cleanup_error:
                             remaining_group_member_ids = None
                             note_cleanup_failure("group_observation", cleanup_error)
                             observe_group = False
                         else:
-                            if not remaining_group_member_ids:
+                            if not remaining_group_member_ids and (
+                                    confirm_initial_group or time.monotonic() <= cleanup_deadline):
                                 group_exit_verified = True
                                 observe_group = False
-                    if not wait_leader and not observe_group:
+                    if not wait_leader and not observe_group and not wait_interrupted:
                         break
-                    if time.monotonic() >= cleanup_deadline:
-                        if wait_leader:
-                            note_cleanup_failure("leader_wait", _Failure("native_execution_failed"))
-                        if observe_group:
-                            note_cleanup_failure("group_wait", _Failure("native_execution_failed"))
+                    remaining = cleanup_deadline - time.monotonic()
+                    if remaining <= 0:
                         break
                     try:
-                        time.sleep(0.01)
+                        time.sleep(min(0.01, remaining))
                     except (KeyboardInterrupt, SystemExit) as cleanup_error:
                         note_cleanup_failure("group_wait", cleanup_error)
-                        break
+                        if time.monotonic() >= cleanup_deadline:
+                            break
+                if wait_leader:
+                    note_cleanup_failure("leader_wait", _Failure("native_execution_failed"))
+                if observe_group:
+                    note_cleanup_failure("group_wait", _Failure("native_execution_failed"))
             if usage is not None:
                 receipt["final_maxrss_bytes"] = int(usage.ru_maxrss) * 1024
                 receipt["user_seconds"], receipt["system_seconds"] = usage.ru_utime, usage.ru_stime

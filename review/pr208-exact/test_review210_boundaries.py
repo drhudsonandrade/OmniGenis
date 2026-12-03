@@ -1142,7 +1142,7 @@ class Boundaries(unittest.TestCase):
         for case in ('reset then EOF','empty packet without hangup','reset cap','normal handoff'):
             with self.subTest(case=case):
                 account=types.SimpleNamespace(receipt={'failure_ns':0,'body_wait4':{'returned_ns':0}},
-                    cfg={'grace_ns':1,'reap_ns':10,'lib':None},deadline=10,owner=1,check_previous=lambda _:None)
+                    cfg={'grace_ns':1,'reap_ns':10,'lib':None},deadline=10,owner=1,check_previous=lambda _,before=None:None)
                 child=supervisor.Custody(account)
                 child.pid=2
                 child.waited=child.set_here=child.wake_eof=True
@@ -1216,10 +1216,11 @@ class Boundaries(unittest.TestCase):
                 yield out,manifest,pair.sha(manifest_bytes),run
 
     def test_pair_checks_entries_from_the_approved_manifest_read(self):
-        with self.isolated_pair_observer() as (out,manifest,approved,run):
-            (manifest.parent/'path-scope.json').write_bytes(b'changed')
-            original_open=Path.open
-            for tag,pin,expected in (('outer','0'*64,'manifest drift'),('entry',approved,'pair source changed')):
+        original_open=Path.open
+        for tag in ('outer','entry'):
+            with self.isolated_pair_observer() as (out,manifest,approved,run):
+                (manifest.parent/'path-scope.json').write_bytes(b'changed')
+                pin,expected=('0'*64,'manifest drift') if tag=='outer' else (approved,'pair source changed')
                 opened=[]
                 def count_open(path,*args,**kwargs):
                     if path==manifest:
@@ -1227,7 +1228,7 @@ class Boundaries(unittest.TestCase):
                     return original_open(path,*args,**kwargs)
                 with self.subTest(tag=tag), patch.object(Path,'open',count_open):
                     with self.assertRaisesRegex(RuntimeError,expected):
-                        run(out/('pair-scratch-ns-'+tag),pin)
+                        run(out/'pair-scratch-ns-1-2',pin)
                     self.assertEqual(opened,[manifest])
 
     def test_exit_71_retains_checkpoint_and_stops_without_exposing_unexpected_stderr(self):
@@ -1240,9 +1241,9 @@ class Boundaries(unittest.TestCase):
                  ('unexpected',b'{"secret":"private diagnostic"}',None),
                  ('nonfinite',json.dumps(dict(detail,body_exit=float('nan'))).encode(),None),
                  ('oversized',encoded.ljust(65537,b' '),None))
-        with self.isolated_pair_observer() as (out,_,approved,run):
-            for tag,err,inner in samples:
-                root=out/('pair-scratch-ns-'+tag)
+        for tag,err,inner in samples:
+            with self.isolated_pair_observer() as (out,_,approved,run):
+                root=out/'pair-scratch-ns-1-2'
                 publisher=types.SimpleNamespace(pid=123,returncode=71)
                 with self.subTest(tag=tag), patch.object(pair.subprocess,'Popen',return_value=publisher) as start, \
                      patch.object(pair,'capture_publisher',return_value=(b'',err)):
@@ -1879,10 +1880,10 @@ class Boundaries(unittest.TestCase):
 
 
     def test_final_phase_refusals_checkpoint_before_success_files(self):
-        with self.isolated_pair_observer() as (out,_,approved,run):
-            for fault in ('missing','hash','namespace','native','between phases','success'):
+        for fault in ('missing','hash','namespace','native','between phases','success'):
+            with self.isolated_pair_observer() as (out,_,approved,run):
                 with self.subTest(fault=fault):
-                    root=out/('pair-scratch-ns-'+fault.replace(' ','-'))
+                    root=out/'pair-scratch-ns-1-2'
                     started=[]
                     def start(cmd,**kwargs):
                         started.append(cmd[7])
@@ -2053,6 +2054,282 @@ class Boundaries(unittest.TestCase):
                     dispatch(json.dumps(dict(base,**extra)).encode(),projection=read_broker.m,
                              restrict=read_broker.restricted_gh,invoke=invoke,remaining=lambda:10,shared_deadline=True)
                 invoke.assert_not_called()
+
+
+    def test_peer_pin_is_obtained_from_the_connected_socket(self):
+        import errno
+        option = getattr(socket, 'SO_PEERPIDFD', 77)
+        actual_group = Path('/proc/self/cgroup').read_text()
+        stream, other = socket.socketpair()
+        with stream, other, \
+             patch.object(peer, 'verify_unit', return_value=actual_group), \
+             patch.object(os, 'pidfd_open', side_effect=AssertionError('peer bound by numeric lookup')):
+            # The original process is our own live process, with a real kernel socket.
+            for supported in (True, False):
+                with self.subTest(supported=supported):
+                    pins = []
+                    def get(level, name, *args):
+                        if name == option:
+                            if not supported:
+                                raise OSError(errno.ENOPROTOOPT, 'socket peer pidfd unavailable')
+                            pin = stream.getsockopt(level, name, *args)
+                            pins.append(pin)
+                            return pin
+                        return stream.getsockopt(level, name, *args)
+                    endpoint = types.SimpleNamespace(getsockopt=get)
+                    if not supported:
+                        with self.assertRaises(OSError) as caught:
+                            peer.check_peer(endpoint, 'unittest', uid=os.getuid(), gid=os.getgid())
+                        self.assertEqual(caught.exception.errno, errno.ENOPROTOOPT)
+                        continue
+                    pin = peer.check_peer(endpoint, 'unittest', uid=os.getuid(), gid=os.getgid())
+                    try:
+                        self.assertEqual(pins, [pin])
+                        self.assertEqual(os.readlink(f'/proc/self/fd/{pin}'), 'anon_inode:[pidfd]')
+                        self.assertFalse(os.get_inheritable(pin))
+                        self.assertIn(f'Pid:\t{os.getpid()}', Path(f'/proc/self/fdinfo/{pin}').read_text().splitlines())
+                    finally:
+                        os.close(pin)
+
+
+    def test_replacement_refusal_starts_retirement_before_pin_rollback(self):
+        for failure_at,previous_stamp in (('duplicate',None),('duplicate',32),('old close',None)):
+            with self.subTest(failure_at=failure_at,previous_stamp=previous_stamp):
+                now=40
+                account=supervisor.Accounting(10,500,8192,dict(interval_ns=100,grace_ns=10,reap_ns=20))
+                account.previous={1:(11,(0,1,False)),2:(12,(1,2,False))}
+                account.active_scan={'attempts':[]}
+                scan=types.SimpleNamespace(run=lambda *_:{p:i for p,(_,i) in account.previous.items()},
+                                           known=account.previous)
+                primary=OSError(24,'pin replacement refused')
+                if previous_stamp is not None: primary.refused_ns=previous_stamp
+                close_error=OSError(5,'replacement close')
+                closed=[]
+                def duplicate(fd):
+                    if failure_at=='duplicate' and fd==12: raise primary
+                    return fd+100
+                def close(fd):
+                    nonlocal now
+                    closed.append(fd)
+                    if failure_at=='old close' and fd==11: raise primary
+                    now=90
+                    if fd==111: raise close_error
+                with patch.object(supervisor,'clock',side_effect=lambda:now), \
+                     patch.object(supervisor,'Measurement',return_value=scan), \
+                     patch.object(os,'dup',side_effect=duplicate), patch.object(os,'close',side_effect=close):
+                    with self.assertRaises(OSError) as caught:
+                        account.combined(2,lambda:None,False)
+                    receipt=account.latch(caught.exception).receipt
+                    supervisor.Custody(account).retire(None,None)
+                self.assertIs(caught.exception,primary)
+                self.assertIs(primary.__cause__,close_error)
+                self.assertEqual(closed,[111] if failure_at=='duplicate' else [11,12,111,112])
+                start=40 if previous_stamp is None else previous_stamp
+                self.assertEqual((receipt['failure_ns'],receipt['retirement']['grace_ns'],
+                                  receipt['retirement']['cutoff_ns']),(start,start+10,start+20))
+                self.assertEqual(receipt['failure_errno'],24)
+                self.assertEqual(receipt['incomplete_scan']['pin_cleanup_errors'],[dict(pid=1,error='OSError',errno=5)])
+
+    def test_retirement_checks_cutoff_before_each_prior_identity_probe(self):
+        for stops_after,reused in ((1,False),(2,False),(3,False),(4,False),(None,True),(None,False)):
+            with self.subTest(stops_after=stops_after,reused=reused):
+                now=20
+                account=supervisor.Accounting(10,200,8192,dict(interval_ns=100,grace_ns=5,reap_ns=10,lib=None))
+                owner=account.owner
+                first,second=owner+1,owner+2
+                account.previous={owner:(51,(0,1,False)),first:(52,(owner,2,False)),second:(53,(owner,3,False))}
+                child=supervisor.Custody(account)
+                child.pid=first
+                child.waited=child.set_here=child.wake_eof=child.peer_eof=True
+                account.receipt['body_wait4']={'returned_ns':20}
+                probes=[]
+                def record(kind,pid):
+                    nonlocal now
+                    probes.append((kind,pid))
+                    if len(probes)==stops_after: now=30
+                def pinned(fd,pid):
+                    record('pin',pid)
+                    self.assertEqual(fd,account.previous[pid][0])
+                    if pid==owner: return account.previous[pid][1],None
+                    raise FileNotFoundError(2,'pin gone')
+                def numeric(path,*,follow_symlinks):
+                    self.assertFalse(follow_symlinks)
+                    record('name',int(path.rsplit('/',1)[1]))
+                    if not reused: raise FileNotFoundError(2,'name gone')
+                    return object()
+                expected=[('pin',owner),('pin',first),('pin',first),('name',first),
+                          ('pin',second),('pin',second),('name',second)]
+                with patch.object(supervisor,'clock',side_effect=lambda:now), \
+                     patch.object(supervisor,'_stat',side_effect=pinned), patch.object(os,'stat',side_effect=numeric), \
+                     patch.object(supervisor,'_root_view',return_value=[]), patch.object(supervisor,'_empty_wait',return_value=True), \
+                     patch.object(supervisor,'_prctl') as restore, patch.object(supervisor,'_flag',return_value=0):
+                    receipt=account.latch(ValueError('original supervision refusal')).receipt
+                    if stops_after or reused:
+                        reason='shared retirement cutoff exhausted' if stops_after else 'detected numeric PID reuse'
+                        with self.assertRaisesRegex(ValueError,reason): child.retire(None,None)
+                        self.assertEqual(probes,expected[:stops_after or 4])
+                        self.assertEqual(receipt['retirement']['status'],'RETIREMENT_UNCONFIRMED')
+                        self.assertTrue(receipt['quarantine'])
+                        restore.assert_not_called()
+                    else:
+                        child.retire(None,None)
+                        self.assertEqual(probes,expected)
+                        self.assertEqual(receipt['retirement']['status'],'REFUSED_RETIRED')
+                        self.assertFalse(receipt['quarantine'])
+                        restore.assert_called_once()
+                self.assertEqual(receipt['retirement']['cutoff_ns'],30)
+
+    def test_adoptee_pin_cleanup_preserves_retirement_proof_in_supervision_receipt(self):
+        custody_type=supervisor.Custody
+        owner=os.getpid()
+        pid=owner+2
+        inode=os.stat_result((0,1,2,1,0,0,0,0,0,0))
+        usage=types.SimpleNamespace(ru_maxrss=1,ru_utime=0,ru_stime=0)
+        terminal=types.SimpleNamespace(si_pid=pid,si_code=os.CLD_EXITED)
+        settings=dict(supervisor.TIMING,cancelled=lambda:None,parent_only_fds=())
+        for rejected_proof,failed_closes in ((1,(62,61)),(2,(61,)),(1,()),(None,(62,61)),(None,())):
+            with self.subTest(rejected_proof=rejected_proof,failed_closes=failed_closes):
+                primary=ValueError('original supervision refusal')
+                proof_error=OSError(13,'adoptee identity refused')
+                close_errors={fd:OSError(5,'pin close '+str(fd)) for fd in failed_closes}
+                proof_calls,closed,reaped=[],[],[]
+                def custody(account):
+                    child=custody_type(account)
+                    child.pid=owner+1
+                    child.waited=child.set_here=child.wake_eof=child.peer_eof=True
+                    account.cfg.update(lib=None,pid_ns=(2,1))
+                    account.receipt['body_wait4']={'returned_ns':20}
+                    account.active_scan={'attempts':[]}
+                    return child
+                def actor(fd,probed_pid,cfg,**kwargs):
+                    self.assertEqual((fd,probed_pid,kwargs['retirement']),(61,pid,True))
+                    proof_calls.append(probed_pid)
+                    if len(proof_calls)==rejected_proof: raise proof_error
+                def close(fd):
+                    closed.append(fd)
+                    if fd in close_errors: raise close_errors[fd]
+                def wait(probed_pid,flags):
+                    self.assertEqual(probed_pid,pid)
+                    reaped.append(pid)
+                    return pid,0,usage
+                with supervisor.ExitStack() as fixtures:
+                    for key,value in (('_invoked_by',None),('clock',lambda:20),('Custody',custody),
+                            ('_root_view',lambda *args,**kwargs:[] if reaped else [pid]),
+                            ('_empty_wait',lambda:bool(reaped)),('_prctl',lambda *args:None),
+                            ('_flag',lambda *args:0),('_pidfd_name',lambda *args:None),
+                            ('_stat',lambda *args:((owner,2,False),None)),('_actor',actor)):
+                        fixtures.enter_context(patch.object(supervisor,key,value))
+                    fixtures.enter_context(patch.object(supervisor.Accounting,'sample',side_effect=primary))
+                    for name,value in (('open',lambda *args:61),('pidfd_open',lambda *args:62),
+                            ('stat',lambda *args,**kwargs:inode),('fstat',lambda fd:inode),
+                            ('waitid',lambda *args:terminal),('wait4',wait),('close',close)):
+                        fixtures.enter_context(patch.object(os,name,value))
+                    with self.assertRaises(supervisor.SupervisionError) as caught:
+                        supervisor.supervise(lambda _:None,entry_ns=10,deadline_ns=10**10,rss_limit=8192,settings=settings)
+                receipt=caught.exception.receipt
+                self.assertIs(caught.exception.__cause__,primary)
+                self.assertEqual(receipt['failure'],'ValueError: original supervision refusal')
+                self.assertEqual(receipt['failure_ns'],20)
+                retirement=receipt['retirement']
+                self.assertEqual(closed,[62,61])
+                self.assertEqual(reaped,[] if rejected_proof else [pid])
+                self.assertEqual(len(retirement['adoptees']),0 if rejected_proof==1 else 1)
+                reason=proof_error if rejected_proof else next(iter(close_errors.values()),None)
+                secondary=failed_closes if rejected_proof else failed_closes[1:]
+                expected_cleanup=['secondary: '+repr(close_errors[fd]) for fd in secondary]
+                if reason is not None:
+                    self.assertEqual((retirement['error'],retirement['errno']),(str(reason),reason.errno))
+                    self.assertEqual(retirement['status'],'RETIREMENT_UNCONFIRMED')
+                    self.assertTrue(retirement['quarantine'])
+                    expected_cleanup.append('retirement: '+repr(reason))
+                else:
+                    self.assertEqual(retirement['status'],'REFUSED_RETIRED')
+                    self.assertFalse(retirement['quarantine'])
+                self.assertEqual(receipt['cleanup'],expected_cleanup)
+                self.assertNotIn('pin_cleanup_errors',receipt['incomplete_scan'])
+
+    def test_publisher_pipe_closes_preserve_timeout_and_both_cleanup_results(self):
+        expired=subprocess.TimeoutExpired(['fixture publisher'],1)
+        cancelled=KeyboardInterrupt()
+        for failure in (expired,cancelled,None):
+            with self.subTest(failure=type(failure).__name__):
+                proc=unittest.mock.Mock(pid=123,returncode=0)
+                closed=[]
+                errors={name:OSError(5,name) for name in ('stdout','stderr')}
+                def close(name):
+                    closed.append(name)
+                    raise errors[name]
+                proc.stdout.close.side_effect=lambda:close('stdout')
+                proc.stderr.close.side_effect=lambda:close('stderr')
+                proc.communicate.side_effect=failure
+                proc.communicate.return_value=(b'report',b'')
+                if failure is expired:
+                    with self.isolated_pair_observer() as (out,_,approved,run), \
+                         patch.object(pair.subprocess,'Popen',return_value=proc) as launch:
+                        root=out/'pair-scratch-ns-1-2'
+                        with self.assertRaisesRegex(RuntimeError,'publisher timed out') as stopped:
+                            run(root,approved)
+                        primary=stopped.exception.__cause__
+                        self.assertIsInstance(primary,TimeoutError)
+                        self.assertIs(primary.__cause__,expired)
+                        detail=json.loads((root/'refusal-before.json').read_bytes())
+                        self.assertIn('publisher timeout',detail['refusal'])
+                        self.assertIs(detail['admission'],False)
+                        self.assertEqual(detail['cleanup'],['publisher stdout close failed: OSError',
+                                                            'publisher stderr close failed: OSError'])
+                        self.assertFalse((root/'before-full.json').exists())
+                        launch.assert_called_once()
+                    proc.kill.assert_called_once_with()
+                    proc.wait.assert_called_once_with(timeout=1)
+                else:
+                    with self.assertRaises(BaseException) as stopped:
+                        pair.capture_publisher(proc)
+                    self.assertIs(stopped.exception,cancelled if failure is cancelled else errors['stdout'])
+                    expected=['publisher stderr close failed: OSError']
+                    if failure is cancelled: expected.insert(0,'publisher stdout close failed: OSError')
+                    self.assertEqual(stopped.exception.__notes__,expected)
+                self.assertEqual(closed,['stdout','stderr'])
+
+    def test_publisher_wait_uses_original_cutoff_across_launch_and_communication(self):
+        for launched_seconds,returns_at_cutoff,waits in ((0,False,[122]),(3,False,[119]),
+                (3,True,[119]),(122,False,[]),(125,False,[])):
+            with self.subTest(launch=launched_seconds,late_return=returns_at_cutoff), \
+                 self.isolated_pair_observer() as (out,_,approved,run):
+                now=1_000_000_000
+                cutoff=now+122_000_000_000
+                proc=unittest.mock.Mock(pid=123,returncode=0)
+                def launch(*args,**kwargs):
+                    nonlocal now
+                    now+=launched_seconds*1_000_000_000
+                    return proc
+                def communicate(*,timeout):
+                    nonlocal now
+                    if returns_at_cutoff:
+                        now=cutoff
+                        return b'report',b''
+                    raise subprocess.TimeoutExpired(['fixture publisher'],timeout)
+                proc.communicate.side_effect=communicate
+                with patch.object(pair.time,'monotonic_ns',side_effect=lambda:now), \
+                     patch.object(pair.subprocess,'Popen',side_effect=launch) as start:
+                    root=out/'pair-scratch-ns-1-2'
+                    with self.assertRaisesRegex(RuntimeError,'publisher timed out'):
+                        run(root,approved)
+                    self.assertEqual([c.kwargs['timeout'] for c in proc.communicate.call_args_list],waits)
+                    proc.kill.assert_called_once_with()
+                    proc.wait.assert_called_once_with(timeout=1)
+                    start.assert_called_once()
+                    self.assertIs(json.loads((root/'refusal-before.json').read_bytes())['admission'],False)
+
+    def test_pair_refuses_noncanonical_scratch_before_creation_or_launch(self):
+        with self.isolated_pair_observer() as (out,_,approved,run):
+            with patch.object(pair.subprocess,'Popen',side_effect=AssertionError('unexpected reader launch')) as start:
+                for name in ('pair-scratch-ns-recheck-1-2','pair-scratch-ns-1-3'):
+                    with self.subTest(name=name):
+                        root=out/name
+                        with self.assertRaisesRegex(RuntimeError,'invalid fresh scratch directory'):
+                            run(root,approved)
+                        self.assertFalse(root.exists())
+                start.assert_not_called()
 
 class LedgerProof(unittest.TestCase):
     @contextmanager

@@ -127,13 +127,15 @@ def _require_clean_read(error):
         raise error
 
 
-def _absent(pid, pin):
+def _absent(pid, pin, *, before=None):
     # ENOENT on a fresh path is not an identity witness. The old proc inode
     # must no longer supply stat AND there must not be a replacement by number.
+    if before is not None: before()
     try:
         _stat(pin, pid)
     except GONE as gone:
         _require_clean_read(gone)
+        if before is not None: before()
         try:
             os.stat('/proc/'+str(pid), follow_symlinks=False)
         except GONE:
@@ -669,10 +671,11 @@ def _close_tree(tree, *, rollback_account=None):
         try:
             os.close(fd)
         except BaseException as error:
-            if rollback_account is not None:
-                _note_pin_cleanup_error(rollback_account,pid,error)
             if first_error is None:
                 first_error=error
+                if not hasattr(error,'refused_ns'): error.refused_ns=clock()
+            if rollback_account is not None:
+                _note_pin_cleanup_error(rollback_account,pid,error)
     if first_error is not None:
         raise first_error
 
@@ -812,6 +815,7 @@ class Accounting:
                     for pid,info in first.items(): current[pid]=os.dup(scan.known[pid][0]),info
                     _close_tree(self.previous)
                 except BaseException as original:
+                    if not hasattr(original,'refused_ns'): original.refused_ns=clock()
                     try:
                         _close_tree(current,rollback_account=self)
                     except BaseException as cleanup:
@@ -822,13 +826,14 @@ class Accounting:
                     obs['terminal_replacement_end_ns']=clock()
                 return obs['members']
 
-    def check_previous(self, current):
+    def check_previous(self, current, *, before=None):
         for pid,(old_fd,old) in self.previous.items():
+            if before is not None: before()
             try:
                 info,_=_stat(old_fd,pid)
             except GONE as gone:
                 _require_clean_read(gone)
-                _absent(pid,old_fd)
+                _absent(pid,old_fd,before=before)
                 require(pid not in current, 'detected sampled PID reuse')
                 continue
             if pid!=self.owner:
@@ -1528,7 +1533,7 @@ class Custody:
             self.drain_adoptees(ret,time_left,in_bound)
             self.streams(sock,wake,end,refusal=True)
             ret.update(wake_eof=self.wake_eof,peer_eof=self.peer_eof)
-            a.check_previous({a.owner:(None,None)})
+            a.check_previous({a.owner:(None,None)},before=time_left)
         time_left(); require(not _root_view(a,before=time_left),'remaining direct child debt')
         time_left(); require(_empty_wait(),'remaining kernel child debt'); in_bound()
         ret['all_eligible_echild']=True
@@ -1556,9 +1561,10 @@ class Custody:
                         require(len(identities)+1<MAX_MEMBERS,'distinct owned group cap')
                         # The number is only a candidate. Until proof succeeds
                         # neither signal delivery nor a consuming wait is legal.
-                        fds=ExitStack(); all_pins.callback(fds.close)
-                        proc=os.open('/proc/'+str(pid),DIR); fds.callback(os.close,proc)
-                        time_left(); handle=os.pidfd_open(pid,0); fds.callback(os.close,handle)
+                        fds=all_pins.enter_context(ExitStack())
+                        proc=fds.enter_context(_scan_fd(a,pid,os.open('/proc/'+str(pid),DIR),retirement=True))
+                        time_left()
+                        handle=fds.enter_context(_scan_fd(a,pid,os.pidfd_open(pid,0),retirement=True))
                         time_left(); pin=DirectPin(pid,proc,handle); proof=pin.retirement_proof(a,time_left); in_bound()
                         key=(pid,pin.birth,*pin.proc_id[:2]); require(key not in identities,'duplicate retired identity')
                         identities.add(key)

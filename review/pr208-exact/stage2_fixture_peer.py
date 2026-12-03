@@ -14,7 +14,13 @@ def check_peer(stream,unit,*,uid=1000,gid=1000):
     group=verify_unit(unit)
     pid,who,group_id=CREDS.unpack(stream.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,CREDS.size))
     require(pid>1 and (who,group_id)==(uid,gid),'unexpected relay peer identity')
-    pin=os.pidfd_open(pid)
+    option=getattr(socket,'SO_PEERPIDFD',None)
+    if option is None:
+        # Python 3.12 omits the option on the qualified Linux x86-64 host.
+        host=os.uname()
+        require((host.sysname,host.machine)==('Linux','x86_64'),'socket peer pidfd unavailable')
+        option=77  # Linux x86-64 UAPI SO_PEERPIDFD
+    pin=stream.getsockopt(socket.SOL_SOCKET,option)
     try:
         require(not select.select([pin],[],[],0)[0],'relay peer exited')
         proc=os.open('/proc/'+str(pid),os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC|os.O_NOFOLLOW)

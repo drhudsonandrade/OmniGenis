@@ -1,5 +1,6 @@
 """Disposable paired-read qualification; no canonical lock, writer or admission."""
 import ctypes,hashlib,json,os,re,resource,signal,subprocess,sys,time
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,6 +12,7 @@ import inventory_projection as inv
 import portable_transport_v2 as tr
 import supervisor_namespace_overlap_v2 as s
 import namespace_boundary as ns
+from stage2_relay_contract import READER_CUTOFF_NS,paired_scratch_name
 from stage2_postgrant_relay_v2 import PostGrantRelay,connect_unix
 import headroom_diagnostic
 import busy_overlap_trial
@@ -36,14 +38,14 @@ def source_identity():
            'group_replay':SRC/'verify_reader_recheck_candidate.py'}
     return {k:sha(f.read_bytes()) for k,f in names.items()}
 
-def reserve(root):
-    need(root.parent==OUT and root.resolve()==root and root.name.startswith('pair-scratch-')
+def reserve(root,unit):
+    need(root==OUT/paired_scratch_name(unit) and root.resolve()==root
          and root.is_dir() and root.stat().st_uid==os.geteuid()
          and root.stat().st_mode&0o077==0,'not a private scratch directory')
 
 def reader(unit,root,role,tx,shared,owner,nsdev,nsino,cgroup):
     root=Path(root)
-    reserve(root)
+    reserve(root,unit)
     need(role in PHASES,'invalid phase')
     ns.arm(nsdev,nsino,cgroup)
     need(not os.access('/home/hudson',os.X_OK) and not os.access('/run/user/1000',os.X_OK), 'worker home became visible')
@@ -161,20 +163,42 @@ def no_children():
         return True
     return False
 
-def capture_publisher(p, *, timeout=122, reap_timeout=1):
-    # Do not use Popen as a context manager; __exit__ can wait past both deadlines.
+@contextmanager
+def publisher_pipe(stream,name):
     try:
-        return p.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        try: p.kill()
-        except ProcessLookupError: pass
-        try: p.wait(timeout=reap_timeout)
-        except subprocess.TimeoutExpired as exc:
-            raise TimeoutError('publisher did not retire within bounded cleanup') from exc
-        raise TimeoutError('publisher timeout; retired direct child, no reuse') from None
-    finally:
-        p.stdout.close()
-        p.stderr.close()
+        yield
+    except BaseException as primary:
+        try: stream.close()
+        except BaseException as cleanup:
+            primary.add_note('publisher '+name+' close failed: '+type(cleanup).__name__)
+        raise
+    else:
+        stream.close()
+
+def capture_publisher(p, *, timeout=122, reap_timeout=1, deadline_ns=None):
+    # Popen.__exit__ could wait past both deadlines. Retire explicitly on timeout.
+    with publisher_pipe(p.stderr,'stderr'), publisher_pipe(p.stdout,'stdout'):
+        try:
+            if deadline_ns is not None:
+                timeout=min(timeout,(deadline_ns-time.monotonic_ns())/1e9)
+                if timeout<=0: raise subprocess.TimeoutExpired('publisher',0)
+            output=p.communicate(timeout=timeout)
+            if deadline_ns is not None and time.monotonic_ns()>=deadline_ns:
+                raise subprocess.TimeoutExpired('publisher',timeout)
+            return output
+        except subprocess.TimeoutExpired as expired:
+            cleanup=[]
+            try: p.kill()
+            except ProcessLookupError: pass
+            except BaseException as exc: cleanup.append('publisher kill failed: '+type(exc).__name__)
+            try: p.wait(timeout=reap_timeout)
+            except BaseException as exc:
+                failure=TimeoutError('publisher did not retire within bounded cleanup')
+                cleanup.append('publisher reap failed: '+type(exc).__name__)
+            else:
+                failure=TimeoutError('publisher timeout; retired direct child, no reuse')
+            for note in cleanup: failure.add_note(note)
+            raise failure from expired
 
 def parse_snapshot(path,ref):
     need(ref['path']==str(path),'snapshot path not bound')
@@ -189,10 +213,10 @@ def pair(unit,root,approved,host_namespace,host_pid,run_id):
     root=Path(root)
     ids,cgroup=ns.anchor(host_namespace,host_pid)
     need(cgroup.endswith('/'+unit),'wrong offline unit binding')
-    need(root.parent==OUT and root.name.startswith('pair-scratch-ns-') and not root.exists(),
+    need(root==OUT/paired_scratch_name(unit) and not root.exists(),
          'invalid fresh scratch directory')
     root.mkdir(mode=0o700)
-    reserve(root)
+    reserve(root,unit)
     manifest=(HERE/'NS_PAIRED_READ_ONLY.sha256').read_bytes()
     need(sha(manifest)==approved,'pair input manifest drift')
     for line in manifest.decode('utf-8').splitlines():
@@ -218,15 +242,18 @@ def pair(unit,root,approved,host_namespace,host_pid,run_id):
         for role in PHASES:
             need(no_children() and lease.held() and pins==source_identity(),'observer custody or source drift')
             started=time.monotonic_ns()
+            cutoff=started+READER_CUTOFF_NS
             cmd=['/usr/bin/python3','-I','-B',str(Path(__file__).resolve()),'reader',unit,str(root),
                  role,tx,str(lease.fd),str(lease.owner),str(ids[0]),str(ids[1]),cgroup]
             p=subprocess.Popen(cmd,env=ENV,pass_fds=(lease.fd,),stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE,stderr=subprocess.PIPE)
             try:
-                raw,err=capture_publisher(p)
+                raw,err=capture_publisher(p,deadline_ns=cutoff)
             except TimeoutError as exc:
-                checkpoint(root/('refusal-'+role+'.json'),jsonbytes(dict(refusal=str(exc),admission=False)))
-                raise RuntimeError('publisher timed out; no next phase') from None
+                detail=dict(refusal=str(exc),admission=False)
+                if getattr(exc,'__notes__',None): detail['cleanup']=exc.__notes__
+                checkpoint(root/('refusal-'+role+'.json'),jsonbytes(detail))
+                raise RuntimeError('publisher timed out; no next phase') from exc
             returned=time.monotonic_ns()
             pid=p.pid
             code=p.returncode
@@ -235,7 +262,7 @@ def pair(unit,root,approved,host_namespace,host_pid,run_id):
                 raise RuntimeError('reader refused; no next phase')
             obs=dict(role=role,tx=tx,worker_unit=unit,lock=tag,inputs=source_identity(),started=started,returned=returned,
                      waited=True,exit=code,pid=pid,lease_held=lease.held(),sha256=sha(raw))
-            exp=dict(role=role,tx=tx,lock=tag,inputs=pins,cutoff=started+122_000_000_000,
+            exp=dict(role=role,tx=tx,lock=tag,inputs=pins,cutoff=cutoff,
                      wall_ns=WALL,clock_origin='boot')
             try:
                 bound=verify(raw,obs,exp,cfg=s.TIMING,page=os.sysconf('SC_PAGE_SIZE'),budget=MEM)

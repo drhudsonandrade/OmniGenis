@@ -577,13 +577,57 @@ def _retire_fixture_probe(run,request_stop,child_pin,error):
             return
         error.add_note("fixture wrapper cleanup exited with status "+str(status))
     if child_pin is not None:
-        try: signal.pidfd_send_signal(child_pin,signal.SIGKILL)
-        except ProcessLookupError: pass
+        try:
+            try: signal.pidfd_send_signal(child_pin,signal.SIGKILL)
+            except ProcessLookupError: pass
+            if not _fixture_poll([child_pin],3).get(child_pin,0) & select.POLLIN:
+                error.add_note("detached fixture exit not verified within cleanup budget")
         except BaseException as cleanup_error:
-            error.add_note("detached fixture cleanup: "+type(cleanup_error).__name__)
+            error.add_note("detached fixture exit not verified: "+type(cleanup_error).__name__)
 
 
 class FixtureWatchdogContractTests(unittest.TestCase):
+    def test_fallback_confirms_exit_on_received_pidfd(self):
+        pin = 88001
+        for events in ({pin: select.POLLIN}, {}, OSError('poll failed')):
+            with self.subTest(events=events):
+                primary = AssertionError('original fixture refusal')
+                run = SimpleNamespace(wait=lambda *, timeout: 1)
+                def poll(fds, timeout):
+                    self.assertEqual(fds, [pin])
+                    self.assertGreater(timeout, 0)
+                    self.assertLessEqual(timeout, 3)
+                    if isinstance(events, OSError):
+                        raise events
+                    return events
+                with patch.object(signal, 'pidfd_send_signal') as send, \
+                     patch(__name__+'._fixture_poll', side_effect=poll) as observed:
+                    _retire_fixture_probe(run, lambda: None, pin, primary)
+                send.assert_called_once_with(pin, signal.SIGKILL)
+                observed.assert_called_once()
+                notes = primary.__notes__
+                self.assertIn('fixture wrapper cleanup exited with status 1', notes)
+                self.assertEqual(any('detached fixture exit not verified' in note for note in notes),
+                                 events != {pin: select.POLLIN})
+
+    def test_leak_watchdog_uses_descendant_readiness(self):
+        def inspect(action, *, budget, ready_fd=None):
+            self.assertIsNotNone(ready_fd, 'leak watchdog started without a descendant readiness descriptor')
+            self.assertEqual(budget, 2)
+            self.assertFalse(_fixture_poll([ready_fd], 0))
+            # Only the descendant publishes readiness, after its successful fork.
+            with patch.object(os, 'fork', return_value=51002):
+                action()
+            self.assertFalse(_fixture_poll([ready_fd], 0))
+            with patch.object(os, 'fork', return_value=0), patch.object(time, 'sleep'), \
+                 patch.object(os, '_exit', side_effect=SystemExit(0)), self.assertRaises(SystemExit):
+                action()
+            self.assertTrue(_fixture_poll([ready_fd], 0).get(ready_fd, 0) & select.POLLIN)
+            return 'failed', 1
+
+        with patch(__name__+'._run_fixture_watchdog', side_effect=inspect):
+            self.test_fixture_watchdog_does_not_credit_recovered_leak()
+
     def test_watchdog_wait_error_retires_owned_children_before_propagating(self):
         for cleanup_error in (None, OSError('retirement evidence unavailable')):
             with self.subTest(cleanup_error=cleanup_error):
@@ -799,12 +843,18 @@ class FixtureWatchdogContractTests(unittest.TestCase):
             os.close(w)
 
     def test_fixture_watchdog_does_not_credit_recovered_leak(self):
-        def leak():
-            if os.fork() == 0:
-                time.sleep(15)
-                os._exit(0)
+        reader, writer = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+        try:
+            def leak():
+                if os.fork() == 0:
+                    os.write(writer, b'R')
+                    time.sleep(15)
+                    os._exit(0)
 
-        self.assertEqual(_run_fixture_watchdog(leak, budget=2), ("failed", 1))
+            self.assertEqual(_run_fixture_watchdog(leak, budget=2, ready_fd=reader), ("failed", 1))
+        finally:
+            os.close(reader)
+            os.close(writer)
 
 
 class PairedReadAlignmentContractTests(unittest.TestCase):
@@ -998,6 +1048,201 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 self.assertIs(caught.exception,original if early else storage)
                 if early:
                     self.assertIn("_run_native.receipt: KeyboardInterrupt",original.__notes__)
+
+    def test_traced_retirement_survives_interrupted_pause(self):
+        class Guard:
+            executable_fd, loader_fd = 71, 72
+
+        for window in ('available', 'expired', 'oversleep', 'lost-status', 'long-pass'):
+            with self.subTest(window=window), ExitStack() as mocks:
+                work = self.work / ('trace-retirement-' + window)
+                work.mkdir()
+                pid = 42001
+                usage = SimpleNamespace(ru_maxrss=0, ru_utime=0, ru_stime=0)
+                trace = self.api._RuntimeTrace.__new__(self.api._RuntimeTrace)
+                workers = {pid+1} if window == 'long-pass' else set()
+                trace.tids, trace.owned_tids = set(workers), set(workers)
+                trace.leader_exit, trace.leader_usage = None, None
+                mocks.enter_context(patch.object(trace, 'receipt', return_value={}))
+                mocks.enter_context(patch.object(trace, 'close'))
+                mocks.enter_context(patch.object(self.api, '_RuntimeGuard', Guard))
+                mocks.enter_context(patch.object(self.api, '_RuntimeTrace', return_value=trace))
+                mocks.enter_context(patch.object(self.api.fcntl, 'fcntl', return_value=255))
+                primary = KeyboardInterrupt()
+                clock, pauses, waits = [100], [], []
+                def pause(delay):
+                    pauses.append(delay)
+                    if len(pauses) == 1:
+                        clock[0] = 105 if window == 'expired' else 104.9996 if window == 'oversleep' else 101
+                        raise primary
+                    self.assertEqual(len(pauses), 2)
+                    if window == 'oversleep':
+                        self.assertAlmostEqual(delay, 0.0004)
+                        clock[0] = 105.1
+                        return
+                    raise SystemExit(2)
+                def wait(target, options):
+                    self.assertLessEqual(clock[0], 105, 'started a new wait after cutoff')
+                    waits.append(target)
+                    self.assertIn(target, {pid, -pid} | workers)
+                    self.assertEqual(options, os.WNOHANG | trace._WALL)
+                    if window in ('lost-status', 'long-pass'):
+                        if len(waits) == 1:
+                            raise primary
+                        if window == 'lost-status':
+                            raise ChildProcessError  # No status available after interruption.
+                        self.assertEqual(target, -pid)
+                        clock[0] = 105.1  # This wait consumed the leader status before returning.
+                        return pid, signal.SIGKILL, usage
+                    if len(pauses) < 2:
+                        return 0, 0, None
+                    self.assertEqual(target, -pid)
+                    if trace.leader_exit is None:
+                        return pid, signal.SIGKILL, usage
+                    raise ChildProcessError
+                def fail_setup():
+                    raise self.api._Failure('deadline_exceeded')
+                stream = SimpleNamespace(fileno=fail_setup, close=lambda: None)
+                child = SimpleNamespace(pid=pid, stdout=stream, stderr=stream)
+                with patch.object(self.api.subprocess, 'Popen', return_value=child), \
+                     patch.object(self.api, '_signal_group') as group_signal, \
+                     patch.object(self.api.os, 'kill') as signal_tid, patch.object(self.api.os, 'wait4', side_effect=wait), \
+                     patch.object(self.api.time, 'monotonic', side_effect=lambda: clock[0]), \
+                     patch.object(self.api.time, 'sleep', side_effect=pause), self.assertRaises(KeyboardInterrupt) as caught:
+                    self.api._run_native(['/proc/self/fd/71'], cwd=work, deadline=105, limits=self.small_limits(),
+                                         stdout_path=work/'out', stderr_path=work/'err', runtime_guard=Guard())
+                self.assertIs(caught.exception, primary)
+                receipt = json.loads((work/'out.receipt.json').read_text())
+                failure = receipt['cleanup_failure']
+                group_signal.assert_called_once_with(pid, signal.SIGKILL)
+                self.assertCountEqual([call.args for call in signal_tid.call_args_list],
+                                      [(tid, signal.SIGKILL) for tid in {pid} | workers])
+                self.assertEqual(failure['reaping_verified'], window == 'available')
+                pending = [pid] if window in ('expired', 'oversleep') else sorted(workers)
+                self.assertEqual(failure['remaining_tracee_ids'], pending)
+                leader_seen = window in ('available', 'long-pass')
+                self.assertEqual(failure['unreaped_leader_pid'], None if leader_seen else pid)
+                self.assertEqual(receipt['exit_code'], -signal.SIGKILL if leader_seen else None)
+                self.assertEqual(len(pauses), {'expired': 1, 'available': 2, 'oversleep': 2}.get(window, 0))
+
+    def test_untraced_retirement_resumes_interrupted_wait_and_pause(self):
+        pid = 42001
+        usage = SimpleNamespace(ru_maxrss=0, ru_utime=0, ru_stime=0)
+        for origin in ('wait', 'pause'):
+            for window in ('available', 'expired', 'oversleep'):
+                with self.subTest(origin=origin, window=window):
+                    work = self.work / (origin + window)
+                    work.mkdir()
+                    primary, secondary = KeyboardInterrupt(), SystemExit(2)
+                    clock, waits, pauses, reaped = [100], [], [], []
+                    def interrupt():
+                        clock[0] = {'expired': 105, 'available': 101, 'oversleep': 104.996}[window]
+                        raise primary
+                    def wait(target, options):
+                        self.assertEqual((target, options), (-pid, os.WNOHANG))
+                        waits.append(clock[0])
+                        if len(waits) == 1:
+                            if origin == 'wait':
+                                interrupt()
+                            return 0, 0, None
+                        self.assertLess(clock[0], 105)
+                        if origin == 'pause' and len(waits) == 2:
+                            raise secondary
+                        self.assertFalse(reaped)
+                        reaped.append(pid)
+                        return pid, signal.SIGKILL, usage
+                    def pause(delay):
+                        pauses.append(delay)
+                        if window == 'oversleep' and clock[0] == 104.996:
+                            self.assertAlmostEqual(delay, 0.004)
+                            clock[0] = 105.1
+                            return
+                        if len(pauses) == 1:
+                            if origin == 'pause':
+                                interrupt()
+                            raise secondary
+                        clock[0] += delay
+                    def fail_setup():
+                        raise self.api._Failure('deadline_exceeded')
+                    stream = SimpleNamespace(fileno=fail_setup, close=lambda: None)
+                    child = SimpleNamespace(pid=pid, stdout=stream, stderr=stream)
+                    with patch.object(self.api.subprocess, 'Popen', return_value=child), \
+                         patch.object(self.api, '_signal_group') as group_signal, \
+                         patch.object(self.api, '_group_usage', side_effect=lambda _: (0, 0, [] if reaped else [pid])), \
+                         patch.object(self.api.os, 'wait4', side_effect=wait), \
+                         patch.object(self.api.time, 'monotonic', side_effect=lambda: clock[0]), \
+                         patch.object(self.api.time, 'sleep', side_effect=pause), self.assertRaises(KeyboardInterrupt) as caught:
+                        self.api._run_native([sys.executable, '-c', 'pass'], cwd=work, deadline=105,
+                            limits=self.small_limits(), stdout_path=work/'out', stderr_path=work/'err')
+                    self.assertIs(caught.exception, primary)
+                    group_signal.assert_called_once_with(pid, signal.SIGKILL)
+                    receipt = json.loads((work/'out.receipt.json').read_text())
+                    failure = receipt['cleanup_failure']
+                    self.assertEqual(failure['group_exit_verified'], window == 'available')
+                    self.assertEqual(failure['unreaped_leader_pid'], None if window == 'available' else pid)
+                    self.assertEqual(receipt['exit_code'], -signal.SIGKILL if window == 'available' else None)
+                    expected_waits = {'expired': 1, 'available': 2 if origin == 'wait' else 3,
+                                      'oversleep': 1 if origin == 'wait' else 2}
+                    self.assertEqual(len(waits), expected_waits[window])
+                    self.assertEqual(failure['errors'][0]['stage'], 'group_child_wait' if origin == 'wait' else 'group_wait')
+
+    def test_untraced_expired_entry_confirms_group_after_adopted_wait(self):
+        pid, worker = 42001, 42002
+        usage = SimpleNamespace(ru_maxrss=0, ru_utime=0, ru_stime=0)
+        for outcome in ('empty', 'survivor', 'interrupted'):
+            with self.subTest(outcome=outcome):
+                work = self.work / outcome
+                work.mkdir()
+                stream = SimpleNamespace(fileno=lambda: 0, close=lambda: None)
+                proc = SimpleNamespace(pid=pid, stdout=stream, stderr=stream)
+                clock, scans, waits = [100], [], []
+                scheduled = iter((101, 106.035))
+                cancelled = KeyboardInterrupt()
+                def select_ready(*, timeout):
+                    clock[0] = next(scheduled)
+                    return []
+                def wait(target, flags):
+                    self.assertEqual(flags, os.WNOHANG)
+                    waits.append((target, clock[0]))
+                    if target == pid:
+                        return pid, signal.SIGKILL, usage
+                    self.assertEqual(target, -pid)
+                    if outcome == 'interrupted':
+                        raise cancelled
+                    return worker, signal.SIGKILL, usage
+                def members(group):
+                    self.assertEqual(group, pid)
+                    scans.append(clock[0])
+                    if len(waits) == 1:
+                        return 0, 0, [worker]
+                    return 0, 0, [worker+1] if outcome == 'survivor' else []
+                with patch.object(self.api.subprocess, 'Popen', return_value=proc), \
+                     patch.object(self.api.selectors, 'DefaultSelector') as selectors, \
+                     patch.object(self.api.os, 'set_blocking'), patch.object(self.api, '_signal_group'), \
+                     patch.object(self.api.os, 'wait4', side_effect=wait), \
+                     patch.object(self.api, '_group_usage', side_effect=members), \
+                     patch.object(self.api.time, 'monotonic', side_effect=lambda: clock[0]), \
+                     patch.object(self.api.time, 'sleep', side_effect=AssertionError('late cleanup sleep')):
+                    selector = selectors.return_value.__enter__.return_value
+                    selector.select.side_effect = select_ready
+                    selector.get_map.return_value = {}
+                    with self.assertRaises(KeyboardInterrupt if outcome == 'interrupted' else self.api._Failure) as caught:
+                        self.api._run_native([sys.executable, '-c', 'pass'], cwd=work, deadline=130,
+                            limits=self.small_limits(wall=1), stdout_path=work/'out', stderr_path=work/'err')
+                self.assertEqual(waits, [(pid, 101), (-pid, 106.035)])
+                self.assertEqual(scans, [101, 106.035] + ([] if outcome == 'interrupted' else [106.035]))
+                receipt = json.loads((work/'out.receipt.json').read_text())
+                self.assertEqual(receipt['diagnostic'], 'deadline_exceeded')
+                self.assertEqual(receipt['exit_code'], -signal.SIGKILL)
+                if outcome == 'empty':
+                    self.assertNotIn('cleanup_failure', receipt)
+                else:
+                    failure = receipt['cleanup_failure']
+                    self.assertFalse(failure['group_exit_verified'])
+                    self.assertIsNone(failure['unreaped_leader_pid'])
+                    self.assertEqual(failure['remaining_group_member_ids'], [worker+1] if outcome == 'survivor' else None)
+                    if outcome == 'interrupted':
+                        self.assertIs(caught.exception, cancelled)
 
     def test_group_cleanup_and_pipe_close_preserve_first_cancellation(self):
         class Guard:
