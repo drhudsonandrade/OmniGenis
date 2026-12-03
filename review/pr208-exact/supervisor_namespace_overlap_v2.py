@@ -1511,6 +1511,12 @@ def _split_capture_install_gate(a, label, sequence, sample, sent_at):
     events.append(dict(label=label, sequence=sequence, sample_sequence=sample['sequence'],
                        sent_ns=sent_at, input_sha256=policy['before_sha256']))
 
+def _acknowledge_grant(sock, n, end_ns, *, done, policy, record):
+    if done:
+        require(policy is None or len(record['split_write_grants'])==2,'missing split write grant')
+    _send(sock,['grant',n,end_ns])
+
+
 def _monitor(a,child,sock,wake):
     cfg=a.cfg; tick=cfg['tick']; transfer=tick+cfg['interval_ns']
     sequence=0; done=False; payload=None; r=a.receipt
@@ -1630,13 +1636,12 @@ def _monitor(a,child,sock,wake):
                 if split_label:
                     _split_capture_install_gate(a,label,n,sample,clock())
                     require(clock()<policy['cutoff_ns'],'split grant expired before send')
-                _send(sock,['grant',n,sample['end_ns']])
+                _acknowledge_grant(sock,n,sample['end_ns'],done=kind=='done',policy=policy,record=r)
                 if split_label:
                     sent=clock()
                     require(sent<policy['cutoff_ns'],'split grant send completed after cutoff')
                     r['split_write_grants'][-1]['send_return_ns']=sent
                 if kind=='done':
-                    require(policy is None or len(r['split_write_grants'])==2,'missing split write grant')
                     done=True; payload=value
         if child.handle in ready:
             require(child.reap(a.deadline),'pidfd ready without original wait4 exit')

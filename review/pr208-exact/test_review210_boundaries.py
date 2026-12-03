@@ -4,6 +4,7 @@ from unittest.mock import patch
 sys.path[:0]=[str(Path(__file__).resolve().parent)]
 import busy_overlap_trial as busy
 import stage2_fixture_peer as peer
+import stage2_relay_channel as channel
 import namespace_proc_view as proc
 import pair_namespace_relay_read as pair
 import supervisor_namespace_overlap_v2 as supervisor
@@ -47,6 +48,56 @@ class Boundaries(unittest.TestCase):
         stub.a.closing_body_pid=8
         with self.assertRaises(supervisor.ClosingBodyExit):supervisor.Measurement.exit_transition(stub,8,before,after)
         with self.assertRaisesRegex(ValueError,'unstable'):supervisor.Measurement.exit_transition(stub,8,before,(1,10,True))
+    def test_group_readiness_only_rebuilds_after_original_pin_is_proven_absent(self):
+        leaf=310
+        info=(120,900,True)
+        proof={'pid':leaf,'numeric_path_absent':True}
+        inode=os.stat(__file__)
+        for pinned_stat_gone in (False,True):
+            with self.subTest(pinned_stat_gone=pinned_stat_gone):
+                ledger=dict(samples=[{'sequence':1}])
+                budget=types.SimpleNamespace(previous={leaf:(11,(120,900,False))},
+                    cfg=dict(product_group_recheck=False,readonly_collector_group_recheck=True),
+                    terminal_group_debit=False,work_active=True,owner=100,receipt=ledger)
+                observation={}
+                measurement=types.SimpleNamespace(a=budget,scheduled_periodic=True,unclassified_pid=None,
+                    child=120,leaves={leaf},parents=set(),owed={},known={leaf:(11,info)},obs=observation,
+                    identity=lambda *_:None,check=lambda:None)
+                gone=FileNotFoundError(2,'fixture pinned stat gone')
+                effects=[(info,None),gone if pinned_stat_gone else (info,None)]
+                watcher=types.SimpleNamespace(register=lambda *_:None,
+                    poll=lambda _: [(22,supervisor.select.POLLIN)])
+                measurement.changed=lambda *args: supervisor.Measurement.changed(measurement,*args)
+                with patch.object(supervisor,'clock',return_value=100), \
+                     patch.object(supervisor.os,'fstat',return_value=inode), \
+                     patch.object(supervisor.os,'stat',return_value=inode), \
+                     patch.object(supervisor.os,'pidfd_open',return_value=22), \
+                     patch.object(supervisor.os,'close') as close, \
+                     patch.object(supervisor,'_pidfd_name'), \
+                     patch.object(supervisor,'_stat',side_effect=effects), \
+                     patch.object(supervisor.select,'poll',return_value=watcher), \
+                     patch.object(measurement,'departure',return_value=proof,create=True) as departure:
+                    if pinned_stat_gone:
+                        with self.assertRaises(supervisor.LeafTransition):
+                            supervisor.Measurement.terminal_worker_recheck(measurement,leaf,11,info,1000)
+                        departure.assert_called_once_with(leaf)
+                        self.assertEqual(observation['transition'],proof)
+                    else:
+                        self.assertIsNone(supervisor.Measurement.terminal_worker_recheck(measurement,leaf,11,info,1000))
+                        departure.assert_not_called()
+                        self.assertNotIn('transition',observation)
+                    close.assert_called_once_with(22)
+                self.assertEqual(ledger['terminal_group_recheck_debits'],1)
+
+    def test_incomplete_split_write_has_no_done_acknowledgement(self):
+        with patch.object(supervisor,'_send') as send:
+            for grants in ([],[{}]):
+                with self.assertRaisesRegex(ValueError,'missing split write grant'):
+                    supervisor._acknowledge_grant(None,3,100,done=True,policy={},record={'split_write_grants':grants})
+            send.assert_not_called()
+            supervisor._acknowledge_grant(None,3,100,done=True,policy={},record={'split_write_grants':[{},{}]})
+            send.assert_called_once_with(None,['grant',3,100])
+
     def test_rejects_other_run_even_before_reading_any_snapshot(self):
         with tempfile.TemporaryDirectory() as d:
             with self.assertRaisesRegex(ValueError,'run identity'):
@@ -80,6 +131,8 @@ class LedgerProof(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'relay and collector'):check(fake)
             fake=copy.deepcopy(broker);fake['run_id']='b'*64
             with self.assertRaisesRegex(ValueError,'run identity'):check(fake)
+            fake=copy.deepcopy(broker);fake['worker_unit']='omnigenis-ns-offline-1-3.service'
+            with self.assertRaisesRegex(ValueError,'run identity'):check(fake)
             p=root/'after-observation.json'; v=json.loads(p.read_bytes());v['waited']=1; store(p,v)
             with self.assertRaisesRegex(ValueError,'publisher evidence'):check(broker)
 class SecondPhaseWait(unittest.TestCase):
@@ -93,8 +146,21 @@ class SecondPhaseWait(unittest.TestCase):
         listener=types.SimpleNamespace(settimeout=slices.append)
         def empty(): raise socket.timeout()
         listener.accept=empty
-        with self.assertRaisesRegex(ValueError,'accept deadline'):
-            peer.accept_one(listener,'omnigenis-ns-offline-1-2.service',time.monotonic()+.002,alive=lambda:checks.append(1))
-        self.assertTrue(slices and checks and max(slices)<.05)
+        with patch.object(peer.time,'monotonic',side_effect=[0.0,.02,.08,.1]):
+            with self.assertRaisesRegex(ValueError,'accept deadline'):
+                peer.accept_one(listener,'omnigenis-ns-offline-1-2.service',.1,alive=lambda:checks.append(1))
+        self.assertEqual(len(checks),3)
+        self.assertEqual(slices[:2],[.05,.05])
+        self.assertAlmostEqual(slices[2],.02)
+
+    def test_ready_socket_cannot_do_io_after_deadline(self):
+        for receiving in (False,True):
+            with self.subTest(receiving=receiving):
+                def late_io(_): self.fail('late socket I/O')
+                sock=types.SimpleNamespace(send=late_io,recv_into=late_io)
+                with patch.object(channel.select,'select',return_value=([sock],[],[]) if receiving else ([],[sock],[])), \
+                     patch.object(channel.time,'monotonic',side_effect=[0.0,1.0]):
+                    with self.assertRaisesRegex(TimeoutError,'relay deadline'):
+                        channel._exchange(sock,memoryview(bytearray(1)),receiving=receiving,deadline=1.0,check=lambda:None)
 
 if __name__=='__main__': unittest.main(verbosity=2)

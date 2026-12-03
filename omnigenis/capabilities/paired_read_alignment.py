@@ -1450,7 +1450,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
         active_error = initiating_error
         finalization_error = None
         receipt["wall_seconds"] = round(time.monotonic() - started, 6)
-        pipe_cancellation = None
+        cleanup_cancellation = None
         if proc is not None:
             for stream, stage in ((proc.stdout, "stdout_close"), (proc.stderr, "stderr_close")):
                 try:
@@ -1459,8 +1459,8 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     note_cleanup_failure(stage, cleanup_error)
                     receipt["status"] = "FAIL"
                     receipt.setdefault("diagnostic", "native_execution_failed")
-                    if isinstance(cleanup_error, (KeyboardInterrupt, SystemExit)) and pipe_cancellation is None:
-                        pipe_cancellation = cleanup_error
+                    if isinstance(cleanup_error, (KeyboardInterrupt, SystemExit)) and cleanup_cancellation is None:
+                        cleanup_cancellation = cleanup_error
                     if active_error is None and finalization_error is None:
                         finalization_error = cleanup_error
         if trace is not None:
@@ -1469,6 +1469,8 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                 trace.close()
             except BaseException as cleanup_error:
                 note_cleanup_failure("trace_close", cleanup_error)
+                if isinstance(cleanup_error, (KeyboardInterrupt, SystemExit)) and cleanup_cancellation is None:
+                    cleanup_cancellation = cleanup_error
                 receipt["status"] = "FAIL"
                 receipt.setdefault("diagnostic", cleanup_error.code
                                    if isinstance(cleanup_error, _Failure) else "native_execution_failed")
@@ -1510,8 +1512,8 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     preserved_error.add_note("_run_native.receipt: " + type(storage_error).__name__[:64])
             except BaseException:
                 pass
-        if pipe_cancellation is not None and not isinstance(active_error, (KeyboardInterrupt, SystemExit)):
-            raise pipe_cancellation
+        if cleanup_cancellation is not None and not isinstance(active_error, (KeyboardInterrupt, SystemExit)):
+            raise cleanup_cancellation
         if finalization_error is not None:
             raise finalization_error
     return receipt

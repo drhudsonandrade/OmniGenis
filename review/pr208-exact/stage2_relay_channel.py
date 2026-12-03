@@ -20,6 +20,8 @@ def _exchange(s, buf, *, receiving, deadline, check):
         if left<=0: raise TimeoutError("relay deadline")
         rr,ww,_=select.select([s] if receiving else [], [] if receiving else [s],[],min(left,SLICE))
         if not (rr or ww): continue
+        check()
+        if time.monotonic()>=deadline: raise TimeoutError("relay deadline")
         try: n=s.recv_into(buf) if receiving else s.send(buf)
         except BlockingIOError: continue
         if not n: raise EOFError("relay closed mid-frame")

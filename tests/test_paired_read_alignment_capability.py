@@ -365,11 +365,11 @@ def _fixture_adopt_orphans():
     if lib.prctl(36,1,0,0,0)!=0:
         raise OSError(ctypes.get_errno(),'fixture subreaper')
 
-def _fixture_wait(pid,end):
+def _fixture_wait(pid,end,*,cancelled=None):
     while True:
         r,s=os.waitpid(pid,os.WNOHANG)
         if r: return s
-        if time.monotonic()>=end: return None
+        if (cancelled is not None and cancelled()) or time.monotonic()>=end: return None
         time.sleep(.01)
 
 def _fixture_kill_exact(pid):
@@ -403,17 +403,19 @@ def _fixture_retire_adopted(end):
         time.sleep(.005)
     raise AssertionError('fixture descendants did not retire')
 
-def _fixture_watch(action, budget, w):
+def _fixture_watch(action, budget, w, cancel_r):
     _fixture_adopt_orphans()
     actor=os.fork()
     if actor==0:
         os.close(w)
+        os.close(cancel_r)
         try: action()
         except BaseException as e:
             print(f'fixture actor failure: {type(e).__name__}: {e}',file=sys.stderr,flush=True)
             os._exit(1)
         os._exit(0)
-    status=_fixture_wait(actor,time.monotonic()+budget)
+    status=_fixture_wait(actor,time.monotonic()+budget,
+                         cancelled=lambda: bool(select.select([cancel_r],[],[],0)[0]))
     timeout=status is None
     end=time.monotonic()+3
     if timeout:
@@ -427,28 +429,82 @@ def _fixture_watch(action, budget, w):
 
 def _run_fixture_watchdog(action, *, budget=24):
     if len(os.listdir('/proc/self/task'))!=1: raise AssertionError('fixture watchdog needs a single caller thread')
-    r,w=os.pipe2(os.O_CLOEXEC|os.O_NONBLOCK)
-    pid=os.fork()
+    r,w=os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+    try:
+        cancel_r,cancel_w=os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+    except BaseException:
+        os.close(r); os.close(w)
+        raise
+    try:
+        pid=os.fork()
+    except BaseException:
+        for fd in (r,w,cancel_r,cancel_w): os.close(fd)
+        raise
     if pid==0:
-        os.close(r)
-        try: _fixture_watch(action,budget,w)
+        os.close(r); os.close(cancel_w)
+        try: _fixture_watch(action,budget,w,cancel_r)
         except BaseException as e:
             print(f'fixture watchdog refusal: {type(e).__name__}: {e}',file=sys.stderr,flush=True)
             os._exit(1)
-    os.close(w)
+    os.close(w); os.close(cancel_r)
+    reaped=False
     try:
         end=time.monotonic()+budget+5
         if not select.select([r],[],[],budget+4)[0]:
             raise AssertionError('fixture watchdog not responding')
         raw=os.read(r,128)
         status=_fixture_wait(pid,end)
+        reaped=status is not None
         if status!=0 or not raw: raise AssertionError('fixture watchdog failed')
         label,count=raw.decode().split(':',1)
         return label,int(count)
-    finally: os.close(r)
+    except BaseException as error:
+        # EOF requests cleanup by the watchdog itself, the only owner of its
+        # actor and adopted descendants. Do not signal unrelated processes.
+        os.close(cancel_w)
+        cancel_w=None
+        if not reaped:
+            try:
+                if _fixture_wait(pid,time.monotonic()+5) is None:
+                    error.add_note('fixture watchdog retirement not verified')
+            except BaseException as cleanup_error:
+                error.add_note('fixture watchdog cleanup: '+type(cleanup_error).__name__)
+        raise
+    finally:
+        os.close(r)
+        if cancel_w is not None: os.close(cancel_w)
 
 
 class FixtureWatchdogContractTests(unittest.TestCase):
+    def test_fixture_watchdog_reaps_on_wrapper_cancellation(self):
+        r,w=os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+        parent=os.getpid()
+        real_select=select.select
+        cancelled=KeyboardInterrupt()
+        observed=[]
+        def actor():
+            os.write(w,str(os.getpid()).encode())
+            time.sleep(15)
+        def interrupt(read,write,err,timeout):
+            if os.getpid()==parent:
+                if not real_select([r],[],[],2)[0]:
+                    self.fail('watchdog actor did not start')
+                observed.append(int(os.read(r,32)))
+                raise cancelled
+            return real_select(read,write,err,timeout)
+        try:
+            with patch.object(select,'select',side_effect=interrupt):
+                with self.assertRaises(KeyboardInterrupt) as caught:
+                    _run_fixture_watchdog(actor,budget=12)
+            self.assertIs(caught.exception,cancelled)
+            self.assertEqual(len(observed),1)
+            with self.assertRaises(ProcessLookupError):
+                os.pidfd_open(observed[0])
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(-1,os.WNOHANG)
+        finally:
+            os.close(r); os.close(w)
+
     def test_fixture_watchdog_recovers_stalled_actor_and_adopted_child(self):
         r, w = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
         try:
@@ -563,6 +619,45 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
             runtime_guard=guard, execution_role="SCIENTIFIC_EXECUTOR",
             cpu=min(os.sched_getaffinity(0)))
         return value, work
+
+    def test_trace_close_cancellation_wins_over_ordinary_pipe_failure(self):
+        class Guard:
+            executable_fd, loader_fd=71,72
+        class Stream:
+            def __init__(self,error=None): self.error=error
+            def fileno(self): return -1
+            def close(self):
+                if self.error is not None: raise self.error
+        class Selector:
+            def __enter__(self): return self
+            def __exit__(self,*args): return False
+            def register(self,*args): pass
+            def select(self,**kwargs): return ()
+            def get_map(self): return {}
+        for cancellation in (KeyboardInterrupt(),SystemExit(7)):
+            with self.subTest(cancellation=type(cancellation).__name__), tempfile.TemporaryDirectory() as d:
+                work=Path(d).resolve()
+                def close_trace(): raise cancellation
+                trace=SimpleNamespace(start=lambda _:None,drain=lambda:0,leader_exit=0,
+                    leader_usage=SimpleNamespace(ru_maxrss=0,ru_utime=0,ru_stime=0),
+                    tids=set(),finish=lambda:None,receipt=lambda:{},close=close_trace)
+                child=SimpleNamespace(pid=123,stdout=Stream(OSError('pipe close')),stderr=Stream())
+                with patch.object(self.api,'_RuntimeGuard',Guard), \
+                     patch.object(self.api,'_RuntimeTrace',return_value=trace), \
+                     patch.object(self.api.fcntl,'fcntl',return_value=255), \
+                     patch.object(self.api.os,'set_blocking'), \
+                     patch.object(self.api.subprocess,'Popen',return_value=child), \
+                     patch.object(self.api.selectors,'DefaultSelector',return_value=Selector()), \
+                     patch.object(self.api,'_group_usage',return_value=(0,0,[])):
+                    with self.assertRaises(type(cancellation)) as caught:
+                        self.api._run_native(['/proc/self/fd/71'],cwd=work,deadline=time.monotonic()+5,
+                            limits=self.small_limits(),stdout_path=work/'out',stderr_path=work/'err',
+                            runtime_guard=Guard())
+                self.assertIs(caught.exception,cancellation)
+                receipt=json.loads((work/'out.receipt.json').read_bytes())
+                self.assertEqual(receipt['status'],'FAIL')
+                self.assertEqual([row['stage'] for row in receipt['cleanup_failure']['errors']],
+                                 ['stdout_close','trace_close'])
 
     def small_limits(self, *, rss=256 * 1024**2, wall=5):
         return self.api._CommandLimits(
