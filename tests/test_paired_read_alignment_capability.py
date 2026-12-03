@@ -395,6 +395,7 @@ def _fixture_retire_adopted(end):
     with open(f'/proc/self/task/{os.getpid()}/children','rb') as f:
         path=f.name
     retired=0
+    signaled = set()
     while time.monotonic()<end:
         with open(path,'rb') as f: raw=f.read(8193)
         if len(raw)>8192: raise AssertionError('fixture descendant set too large')
@@ -405,14 +406,31 @@ def _fixture_retire_adopted(end):
             if found is not None:
                 children=[found.si_pid]
         for pid in children:
+            if pid in signaled:
+                continue
+            if time.monotonic() >= end:
+                break
             try:
                 _fixture_kill_exact(pid)
-                status=_fixture_wait(pid,end)
             except (ProcessLookupError,ChildProcessError):
                 continue
-            if status is None: break
-            retired+=1
-        time.sleep(.005)
+            signaled.add(pid)
+        # A slow child must not consume the shared wait allowance before its
+        # siblings have received their stop request and had their exit observed.
+        for pid in tuple(signaled):
+            if time.monotonic() >= end:
+                break
+            try:
+                waited, _ = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                signaled.remove(pid)
+            else:
+                if waited:
+                    signaled.remove(pid)
+                    retired += 1
+        remaining = end - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(.005, remaining))
     raise AssertionError('fixture descendants did not retire')
 
 def _fixture_watch(action, budget, w, cancel_r, actor_mask, stop_fd, ready_fd=None):
@@ -587,6 +605,39 @@ def _retire_fixture_probe(run,request_stop,child_pin,error):
 
 
 class FixtureWatchdogContractTests(unittest.TestCase):
+    def test_adopted_children_are_all_signaled_before_waiting(self):
+        first, second = 51001, 51002
+        for stalled in (False, True):
+            with self.subTest(stalled=stalled):
+                clock, children, events = [0.0], [first, second], []
+                def census(path, mode):
+                    stream = io.BytesIO(' '.join(map(str, children)).encode())
+                    stream.name = path
+                    return stream
+                def wait(pid, flags):
+                    self.assertEqual(flags, os.WNOHANG)
+                    events.append(('wait', pid))
+                    if pid == first and (stalled or clock[0] == 0):
+                        return 0, 0
+                    children.remove(pid)
+                    return pid, 0
+                def sleep(delay):
+                    self.assertGreater(delay, 0)
+                    clock[0] += delay
+                with patch('builtins.open', side_effect=census), \
+                     patch(__name__+'._fixture_kill_exact', side_effect=lambda pid: events.append(('signal', pid))), \
+                     patch.object(os, 'waitpid', side_effect=wait), patch.object(os, 'waitid', side_effect=ChildProcessError), \
+                     patch.object(time, 'monotonic', side_effect=lambda: clock[0]), patch.object(time, 'sleep', side_effect=sleep):
+                    if stalled:
+                        with self.assertRaisesRegex(AssertionError, 'fixture descendants did not retire'):
+                            _fixture_retire_adopted(0.025)
+                    else:
+                        self.assertEqual(_fixture_retire_adopted(0.025), 2)
+                signals = [('signal', first), ('signal', second)]
+                self.assertEqual(events[:2], signals)
+                self.assertEqual([event for event in events if event[0] == 'signal'], signals)
+                self.assertEqual(children, [first] if stalled else [])
+
     def test_fallback_confirms_exit_on_received_pidfd(self):
         pin = 88001
         for events in ({pin: select.POLLIN}, {}, OSError('poll failed')):
@@ -1034,6 +1085,29 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
 
         self.check_owner_close_precedence(make_resources, "_ObservedResources.close")
 
+    def test_index_view_close_preserves_first_cancellation(self):
+        def make_view():
+            members = (('first', 31, {}), ('alias', 31, {}))
+            return self.api._IndexView(self.work, 33, 32, (), (), members, {}, retired=True)
+
+        self.check_owner_close_precedence(make_view, '_IndexView.close')
+        for retire_error, close_error, winner in ((OSError(), SystemExit(7), 'close'),
+                                                 (KeyboardInterrupt(), SystemExit(7), 'retire')):
+            with self.subTest(retire=type(retire_error).__name__):
+                view = make_view()
+                observed = self.api._ObservedResources((), {}, {}, (), self.work, (34,), index_view=view)
+                expected = close_error if winner == 'close' else retire_error
+                with patch.object(view, 'retire', side_effect=retire_error), \
+                     patch.object(self.api.os, 'close', side_effect=[close_error, None, None, None]) as close:
+                    with self.assertRaises(type(expected)) as caught:
+                        observed.close()
+                    self.assertIs(caught.exception, expected)
+                    observed.close()
+                    view.close()
+                self.assertEqual([call.args for call in close.call_args_list], [(31,), (32,), (33,), (34,)])
+                self.assertIn('_IndexView.retire: '+type(retire_error).__name__, expected.__notes__)
+                self.assertIn('_ObservedResources.index_close: '+type(expected).__name__, expected.__notes__)
+
     def test_receipt_storage_preserves_an_earlier_cancellation(self):
         for early in (True,False):
             with self.subTest(early=early), tempfile.TemporaryDirectory() as d:
@@ -1189,17 +1263,21 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
     def test_untraced_expired_entry_confirms_group_after_adopted_wait(self):
         pid, worker = 42001, 42002
         usage = SimpleNamespace(ru_maxrss=0, ru_utime=0, ru_stime=0)
-        for outcome in ('empty', 'survivor', 'interrupted'):
+        for outcome in ('empty', 'survivor', 'interrupted', 'timely', 'wait_crosses', 'scan_crosses'):
             with self.subTest(outcome=outcome):
                 work = self.work / outcome
                 work.mkdir()
                 stream = SimpleNamespace(fileno=lambda: 0, close=lambda: None)
                 proc = SimpleNamespace(pid=pid, stdout=stream, stderr=stream)
                 clock, scans, waits = [100], [], []
-                scheduled = iter((101, 106.035))
+                early = outcome in ('timely', 'wait_crosses', 'scan_crosses')
+                entry = 105.995 if early else 106.035
+                scheduled = iter((101, entry))
                 cancelled = KeyboardInterrupt()
                 def select_ready(*, timeout):
                     clock[0] = next(scheduled)
+                    if early and clock[0] == entry:
+                        raise self.api._Failure('deadline_exceeded')
                     return []
                 def wait(target, flags):
                     self.assertEqual(flags, os.WNOHANG)
@@ -1209,12 +1287,16 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                     self.assertEqual(target, -pid)
                     if outcome == 'interrupted':
                         raise cancelled
+                    if outcome == 'wait_crosses':
+                        clock[0] = 106.035
                     return worker, signal.SIGKILL, usage
                 def members(group):
                     self.assertEqual(group, pid)
                     scans.append(clock[0])
                     if len(waits) == 1:
                         return 0, 0, [worker]
+                    if outcome == 'scan_crosses':
+                        clock[0] = 106.035
                     return 0, 0, [worker+1] if outcome == 'survivor' else []
                 with patch.object(self.api.subprocess, 'Popen', return_value=proc), \
                      patch.object(self.api.selectors, 'DefaultSelector') as selectors, \
@@ -1229,18 +1311,20 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                     with self.assertRaises(KeyboardInterrupt if outcome == 'interrupted' else self.api._Failure) as caught:
                         self.api._run_native([sys.executable, '-c', 'pass'], cwd=work, deadline=130,
                             limits=self.small_limits(wall=1), stdout_path=work/'out', stderr_path=work/'err')
-                self.assertEqual(waits, [(pid, 101), (-pid, 106.035)])
-                self.assertEqual(scans, [101, 106.035] + ([] if outcome == 'interrupted' else [106.035]))
+                self.assertEqual(waits, [(pid, 101), (-pid, entry)])
+                normal_scans = [101] if early else [101, entry]
+                self.assertEqual(scans, normal_scans + ([] if outcome in ('interrupted', 'wait_crosses') else [entry]))
                 receipt = json.loads((work/'out.receipt.json').read_text())
                 self.assertEqual(receipt['diagnostic'], 'deadline_exceeded')
                 self.assertEqual(receipt['exit_code'], -signal.SIGKILL)
-                if outcome == 'empty':
+                if outcome in ('empty', 'timely'):
                     self.assertNotIn('cleanup_failure', receipt)
                 else:
                     failure = receipt['cleanup_failure']
                     self.assertFalse(failure['group_exit_verified'])
                     self.assertIsNone(failure['unreaped_leader_pid'])
-                    self.assertEqual(failure['remaining_group_member_ids'], [worker+1] if outcome == 'survivor' else None)
+                    expected_members = {'survivor': [worker+1], 'scan_crosses': []}.get(outcome)
+                    self.assertEqual(failure['remaining_group_member_ids'], expected_members)
                     if outcome == 'interrupted':
                         self.assertIs(caught.exception, cancelled)
 

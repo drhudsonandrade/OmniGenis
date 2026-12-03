@@ -13,6 +13,179 @@ import supervisor_namespace_overlap_v2 as supervisor
 import verify_stage2_relay_read as verifier
 
 class Boundaries(unittest.TestCase):
+    def test_adoptee_close_failure_keeps_other_original_pins_in_bounded_drain(self):
+        for outcome in ('clean','first close','both closes','later proof','cutoff'):
+            with self.subTest(outcome=outcome):
+                now=20
+                account=supervisor.Accounting(10,100,8192,dict(interval_ns=20,grace_ns=10,reap_ns=40,lib=None))
+                first,second=account.owner+2,account.owner+3
+                handles={first:62,second:64}
+                usage=types.SimpleNamespace(ru_maxrss=1,ru_utime=0,ru_stime=0)
+                closed,acquired,targets,reaped=[],[],[],[]
+                ready=False
+                close_error=OSError(5,'first adoptee pin close')
+                second_close=OSError(9,'second adoptee pin close')
+                proof_error=ValueError('second adoptee lost identity')
+                def make_pin(pid,proc,handle):
+                    self.assertEqual((proc,handle),(handles[pid]-1,handles[pid]))
+                    acquired.append(pid)
+                    def prove(account,before):
+                        before()
+                        if ready: targets.append((pid,proc,handle))
+                        if ready and pid==second and outcome=='later proof': raise proof_error
+                        return {'pid':pid,'terminal':ready}
+                    return types.SimpleNamespace(birth=11,proc_id=(1,proc),handle=handle,retirement_proof=prove)
+                def mark_ready(readers,*args):
+                    nonlocal ready
+                    self.assertEqual(readers,[handles[first],handles[second]])
+                    ready=True
+                    return readers,[],[]
+                def reap(pid,options):
+                    self.assertEqual(options,os.WNOHANG|supervisor.WALL)
+                    reaped.append(pid)
+                    return pid,0,usage
+                def close(fd):
+                    nonlocal now
+                    closed.append(fd)
+                    if fd==handles[first] and outcome!='clean':
+                        if outcome=='cutoff': now=60
+                        raise close_error
+                    if fd==handles[second] and outcome=='both closes': raise second_close
+                def remaining(*args,**kwargs):
+                    return [pid for pid in (first,second) if pid not in reaped]
+                child=supervisor.Custody(account)
+                child.pid=account.owner+1
+                child.waited=child.set_here=child.wake_eof=child.peer_eof=True
+                account.receipt['body_wait4']={'returned_ns':20}
+                with supervisor.ExitStack() as fixtures:
+                    for name,value in (('clock',lambda:now),('DirectPin',make_pin),('_root_view',remaining),
+                                       ('_empty_wait',lambda:not remaining()),('_prctl',lambda *args:None),
+                                       ('_flag',lambda *args:0)):
+                        fixtures.enter_context(patch.object(supervisor,name,value))
+                    for name,value in (('open',lambda path,flags:handles[int(path.rsplit('/',1)[1])]-1),
+                                       ('pidfd_open',lambda pid,flags:handles[pid]),('wait4',reap),('close',close)):
+                        fixtures.enter_context(patch.object(os,name,value))
+                    fixtures.enter_context(patch.object(supervisor.select,'select',side_effect=mark_ready))
+                    stop=fixtures.enter_context(patch.object(signal,'pidfd_send_signal'))
+                    receipt=account.latch(ValueError('original refusal')).receipt
+                    if outcome=='clean':
+                        child.retire(None,None)
+                    else:
+                        with self.assertRaises(OSError) as caught: child.retire(None,None)
+                        self.assertIs(caught.exception,close_error)
+                    stop.assert_not_called()
+                self.assertEqual(acquired,[first,second])
+                self.assertEqual(closed,[62,61,64,63])
+                self.assertEqual(targets,[(first,61,62)]+([] if outcome=='cutoff' else [(second,63,64)]))
+                expected=[first] if outcome in ('later proof','cutoff') else [first,second]
+                self.assertEqual(reaped,expected)
+                retirement=receipt['retirement']
+                self.assertEqual([row['wait4']['pid'] for row in retirement['adoptees'] if 'wait4' in row],expected)
+                self.assertEqual(retirement['quarantine'],outcome!='clean')
+                self.assertEqual(retirement['status'],'REFUSED_RETIRED' if outcome=='clean' else 'RETIREMENT_UNCONFIRMED')
+                self.assertEqual(retirement['adoptees'][0].get('pin_close_error'),None if outcome=='clean' else repr(close_error))
+                self.assertEqual(retirement['adoptees'][1].get('pin_close_error'),repr(second_close) if outcome=='both closes' else None)
+                secondary={'both closes':second_close,'later proof':proof_error,
+                           'cutoff':ValueError('shared retirement cutoff exhausted')}.get(outcome)
+                self.assertEqual(receipt['cleanup'],['secondary: '+repr(secondary)] if secondary else [])
+                self.assertEqual(receipt['failure'],'ValueError: original refusal')
+
+    def test_closing_scan_cutoff_guards_pin_proof_and_final_waitid(self):
+        inode=os.stat_result((0,1,2,1,0,0,0,0,0,0))
+        ns=(inode.st_dev,inode.st_ino)
+        uid=1000
+        for stage in ('proc.path','fdinfo1.open','fdinfo1.data','fdinfo1.eof','stat1.data','status1.data',
+                      'ns/pid','task.open','task.scandir','task.first','task.end','fdinfo2.link',
+                      'cancelled','timely','returned at cutoff','returned late'):
+            with self.subTest(stage=stage):
+                now=110
+                cancelled=False
+                account=supervisor.Accounting(90,400,8192,dict(interval_ns=80,max_scan_ns=20,max_gap_ns=100,
+                    reap_ns=50,uid=uid,gid=uid,pid_ns=ns,user_ns=ns,cancelled=lambda:'during proof' if cancelled else None))
+                account.active_scan={'start_ns':100}
+                pid,handle=account.owner+1,22
+                pin=object.__new__(supervisor.DirectPin)
+                pin.pid,pin.handle,pin.proc,pin.birth=pid,handle,21,9
+                pin.proc_id=pin.handle_id=[inode.st_dev,inode.st_ino,inode.st_mode]
+                child=types.SimpleNamespace(pid=pid,handle=handle,pin=pin)
+                terminal=types.SimpleNamespace(si_pid=pid,si_code=os.CLD_EXITED,si_status=0)
+                fields=['Z']+['0']*21
+                fields[1],fields[19]=str(account.owner),'9'
+                lines=[f'Tgid: {pid}',f'NSpid: {pid}','TracerPid: 0',f'Uid: {uid} {uid} {uid} {uid}',
+                       f'Gid: {uid} {uid} {uid} {uid}']+[f'{k}: 0' for k in ('CapInh','CapPrm','CapEff','CapAmb')]
+                data={'fdinfo':f'Pid: {pid}\nNSpid: {pid}\nflags: 00\n'.encode(),
+                      'stat':(f'{pid} (child) '+' '.join(fields)).encode(),'status':'\n'.join(lines).encode()}
+                events,counts,opened=[],{},{}
+                def event(name):
+                    nonlocal now,cancelled
+                    events.append((name,now))
+                    if name==stage: now=120
+                    if name=='fdinfo2.link' and stage=='cancelled': cancelled=True
+                    if name=='closing.wait' and stage in ('returned at cutoff','returned late'):
+                        now=120 if stage=='returned at cutoff' else 121
+                def ready(readers,*args):
+                    nonlocal now
+                    now=119
+                    return readers,[],[]
+                def open_file(path,flags,*,dir_fd=None):
+                    kind='fdinfo' if path.startswith('/proc/self/fdinfo/') else path
+                    self.assertIn(kind,(*data,'task'))
+                    counts[kind]=counts.get(kind,0)+1
+                    name=kind if kind=='task' else f'{kind}{counts[kind]}'
+                    event(name+'.open')
+                    fd=100+sum(counts.values())
+                    opened[fd]=[kind,name,False]
+                    return fd
+                def read_file(fd,size):
+                    kind,name,consumed=opened[fd]
+                    event(name+('.eof' if consumed else '.data'))
+                    opened[fd][2]=True
+                    return b'' if consumed else data[kind]
+                def named_stat(path,**kwargs):
+                    event('proc.path' if path.startswith('/proc/') else path)
+                    return inode
+                def descriptor_stat(fd):
+                    event('pinned.fstat')
+                    return inode
+                def readlink(path):
+                    self.assertEqual(path,'/proc/self/fd/'+str(handle))
+                    event(f'fdinfo{counts["fdinfo"]}.link')
+                    return 'anon_inode:[pidfd]'
+                @contextmanager
+                def scandir(fd):
+                    self.assertEqual(opened[fd][0],'task')
+                    event('task.scandir')
+                    def entries():
+                        event('task.first')
+                        yield types.SimpleNamespace(name=str(pid))
+                        event('task.end')
+                    yield entries()
+                waits=[]
+                def wait(kind,fd,options):
+                    self.assertEqual((kind,fd,options),(os.P_PIDFD,handle,supervisor.OBSERVE))
+                    event('closing.wait' if waits else 'identity.wait')
+                    waits.append(fd)
+                    return terminal
+                with supervisor.ExitStack() as fixtures:
+                    fixtures.enter_context(patch.object(supervisor,'clock',side_effect=lambda:now))
+                    fixtures.enter_context(patch.object(supervisor.select,'select',side_effect=ready))
+                    for key,operation in (('open',open_file),('read',read_file),('close',opened.pop),
+                                          ('stat',named_stat),('fstat',descriptor_stat),('readlink',readlink),
+                                          ('scandir',scandir),('waitid',wait)):
+                        fixtures.enter_context(patch.object(os,key,operation))
+                    if stage in ('timely','returned at cutoff'):
+                        result=supervisor._prove_closing_exit(account,child)
+                        self.assertEqual((result['checked_ns'],result['pid'],result['proof']['terminal']),(now,pid,True))
+                    else:
+                        reason='parent cancellation' if stage=='cancelled' else 'late closing terminal proof'
+                        with self.assertRaisesRegex(ValueError,reason): supervisor._prove_closing_exit(account,child)
+                self.assertFalse(opened,'a proof descriptor was left open')
+                self.assertTrue(all(start<120 for _,start in events),events)
+                if stage not in ('cancelled','timely','returned at cutoff','returned late'):
+                    self.assertEqual(events[-1][0],stage)
+                if stage in ('fdinfo2.link','cancelled'): self.assertEqual(waits,[handle])
+                if stage in ('timely','returned at cutoff','returned late'): self.assertEqual(waits,[handle,handle])
+
     def test_flat_census_preserves_duplication_refusal_during_member_close(self):
         for fail_dup,fail_close in ((True,True),(True,False),(False,True),(False,False)):
             with self.subTest(dup=fail_dup,close=fail_close), tempfile.TemporaryDirectory() as directory:
@@ -1295,18 +1468,29 @@ class Boundaries(unittest.TestCase):
     def test_closing_body_requires_timely_successful_exit_on_its_original_pidfd(self):
         account=types.SimpleNamespace(active_scan={'start_ns':100},last_start=80,deadline=400,
                                       cfg={'max_scan_ns':35,'max_gap_ns':100,'reap_ns':50})
-        pin=types.SimpleNamespace(birth=9,proof=lambda *_:{'terminal':True})
+        def prove(account,before):
+            before()
+            return {'terminal':True}
+        pin=types.SimpleNamespace(birth=9,proof=prove)
         child=types.SimpleNamespace(pid=8,handle=22,pin=pin)
         for ready, waited, final_time, success in ((True,(8,os.CLD_EXITED,0),134,True),
                 (False,None,132,False),(True,None,132,False),(True,(9,os.CLD_EXITED,0),132,False),
                 (True,(8,os.CLD_EXITED,1),132,False),(True,(8,os.CLD_KILLED,9),132,False),
                 (True,(8,os.CLD_EXITED,0),136,False)):
             with self.subTest(ready=ready,waited=waited,final_time=final_time):
-                times=iter([120,130,final_time])
-                account.check=lambda:next(times)
+                now=120
+                account.check=lambda:now
                 terminal=types.SimpleNamespace(si_pid=waited[0],si_code=waited[1],si_status=waited[2]) if waited else None
-                with patch.object(supervisor.select,'select',return_value=([22] if ready else [],[],[])) as poll, \
-                     patch.object(supervisor.os,'waitid',return_value=terminal) as witness:
+                def observe_readiness(*args):
+                    nonlocal now
+                    now=130
+                    return ([22] if ready else [],[],[])
+                def observe_exit(*args):
+                    nonlocal now
+                    now=final_time
+                    return terminal
+                with patch.object(supervisor.select,'select',side_effect=observe_readiness) as poll, \
+                     patch.object(supervisor.os,'waitid',side_effect=observe_exit) as witness:
                     if success:
                         self.assertEqual(supervisor._prove_closing_exit(account,child)['checked_ns'],134)
                     else:
@@ -1648,7 +1832,8 @@ class Boundaries(unittest.TestCase):
     def check_work_grant_return(self,kind):
         send,receive=supervisor._send,supervisor._receive
         validate=supervisor._accept_exchange_grant
-        # Requests start at 110. The grant must be received before 210.
+        # Requests start at 110. Receipt must precede 210; dispatch has its own reserve.
+        # Each row records the grant sample, receipt time and later dispatch time.
         cases=(
             (130,139,139,210,False,None),
             (130,140,140,210,False,'dispatch lacks next-scan and shared cleanup reserve'),
@@ -1656,12 +1841,12 @@ class Boundaries(unittest.TestCase):
             (130,170,170,400,False,None),
             (130,171,171,400,False,'dispatch lacks next scan freshness reserve'),
             (190,209,209,500,False,None),
-            (190,220,220,500,False,None),
+            (190,192,220,500,False,None),
             (208,210,210,500,False,'stale or invalid admission'),
-            (190,231,231,500,True,'body cancellation'),
+            (190,192,231,500,True,'body cancellation'),
         )
-        for sample,validated,dispatch,deadline,cancel,error in cases:
-            with self.subTest(sample=sample,validated=validated,dispatch=dispatch,deadline=deadline,cancel=cancel), \
+        for sample,received,dispatch,deadline,cancel,error in cases:
+            with self.subTest(sample=sample,received=received,dispatch=dispatch,deadline=deadline,cancel=cancel), \
                  self.child_protocol() as protocol:
                 fixtures,child,parent,root_handle,wake=protocol
                 now=80
@@ -1672,9 +1857,10 @@ class Boundaries(unittest.TestCase):
                     packet=receive(sock)
                     if packet[:2]==['grant',1]:
                         now=110
+                    elif packet[:2]==['grant',2]:
+                        now=received
                     return packet
                 def child_send(sock,packet):
-                    nonlocal now
                     send(sock,packet)
                     op,n,value=receive(parent)
                     packets.append([op,n,value])
@@ -1682,15 +1868,13 @@ class Boundaries(unittest.TestCase):
                         send(parent,['bootstrap',1,100])
                         send(parent,['grant',1,110])
                     elif op==kind:
-                        now=sample+2
                         send(parent,['grant',n,[sample,sample+1]])
                     elif op=='done':
                         send(parent,['grant',n,now])
                 def validate_grant(op,*args):
-                    nonlocal now,probe_due
+                    nonlocal probe_due
                     validate(op,*args)
                     if op==kind:
-                        now=validated
                         probe_due=True
                 def cancelled():
                     nonlocal now,probe_due
@@ -1724,6 +1908,20 @@ class Boundaries(unittest.TestCase):
 
     def test_validate_helper_rechecks_cancellation_and_reserve_before_return(self):
         self.check_work_grant_return('validate-helper')
+
+    def test_work_grant_fixture_distinguishes_receipt_from_dispatch(self):
+        reserve=supervisor._grant_reserve
+        for kind in ('ask','validate-helper'):
+            with self.subTest(kind=kind):
+                stamps=[]
+                def record(cfg,now,sample,deadline):
+                    if sample==130 and deadline==210:
+                        stamps.append(now)
+                    return reserve(cfg,now,sample,deadline)
+                with patch.object(supervisor,'_grant_reserve',side_effect=record):
+                    self.check_work_grant_return(kind)
+                # Timely twice, refused at receipt, then timely receipt and refused dispatch.
+                self.assertEqual(stamps,[139,139,140,139,140])
 
     def test_receiver_rechecks_sample_freshness_at_delivery(self):
         cfg = dict(interval_ns=10, max_scan_ns=15, max_gap_ns=50, reap_ns=5)
@@ -1878,6 +2076,54 @@ class Boundaries(unittest.TestCase):
                     read.assert_called_once_with(sock)
                 self.assertNotIn('headroom_admission',account.receipt)
 
+
+    def test_pair_cli_reports_failed_refusal_checkpoint(self):
+        import io, pathlib, runpy
+        from contextlib import redirect_stderr
+        import reader_evidence_binding
+        unit='omnigenis-ns-offline-1-2.service'
+        for storage_fails in (False,True):
+            with self.subTest(storage_fails=storage_fails), self.isolated_pair_observer() as (out,manifest,approved,_):
+                inventory=manifest.parent
+                # Execute the public script in this disposable qualification bundle.
+                program=inventory/'pair_namespace_relay_read.py'
+                program.write_bytes(Path(pair.__file__).read_bytes())
+                (inventory/'supervisor_namespace_overlap_v2.py').touch()
+                source=out/'source'; source.mkdir()
+                for name in ('reader_base_replay.py','verify_reader_recheck_candidate.py'):
+                    (source/name).touch()
+                redirected=types.ModuleType('pathlib')
+                redirected.__dict__.update(vars(pathlib))
+                def cli_path(*parts):
+                    return out if parts==('/run/ogn-stage2-output',) else Path(*parts)
+                redirected.Path=cli_path
+                root=out/'pair-scratch-ns-1-2'
+                refusal=root/'refusal-before.json'
+                original_open=Path.open
+                def open_file(path,*args,**kwargs):
+                    if storage_fails and path==refusal: raise PermissionError('private storage detail')
+                    return original_open(path,*args,**kwargs)
+                proc=unittest.mock.Mock(pid=123,returncode=0)
+                proc.communicate.return_value=(b'{}',b'')
+                stderr=io.StringIO()
+                argv=[str(program),'pair',unit,str(root),approved,'fixture-namespace','1','a'*64]
+                with patch.dict(sys.modules,{'pathlib':redirected}), patch.object(sys,'path',sys.path.copy()), \
+                     patch.object(sys,'argv',argv), patch.object(Path,'open',open_file), \
+                     patch.object(os,'waitid',side_effect=ChildProcessError), \
+                     patch.object(subprocess,'Popen',return_value=proc) as launch, \
+                     patch.object(reader_evidence_binding,'verify',side_effect=ValueError('fixture verification')), \
+                     redirect_stderr(stderr), self.assertRaises(SystemExit) as stopped:
+                    runpy.run_path(str(program),run_name='__main__')
+                self.assertEqual(stopped.exception.code,72)
+                launch.assert_called_once()
+                self.assertFalse((root/'before-full.json').exists())
+                lines=['verification refused; no next phase']
+                if storage_fails:
+                    lines.append('refusal checkpoint failed: PermissionError')
+                    self.assertFalse(refusal.exists())
+                else:
+                    self.assertEqual(json.loads(refusal.read_bytes()),dict(refusal='fixture verification',admission=False))
+                self.assertEqual(stderr.getvalue().splitlines(),lines)
 
     def test_final_phase_refusals_checkpoint_before_success_files(self):
         for fault in ('missing','hash','namespace','native','between phases','success'):
@@ -2064,33 +2310,42 @@ class Boundaries(unittest.TestCase):
         with stream, other, \
              patch.object(peer, 'verify_unit', return_value=actual_group), \
              patch.object(os, 'pidfd_open', side_effect=AssertionError('peer bound by numeric lookup')):
-            # The original process is our own live process, with a real kernel socket.
-            for supported in (True, False):
-                with self.subTest(supported=supported):
-                    pins = []
-                    def get(level, name, *args):
-                        if name == option:
-                            if not supported:
-                                raise OSError(errno.ENOPROTOOPT, 'socket peer pidfd unavailable')
-                            pin = stream.getsockopt(level, name, *args)
-                            pins.append(pin)
-                            return pin
-                        return stream.getsockopt(level, name, *args)
-                    endpoint = types.SimpleNamespace(getsockopt=get)
-                    if not supported:
-                        with self.assertRaises(OSError) as caught:
-                            peer.check_peer(endpoint, 'unittest', uid=os.getuid(), gid=os.getgid())
-                        self.assertEqual(caught.exception.errno, errno.ENOPROTOOPT)
-                        continue
-                    pin = peer.check_peer(endpoint, 'unittest', uid=os.getuid(), gid=os.getgid())
+            pins = []
+            def get(level, name, *args):
+                if name == option:
                     try:
-                        self.assertEqual(pins, [pin])
-                        self.assertEqual(os.readlink(f'/proc/self/fd/{pin}'), 'anon_inode:[pidfd]')
-                        self.assertFalse(os.get_inheritable(pin))
-                        self.assertIn(f'Pid:\t{os.getpid()}', Path(f'/proc/self/fdinfo/{pin}').read_text().splitlines())
-                    finally:
-                        os.close(pin)
+                        pin = stream.getsockopt(level, name, *args)
+                    except OSError as exc:
+                        if exc.errno != errno.ENOPROTOOPT: raise
+                        self.fail('boundary qualification requires a Linux kernel with AF_UNIX SO_PEERPIDFD')
+                    pins.append(pin)
+                    return pin
+                return stream.getsockopt(level, name, *args)
+            endpoint = types.SimpleNamespace(getsockopt=get)
+            pin = peer.check_peer(endpoint, 'unittest', uid=os.getuid(), gid=os.getgid())
+            try:
+                self.assertEqual(pins, [pin])
+                self.assertEqual(os.readlink(f'/proc/self/fd/{pin}'), 'anon_inode:[pidfd]')
+                self.assertFalse(os.get_inheritable(pin))
+                self.assertIn(f'Pid:\t{os.getpid()}', Path(f'/proc/self/fdinfo/{pin}').read_text().splitlines())
+            finally:
+                os.close(pin)
 
+    def test_peer_pin_refuses_when_kernel_option_is_unavailable(self):
+        import errno
+        unit='omnigenis-ns-offline-1-2.service'
+        credentials=peer.CREDS.pack(os.getpid(),os.getuid(),os.getgid())
+        unavailable=OSError(errno.ENOPROTOOPT,'socket peer pidfd unavailable')
+        endpoint=unittest.mock.Mock()
+        endpoint.getsockopt.side_effect=(credentials,unavailable)
+        with patch.object(socket,'SO_PEERPIDFD',77,create=True), \
+             patch.object(os,'pidfd_open',side_effect=AssertionError('unexpected numeric lookup')):
+            with self.assertRaises(OSError) as caught:
+                peer.check_peer(endpoint,unit,uid=os.getuid(),gid=os.getgid())
+        self.assertIs(caught.exception,unavailable)
+        self.assertEqual(endpoint.getsockopt.call_args_list,[
+            unittest.mock.call(socket.SOL_SOCKET,socket.SO_PEERCRED,peer.CREDS.size),
+            unittest.mock.call(socket.SOL_SOCKET,77)])
 
     def test_replacement_refusal_starts_retirement_before_pin_rollback(self):
         for failure_at,previous_stamp in (('duplicate',None),('duplicate',32),('old close',None)):

@@ -295,4 +295,5 @@ if __name__=='__main__':
         elif len(sys.argv)==11 and sys.argv[1]=='reader': reader(*sys.argv[2:])
         else: raise RuntimeError('unsupported qualification entry')
     except RuntimeError as e:
-        print(str(e),file=sys.stderr);raise SystemExit(72)
+        print(str(e),*getattr(e,'__notes__',()),sep='\n',file=sys.stderr)
+        raise SystemExit(72)

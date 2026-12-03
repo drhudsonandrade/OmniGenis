@@ -1453,7 +1453,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                 while first_observation or time.monotonic() <= cleanup_deadline:
                     # Normal shutdown can use all of its budget with the leader
                     # reaped and one adopted child still awaiting its final wait.
-                    confirm_initial_group = first_observation and reaped
+                    confirm_initial_group = first_observation and reaped and time.monotonic() >= cleanup_deadline
                     first_observation = False
                     wait_interrupted = False
                     if wait_children:
@@ -1865,7 +1865,8 @@ class _IndexView:
                 try:
                     os.close(fd)
                 except BaseException as error:
-                    if failure is None:
+                    if failure is None or (isinstance(error, (KeyboardInterrupt, SystemExit))
+                                           and not isinstance(failure, (KeyboardInterrupt, SystemExit))):
                         failure = error
                     if len(notes) < 8:
                         notes.append("_IndexView.close: " + type(error).__name__[:64])

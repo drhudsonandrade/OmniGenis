@@ -4,6 +4,20 @@ Do not merge this review branch. Base is the exact PR #208 commit d11d64f9fbdaa7
 
 Review checks requested: storage and cancellation precedence; pipe lifetime; recorded-CPU test and process-only watchdog; exact readonly request whitelist; fresh peer and service binding; strict timing and receipt/custody verification. Prior evidence: 28 target tests per mode in isolation and 28/28 matched GitHub reads in the separate stage-2 proof. Not approval for H17, GREEN, Q18, or merge.
 
+### Running the qualification boundary tests
+
+From the checkout root, set `STAGE` to the provisioned stage directory containing the frozen `inventory` and `source` dependencies. Run both Python modes.
+
+```sh
+export PYTHONPATH="$PWD:$STAGE/inventory:$STAGE/source"
+python3 -B review/pr208-exact/test_review210_boundaries.py -v
+python3 -B -O review/pr208-exact/test_review210_boundaries.py -v
+```
+
+The Linux host must support obtaining a pidfd from a connected Unix socket using `SO_PEERPIDFD`. The qualification host used Linux 7.0.0-1018-gcp on x86-64 with Python 3.12.3. Kernel backports and Python's exported option names can vary, so the positive test calls the kernel directly. A passing qualification requires that real positive case in both modes.
+
+The separate `Boundaries.test_peer_pin_refuses_when_kernel_option_is_unavailable` case simulates the kernel returning `ENOPROTOOPT` and checks the broker's refusal.
+
 ### Prior validated run (not evidence for subsequent modifications)
 
 The 28/28 Python-mode test totals refer to the earlier product candidate in this review history. In the separate paired read-only run, independently recomputed SHA-256 evidence was:

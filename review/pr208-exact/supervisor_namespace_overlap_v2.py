@@ -75,11 +75,20 @@ def _over(value, limit):
     return value > limit
 
 
-def _read(fd, path, cap):
+def _checked_probe(before, probe, *args, **kwargs):
+    if before is not None: before()
+    return probe(*args, **kwargs)
+
+
+def _read(fd, path, cap, before=None):
+    if before is not None: before()
     src = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=fd)
     try:
+        if before is not None: before()
         raw = os.read(src, cap + 1)
-        require(len(raw) <= cap and not os.read(src, 1), 'procfs field cap')
+        require(len(raw) <= cap, 'procfs field cap')
+        if before is not None: before()
+        require(not os.read(src, 1), 'procfs field cap')
     except BaseException as primary:
         if not hasattr(primary,'refused_ns'): primary.refused_ns=clock()
         try: os.close(src)
@@ -90,8 +99,8 @@ def _read(fd, path, cap):
     return raw
 
 
-def _stat(fd, pid, *, rss=False):
-    raw = _read(fd, 'stat', 8192)
+def _stat(fd, pid, before=None, *, rss=False):
+    raw = _read(fd, 'stat', 8192, before)
     number, sep, rest = raw.partition(b' (')
     require(sep and int(number) == pid, 'process identity mismatch')
     end = rest.rfind(b') ')
@@ -1022,8 +1031,8 @@ def _empty_wait():
     return False  # both a waitable result and WNOHANG/None imply a child
 
 
-def _status(fd):
-    return dict(line.split(b':',1) for line in _read(fd,'status',32768).splitlines() if b':' in line)
+def _status(fd,before=None):
+    return dict(line.split(b':',1) for line in _read(fd,'status',32768,before).splitlines() if b':' in line)
 
 
 def _namespace(fd,name):
@@ -1031,18 +1040,18 @@ def _namespace(fd,name):
     return st.st_dev,st.st_ino
 
 
-def _actor(fd,pid,cfg,terminal=False,*,retirement=False):
-    fields=_status(fd)
+def _actor(fd,pid,cfg,terminal=False,*,retirement=False,before=None):
+    fields=_status(fd,before)
     require(int(fields[b'Tgid'])==pid and fields[b'NSpid'].split()==[str(pid).encode()] and
             int(fields[b'TracerPid'])==0, 'unsupported TGID, PID namespace depth or tracer')
     for key,value in ((b'Uid',cfg['uid']),(b'Gid',cfg['gid'])):
         require(list(map(int,fields[key].split()))==[value]*4,'changed or privileged task credentials')
     require(not any(int(fields[k],16) for k in (b'CapInh',b'CapPrm',b'CapEff',b'CapAmb')),
             'privileged task is outside custody contract')
-    require(_namespace(fd,'pid')==cfg['pid_ns'] and _namespace(fd,'user')==cfg['user_ns'],
-            'task namespace differs from root')
+    require(_checked_probe(before,_namespace,fd,'pid')==cfg['pid_ns'] and
+            _checked_probe(before,_namespace,fd,'user')==cfg['user_ns'],'task namespace differs from root')
     if not terminal and not retirement:
-        require(_namespace(fd,'pid_for_children')==cfg['pid_ns'],'future child namespace differs')
+        require(_checked_probe(before,_namespace,fd,'pid_for_children')==cfg['pid_ns'],'future child namespace differs')
     return fields
 
 
@@ -1050,9 +1059,11 @@ def _terminal_task_names(account,pid,fd,check,*,retirement=False):
     check()
     with _scan_fd(account,pid,os.open('task',DIR,dir_fd=fd),retirement=retirement) as tasks:
         names=[]
-        with os.scandir(tasks) as entries:
-            for entry in entries:
-                check()
+        with _checked_probe(check,os.scandir,tasks) as entries:
+            iterator=iter(entries)
+            while True:
+                entry=_checked_probe(check,next,iterator,None)
+                if entry is None: break
                 name=entry.name
                 require(len(names)<MAX_TIDS and 0<len(name)<=16 and name.isascii()
                         and name.isdecimal(),'terminal thread enumeration cap/identity')
@@ -1201,11 +1212,11 @@ def _scheduler(pid,cfg):
             'scheduler, nice, CPU or AS changed')
 
 
-def _pidfd_name(fd,pid):
-    fields=dict(line.split(b':',1) for line in _read(None,'/proc/self/fdinfo/'+str(fd),8192).splitlines())
+def _pidfd_name(fd,pid,before=None):
+    fields=dict(line.split(b':',1) for line in _read(None,'/proc/self/fdinfo/'+str(fd),8192,before).splitlines())
     expected=[str(pid).encode()]
     require(fields.get(b'Pid',b'').split()==fields.get(b'NSpid',b'').split()==expected and
-            os.readlink('/proc/self/fd/'+str(fd))=='anon_inode:[pidfd]' and
+            _checked_probe(before,os.readlink,'/proc/self/fd/'+str(fd))=='anon_inode:[pidfd]' and
             not int(fields[b'flags'],8)&os.O_EXCL, 'pidfd identity, namespace or group mismatch')
 
 
@@ -1231,14 +1242,15 @@ class DirectPin:
 
     def _proof(self,a,before,*,retirement):
         pid=self.pid
-        if before: before()
-        require(_fd_identity(self.proc)==self.proc_id and _fd_identity(self.handle)==self.handle_id and
-                os.path.samestat(os.fstat(self.proc),os.stat('/proc/'+str(pid),follow_symlinks=False)),
+        require(_checked_probe(before,_fd_identity,self.proc)==self.proc_id and
+                _checked_probe(before,_fd_identity,self.handle)==self.handle_id and
+                os.path.samestat(_checked_probe(before,os.fstat,self.proc),
+                                 _checked_probe(before,os.stat,'/proc/'+str(pid),follow_symlinks=False)),
                 'changed proc pin or pidfd')
         if before: before()
-        _pidfd_name(self.handle,pid)
+        _pidfd_name(self.handle,pid,before)
         if before: before()
-        info,_=_stat(self.proc,pid)
+        info,_=_stat(self.proc,pid,before)
         require(info[:2]==(a.owner,self.birth), 'not the pinned direct child of this root')
         if before: before()
         terminal=os.waitid(os.P_PIDFD,self.handle,OBSERVE)
@@ -1248,16 +1260,16 @@ class DirectPin:
         if before: before()
         # A leader may exit after the initial stat. Cleanup targets only the
         # already pinned group; its future-child namespace cannot authorize any grant.
-        _actor(self.proc,pid,a.cfg,terminal=terminal is not None,retirement=retirement)
+        _actor(self.proc,pid,a.cfg,terminal=terminal is not None,retirement=retirement,before=before)
         if info[2] and not (retirement and terminal is None):
             names=_terminal_task_names(a,pid,self.proc,before if before is not None else a.check,
                                        retirement=retirement)
             require(names==[str(pid)],'exited leader with possible living worker threads')
             require(terminal is not None, 'exited leader without terminal group wait')
         if before: before()
-        require(_stat(self.proc,pid)[0][:2]==(a.owner,self.birth),'direct parent or birth changed')
+        require(_stat(self.proc,pid,before)[0][:2]==(a.owner,self.birth),'direct parent or birth changed')
         if before: before()
-        _pidfd_name(self.handle,pid)
+        _pidfd_name(self.handle,pid,before)
         return dict(pid=pid,ppid=a.owner,start_ticks=self.birth,proc_dev=self.proc_id[0],proc_ino=self.proc_id[1],
                     pidfd_dev=self.handle_id[0],pidfd_ino=self.handle_id[1],pid_ns=a.cfg['pid_ns'],
                     terminal=terminal is not None,eligible_by_pidfd=True,all_child_options=OBSERVE)
@@ -1548,7 +1560,15 @@ class Custody:
 
     def drain_adoptees(self,ret,time_left,in_bound):
         a=self.a; active={}; identities=set()
+        first_close_error=None
+        def finish_drain(exc_type,later_error,traceback):
+            if first_close_error is None: return
+            if later_error is not None:
+                if not isinstance(later_error,Exception): return
+                a.receipt['cleanup'].append('secondary: '+repr(later_error)[:512])
+            raise first_close_error
         with ExitStack() as all_pins:
+            all_pins.push(finish_drain)
             for turn in range(512):
                 time_left(); candidates=_root_view(a,before=time_left); time_left()
                 ret['outstanding_candidates']=candidates
@@ -1576,7 +1596,13 @@ class Custody:
                         time_left(); who,status,usage=os.wait4(pid,os.WNOHANG|WALL); returned=clock()
                         require(who==pid,'targeted reap returned no matching child')
                         row['wait4']=_wait_row(who,status,usage,returned); in_bound()
-                        fds.close(); del active[pid]
+                        del active[pid]
+                        try: fds.close()
+                        except OSError as error:
+                            # The wait consumed this candidate. Do not reopen or retry its pins.
+                            row['pin_close_error']=repr(error)[:512]
+                            if first_close_error is None: first_close_error=error
+                            else: a.receipt['cleanup'].append('secondary: '+repr(error)[:512])
                     elif clock()>=ret['grace_ns'] and 'stop_ns' not in row:
                         time_left(); row['stop_ns']=clock()
                         require(row['stop_ns']<ret['cutoff_ns'],'adoptee stop cutoff exhausted')
@@ -1588,7 +1614,7 @@ class Custody:
                     if now<ret['grace_ns']: until=min(until,ret['grace_ns'])
                     # A new wave becomes direct only through a parent exit.
                     select.select([p.handle for p,_,_ in active.values()],[],[],min(.004,max(0,until-now)/1e9))
-        raise ValueError('bounded direct-child drain pass cap')
+            raise ValueError('bounded direct-child drain pass cap')
 
 def _live_gate(a,child,wake):
     require(_root_view(a)==[child.pid], 'unexpected direct child before grant')
@@ -1671,7 +1697,10 @@ def _prove_closing_exit(a,child):
             break
         require(wait_ns<remaining,'closing body not terminal within scan budget')
     require(now<=cutoff,'closing body not terminal within scan budget')
-    proof=child.pin.proof(a,a.check)
+    def before_read():
+        require(a.check()<cutoff,'late closing terminal proof')
+    proof=child.pin.proof(a,before_read)
+    before_read()
     terminal=os.waitid(os.P_PIDFD,child.handle,OBSERVE)
     require(proof['terminal'] and terminal is not None and terminal.si_pid==child.pid and
             terminal.si_code==os.CLD_EXITED and terminal.si_status==0,'post-done terminal proof refused')
