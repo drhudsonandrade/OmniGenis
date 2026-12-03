@@ -463,7 +463,8 @@ class _InputSnapshot:
             try:
                 os.close(fd)
             except BaseException as error:
-                if failure is None:
+                if failure is None or (isinstance(error, (KeyboardInterrupt, SystemExit))
+                                       and not isinstance(failure, (KeyboardInterrupt, SystemExit))):
                     failure = error
                 if len(notes) < 8:
                     notes.append("_InputSnapshot.close: " + type(error).__name__[:64])

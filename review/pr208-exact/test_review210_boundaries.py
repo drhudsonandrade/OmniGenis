@@ -48,6 +48,47 @@ class Boundaries(unittest.TestCase):
         stub.a.closing_body_pid=8
         with self.assertRaises(supervisor.ClosingBodyExit):supervisor.Measurement.exit_transition(stub,8,before,after)
         with self.assertRaisesRegex(ValueError,'unstable'):supervisor.Measurement.exit_transition(stub,8,before,(1,10,True))
+    def test_live_zero_rss_requires_terminal_proof_only_for_pinned_closing_body(self):
+        nominal = (1,9,False)
+        for closing, pid, observed, enabled, special in (
+            (8,8,nominal,True,True), (None,8,nominal,True,False),
+            (8,10,nominal,True,False), (8,8,(1,10,False),True,False),
+            (8,8,(2,9,False),True,False), (8,8,nominal,False,False),
+        ):
+            with self.subTest(closing=closing,pid=pid,observed=observed,enabled=enabled):
+                account = types.SimpleNamespace(owner=1,closing_body_pid=closing,previous={pid:(22,nominal)},
+                                                cfg={'readonly_collector_group_recheck':enabled})
+                scan = supervisor.Measurement(account,8,lambda:None,None)
+                scan.obs = dict(members=[],partial_rss_bytes=0)
+                with patch.object(supervisor,'_stat',return_value=(observed,0)):
+                    with self.assertRaises(ValueError) as caught:
+                        scan.read_rows({pid:nominal})
+                self.assertEqual(isinstance(caught.exception,supervisor.ClosingBodyExit),special)
+                self.assertEqual(scan.obs['members'],[])
+                self.assertEqual(scan.obs['partial_rss_bytes'],0)
+
+    def test_closing_body_requires_timely_successful_exit_on_its_original_pidfd(self):
+        account=types.SimpleNamespace(active_scan={'start_ns':100},last_start=80,deadline=400,
+                                      cfg={'max_scan_ns':35,'max_gap_ns':100,'reap_ns':50})
+        pin=types.SimpleNamespace(birth=9,proof=lambda *_:{'terminal':True})
+        child=types.SimpleNamespace(pid=8,handle=22,pin=pin)
+        for ready, waited, final_time, success in ((True,(8,os.CLD_EXITED,0),134,True),
+                (False,None,132,False),(True,None,132,False),(True,(9,os.CLD_EXITED,0),132,False),
+                (True,(8,os.CLD_EXITED,1),132,False),(True,(8,os.CLD_KILLED,9),132,False),
+                (True,(8,os.CLD_EXITED,0),136,False)):
+            with self.subTest(ready=ready,waited=waited,final_time=final_time):
+                times=iter([120,130,final_time])
+                account.check=lambda:next(times)
+                terminal=types.SimpleNamespace(si_pid=waited[0],si_code=waited[1],si_status=waited[2]) if waited else None
+                with patch.object(supervisor.select,'select',return_value=([22] if ready else [],[],[])) as poll, \
+                     patch.object(supervisor.os,'waitid',return_value=terminal) as witness:
+                    if success:
+                        self.assertEqual(supervisor._prove_closing_exit(account,child)['checked_ns'],134)
+                    else:
+                        with self.assertRaises(ValueError): supervisor._prove_closing_exit(account,child)
+                    poll.assert_called_once_with([22],[],[],15/1e9)
+                    if ready: witness.assert_called_once_with(os.P_PIDFD,22,supervisor.OBSERVE)
+
     def test_group_readiness_only_rebuilds_after_original_pin_is_proven_absent(self):
         leaf=310
         info=(120,900,True)
@@ -118,18 +159,58 @@ class Boundaries(unittest.TestCase):
         self.assertEqual([(g['label'], g['sent_ns'], g['send_return_ns']) for g in record['split_write_grants']],
                          [('capture',24,25), ('install',44,45)])
 
-    def test_split_write_distinguishes_expiry_before_and_after_send(self):
-        for ticks, delivered in (([80], False), ([79,80], True)):
-            # A refusal records its own timestamp after detecting expiry.
-            with self.subTest(ticks=ticks), patch.object(supervisor, 'clock', side_effect=[*ticks, ticks[-1]]), \
-                 patch.object(supervisor, '_send') as transmit:
-                record = {'split_write_grants': []}
-                with self.assertRaisesRegex(ValueError, 'split grant'):
-                    supervisor._acknowledge_grant(None, 2, [20,22], done=False, policy={'cutoff_ns':80},
-                                                  record=record, split_grant={'label':'capture'})
-                self.assertEqual(transmit.called, delivered)
-                expected = [{'label':'capture', 'sent_ns':79, 'send_return_ns':80}] if delivered else []
-                self.assertEqual(record['split_write_grants'], expected)
+    def test_child_acceptance_is_the_split_grant_cutoff(self):
+        policy = {'cutoff_ns':80}
+        record = {'split_write_grants':[]}
+        grant = {'sequence':2,'label':'capture'}
+        def dispatch():
+            supervisor._acknowledge_grant(None,2,[20,22],done=False,policy=policy,record=record,split_grant=grant)
+        with patch.object(supervisor,'clock',return_value=80), patch.object(supervisor,'_send') as transmit:
+            with self.assertRaisesRegex(ValueError,'expired before send'): dispatch()
+            transmit.assert_not_called()
+            self.assertEqual(record['split_write_grants'],[])
+        with patch.object(supervisor,'clock',side_effect=[75,82,82]), patch.object(supervisor,'_send'):
+            dispatch()
+        self.assertEqual(grant['send_return_ns'],82)
+        self.assertIsNone(grant['accepted_ns'])
+        with patch.object(supervisor,'_send') as transmit:
+            with self.assertRaisesRegex(ValueError,'expired'):
+                supervisor._accept_split_grant(None,2,80,policy)
+            transmit.assert_not_called()
+            supervisor._accept_split_grant(None,2,79,policy)
+            transmit.assert_called_once_with(None,['split-accepted',2,79])
+        for seq, stamp in ((1,79),(True,79),(2,74),(2,80),(2,True)):
+            with self.subTest(seq=seq,stamp=stamp), self.assertRaises(ValueError):
+                supervisor._confirm_split_grant(record,seq,stamp,policy,85)
+        supervisor._confirm_split_grant(record,2,79,policy,85)
+        self.assertEqual(grant['accepted_ns'],79)
+        with self.assertRaises(ValueError):
+            supervisor._confirm_split_grant(record,2,79,policy,86)
+
+    def test_split_acceptance_binds_the_received_socket_packet(self):
+        policy={'cutoff_ns':200}
+        record={'split_write_grants':[]}
+        cfg=dict(interval_ns=10,max_scan_ns=15,max_gap_ns=100,reap_ns=5)
+        parent,child=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
+        with parent,child:
+            parent.setblocking(False)
+            child.setblocking(False)
+            for seq,label in ((2,'capture'),(3,'install')):
+                grant={'sequence':seq,'label':label}
+                sending=100+seq*10
+                with patch.object(supervisor,'clock',side_effect=[sending,sending+3]):
+                    supervisor._acknowledge_grant(parent,seq,[sending-5,sending-2],done=False,
+                                                  policy=policy,record=record,split_grant=grant)
+                packet=supervisor._receive(child)
+                received=sending+1
+                supervisor._accept_exchange_grant('ask',packet,seq,cfg,sending-8,received,sending+92,400)
+                supervisor._accept_split_grant(child,seq,received,policy)
+                op,n,stamp=supervisor._receive(parent)
+                self.assertEqual(op,'split-accepted')
+                supervisor._confirm_split_grant(record,n,stamp,policy,sending+4)
+            supervisor._acknowledge_grant(parent,4,160,done=True,policy=policy,record=record)
+            self.assertEqual(supervisor._receive(child),['grant',4,160])
+            self.assertEqual([g['accepted_ns'] for g in record['split_write_grants']],[121,131])
 
     def test_receiver_rechecks_sample_freshness_at_delivery(self):
         cfg = dict(interval_ns=10, max_scan_ns=15, max_gap_ns=50, reap_ns=5)
@@ -149,11 +230,12 @@ class Boundaries(unittest.TestCase):
 
     def test_incomplete_split_write_has_no_done_acknowledgement(self):
         with patch.object(supervisor,'_send') as send:
-            for grants in ([],[{}]):
+            for grants in ([],[{}],[{'accepted_ns':10},{'accepted_ns':None}]):
                 with self.assertRaisesRegex(ValueError,'missing split write grant'):
                     supervisor._acknowledge_grant(None,3,100,done=True,policy={},record={'split_write_grants':grants})
             send.assert_not_called()
-            supervisor._acknowledge_grant(None,3,100,done=True,policy={},record={'split_write_grants':[{},{}]})
+            supervisor._acknowledge_grant(None,3,100,done=True,policy={},
+                                          record={'split_write_grants':[{'accepted_ns':10},{'accepted_ns':20}]})
             send.assert_called_once_with(None,['grant',3,100])
 
     def test_rejects_other_run_even_before_reading_any_snapshot(self):
@@ -185,6 +267,15 @@ class LedgerProof(unittest.TestCase):
                 broker['broker_phases'].append(dict(role=role,requests=[row.copy(),row.copy()]))
             def check(x):return verifier.verify(root,x,run_id=run,worker_unit=unit)
             self.assertEqual(check(broker)[0],[2,2])
+            for role in ('before','after'):
+                path=root/(role+'-observation.json')
+                original=json.loads(path.read_bytes())
+                for changes in ({'started':original['returned']+1},{'returned':False},{'started':-1}):
+                    with self.subTest(role=role,changes=changes):
+                        store(path,dict(original,**changes))
+                        with self.assertRaisesRegex(ValueError,'observation interval'):
+                            check(broker)
+                store(path,original)
             fake=copy.deepcopy(broker);fake['broker_phases'][1]['requests'][0]['raw_sha256']=verifier.sha(raw_b)
             with self.assertRaisesRegex(ValueError,'relay and collector'):check(fake)
             fake=copy.deepcopy(broker);fake['run_id']='b'*64

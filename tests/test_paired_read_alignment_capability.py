@@ -685,6 +685,23 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
             cpu=min(os.sched_getaffinity(0)))
         return value, work
 
+    def test_snapshot_close_keeps_first_cancellation_and_closes_all_fds(self):
+        first = OSError("first close failed")
+        interrupt = KeyboardInterrupt()
+        exit_request = SystemExit(7)
+        for failures, expected in (
+                ((first, interrupt), interrupt), ((first, exit_request), exit_request),
+                ((exit_request, interrupt), exit_request), ((first, OSError()), first)):
+            with self.subTest(errors=[type(e).__name__ for e in failures]):
+                snapshot = object.__new__(self.api._InputSnapshot)
+                snapshot.fds = (31, 32)
+                with patch.object(self.api.os, "close", side_effect=list(failures)) as close:
+                    with self.assertRaises(type(expected)) as caught:
+                        snapshot.close()
+                    self.assertIs(caught.exception, expected)
+                    snapshot.close()
+                    self.assertEqual([c.args for c in close.call_args_list], [(31,), (32,)])
+
     def test_receipt_storage_preserves_an_earlier_cancellation(self):
         for early in (True,False):
             with self.subTest(early=early), tempfile.TemporaryDirectory() as d:

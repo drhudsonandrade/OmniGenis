@@ -36,6 +36,8 @@ def verify(root,broker,*,run_id,worker_unit):
         need(o['sha256']==sha(raw) and o['role']==d['role']==role and o['tx']==d['tx']==run_id and o.get('worker_unit')==worker_unit and
              type(o['exit']) is int and o['exit']==0 and o['waited'] is True and o['lease_held'] is True and d['record']['custody_confirmation']['no_debt'] is True,
              'invalid publisher evidence')
+        need(type(o.get('started')) is int and type(o.get('returned')) is int
+             and 0 <= o['started'] <= o['returned'], 'invalid observation interval')
         if old:
             need(all(old[k]==o[k] for k in ('tx','lock','inputs')) and old['returned']<o['started'],'broken pairing')
         old=o

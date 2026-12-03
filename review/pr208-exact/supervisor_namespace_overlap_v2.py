@@ -324,7 +324,14 @@ class Measurement:
             except GONE as exc:
                 self.note_read_failure(pid,exc)
                 self.changed(pid,self.departure(pid),'leaf departed before RSS')
-            require(info[2] or pages>0,'unverified RSS for live member')
+            if not info[2] and pages==0:
+                require(self.a.cfg.get('readonly_collector_group_recheck') is True
+                        and getattr(self.a,'closing_body_pid',None)==pid==self.child
+                        and info==expected and info[0]==self.a.owner,'unverified RSS for live member')
+                self.identity(pid,info)
+                # Do not publish a zero-RSS row. Only a timely terminal pidfd
+                # and a successful exit of this pinned body can close the run.
+                raise ClosingBodyExit(pid,info[1])
             row=_record(pid,info,pages)
             self.obs['members'].append(row)
             self.obs['partial_rss_bytes']+=row['rss_bytes']
@@ -1296,7 +1303,7 @@ def _child(body,sock,root,root_handle,wake_write,cfg,deadline,lib,setup_stage):
                 _accept_exchange_grant(kind,packet,seq,cfg,start,now,cutoff,deadline)
                 policy=cfg['split_write']
                 if kind=='ask' and value in ('capture','install') and policy is not None:
-                    require(now<policy['cutoff_ns'],'split writer received expired permission')
+                    _accept_split_grant(sock,seq,now,policy)
         except BaseException as exc:
             if failure is None: failure=exc
             raise failure
@@ -1530,18 +1537,52 @@ def _split_capture_install_gate(a, label, sequence, sample, sent_at):
     return dict(label=label, sequence=sequence, sample_sequence=sample['sequence'],
                 input_sha256=policy['before_sha256'])
 
+def _accept_split_grant(sock, sequence, received_ns, policy):
+    require(received_ns<policy['cutoff_ns'],'split writer received expired permission')
+    _send(sock,['split-accepted',sequence,received_ns])
+
+
+def _confirm_split_grant(record, sequence, received_ns, policy, observed_ns):
+    grants=record.get('split_write_grants')
+    require(policy is not None and grants,'unexpected split acceptance')
+    grant=grants[-1]
+    require(type(sequence) is int and sequence==grant['sequence'] and grant['accepted_ns'] is None
+            and type(received_ns) is int and grant['sent_ns']<=received_ns<policy['cutoff_ns']
+            and received_ns<=observed_ns,'invalid or duplicate split acceptance')
+    grant['accepted_ns']=received_ns
+
+
 def _acknowledge_grant(sock, n, stamp, *, done, policy, record, split_grant=None):
     if done:
-        require(policy is None or len(record['split_write_grants'])==2,'missing split write grant')
+        require(policy is None or (len(record['split_write_grants'])==2
+                and all(type(g.get('accepted_ns')) is int for g in record['split_write_grants'])),
+                'missing split write grant')
     if split_grant is not None:
         sending=clock()
         require(sending<policy['cutoff_ns'],'split grant expired before send')
     _send(sock,['grant',n,stamp])
     if split_grant is not None:
         sent=clock()
-        split_grant.update(sent_ns=sending,send_return_ns=sent)
+        # Delivery can precede send() returning. The child's timestamp decides
+        # acceptance. Until its sequenced acknowledgement arrives, it may have acted.
+        split_grant.update(sent_ns=sending,send_return_ns=sent,accepted_ns=None)
         record['split_write_grants'].append(split_grant)
-        require(sent<policy['cutoff_ns'],'split grant send completed after cutoff')
+
+
+def _prove_closing_exit(a,child):
+    cutoff=min(a.active_scan['start_ns']+a.cfg['max_scan_ns'],
+               a.last_start+a.cfg['max_gap_ns'],a.deadline-a.cfg['reap_ns'])
+    now=a.check()
+    require(now<=cutoff,'closing observation expired')
+    ready=select.select([child.handle],[],[],(cutoff-now)/1e9)[0]
+    require(child.handle in ready and a.check()<=cutoff,'closing body not terminal within scan budget')
+    proof=child.pin.proof(a,a.check)
+    terminal=os.waitid(os.P_PIDFD,child.handle,OBSERVE)
+    require(proof['terminal'] and terminal is not None and terminal.si_pid==child.pid and
+            terminal.si_code==os.CLD_EXITED and terminal.si_status==0,'post-done terminal proof refused')
+    checked=a.check()
+    require(checked<=cutoff,'late closing terminal proof')
+    return dict(pid=child.pid,start_ticks=child.pin.birth,checked_ns=checked,proof=proof)
 
 
 def _monitor(a,child,sock,wake):
@@ -1598,14 +1639,7 @@ def _monitor(a,child,sock,wake):
                 # Do not treat the interrupted census as a completed sample.
                 require(a.closing_body_pid==child.pid and tuple(observed.args)==(child.pid,child.pin.birth),
                         'post-done body identity differs')
-                proof=child.pin.proof(a,a.check)
-                terminal=os.waitid(os.P_PIDFD,child.handle,OBSERVE)
-                require(proof['terminal'] and terminal is not None and terminal.si_pid==child.pid and
-                        terminal.si_code==os.CLD_EXITED and terminal.si_status==0,
-                        'post-done terminal proof refused')
-                checked=a.check()
-                r['closing_terminal_observation']=dict(pid=child.pid,start_ticks=child.pin.birth,
-                                                       checked_ns=checked,proof=proof)
+                r['closing_terminal_observation']=_prove_closing_exit(a,child)
                 a.active_scan=None
                 ready=set(ready)|{child.handle}
             finally:
@@ -1615,6 +1649,12 @@ def _monitor(a,child,sock,wake):
             if kind=='error':
                 require(type(n) is int and n==sequence+1,'out-of-sequence error')
                 raise ValueError('body error: '+str(value)[:1200])
+            if kind=='split-accepted':
+                require(child.launch_state=='released' and n==sequence,'misplaced split acceptance')
+                _confirm_split_grant(r,n,value,cfg['split_write'],a.check())
+                continue
+            grants=r.get('split_write_grants')
+            require(not grants or grants[-1]['accepted_ns'] is not None,'missing split acceptance')
             if child.launch_state=='awaiting start receipt':
                 h=r['headroom_attempt']
                 require(kind=='started' and type(n) is int and n==1 and type(value) is int and
