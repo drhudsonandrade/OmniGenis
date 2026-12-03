@@ -89,6 +89,64 @@ class Boundaries(unittest.TestCase):
                     close.assert_called_once_with(22)
                 self.assertEqual(ledger['terminal_group_recheck_debits'],1)
 
+    def test_split_write_receipt_records_only_successfully_sent_packets(self):
+        record = {'split_write_grants': []}
+        policy = dict(lock_held=lambda: True, before_retired_ns=10, cutoff_ns=80,
+                      before_sha256='a' * 64)
+        account = types.SimpleNamespace(cfg={'split_write': policy}, receipt=record, check=lambda: None)
+        def prepare(label, n, start):
+            sample = dict(complete=True, sequence=n, start_ns=start, end_ns=start+2)
+            return supervisor._split_capture_install_gate(account, label, n, sample, start+3)
+        def send(grant, n, start):
+            supervisor._acknowledge_grant(None, n, [start, start+2], done=False,
+                                          policy=policy, record=record, split_grant=grant)
+
+        capture = prepare('capture', 2, 20)
+        self.assertEqual(record['split_write_grants'], [])
+        with patch.object(supervisor, 'clock', return_value=24), \
+             patch.object(supervisor, '_send', side_effect=BrokenPipeError):
+            with self.assertRaises(BrokenPipeError):
+                send(capture, 2, 20)
+        self.assertEqual(record['split_write_grants'], [])
+        with patch.object(supervisor, 'clock', side_effect=[24,25,44,45]), \
+             patch.object(supervisor, '_send') as transmit:
+            send(capture, 2, 20)
+            install = prepare('install', 3, 40)
+            send(install, 3, 40)
+            self.assertEqual([c.args[1] for c in transmit.call_args_list],
+                             [['grant', 2, [20,22]], ['grant', 3, [40,42]]])
+        self.assertEqual([(g['label'], g['sent_ns'], g['send_return_ns']) for g in record['split_write_grants']],
+                         [('capture',24,25), ('install',44,45)])
+
+    def test_split_write_distinguishes_expiry_before_and_after_send(self):
+        for ticks, delivered in (([80], False), ([79,80], True)):
+            # A refusal records its own timestamp after detecting expiry.
+            with self.subTest(ticks=ticks), patch.object(supervisor, 'clock', side_effect=[*ticks, ticks[-1]]), \
+                 patch.object(supervisor, '_send') as transmit:
+                record = {'split_write_grants': []}
+                with self.assertRaisesRegex(ValueError, 'split grant'):
+                    supervisor._acknowledge_grant(None, 2, [20,22], done=False, policy={'cutoff_ns':80},
+                                                  record=record, split_grant={'label':'capture'})
+                self.assertEqual(transmit.called, delivered)
+                expected = [{'label':'capture', 'sent_ns':79, 'send_return_ns':80}] if delivered else []
+                self.assertEqual(record['split_write_grants'], expected)
+
+    def test_receiver_rechecks_sample_freshness_at_delivery(self):
+        cfg = dict(interval_ns=10, max_scan_ns=15, max_gap_ns=50, reap_ns=5)
+        for kind in ('ask', 'validate-helper'):
+            def accept(stamp, now, deadline=1000):
+                supervisor._accept_exchange_grant(kind, ['grant',2,stamp], 2, cfg, 99, now, 149, deadline)
+            with self.subTest(kind=kind):
+                accept([100,111], 125)
+                with self.assertRaisesRegex(ValueError, 'freshness reserve'):
+                    accept([100,111], 126)
+                with self.assertRaisesRegex(ValueError, 'cleanup reserve'):
+                    accept([100,111], 125, deadline=155)
+                for invalid in (111, [98,111], [111,100], [100,126], [True,111], [100,111,112]):
+                    with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                        accept(invalid, 125)
+        supervisor._accept_exchange_grant('done', ['grant',3,111], 3, cfg, 99, 148, 149, 1000)
+
     def test_incomplete_split_write_has_no_done_acknowledgement(self):
         with patch.object(supervisor,'_send') as send:
             for grants in ([],[{}]):

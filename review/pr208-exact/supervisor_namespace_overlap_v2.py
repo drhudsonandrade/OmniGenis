@@ -1209,6 +1209,26 @@ def _reserve(cfg,now,deadline):
     require(now+cfg['interval_ns']+cfg['max_scan_ns']+cfg['reap_ns'] < deadline,
             'dispatch lacks next-scan and shared cleanup reserve')
 
+def _grant_reserve(cfg, now, sample_start, deadline):
+    _reserve(cfg, now, deadline)
+    require(now + cfg['interval_ns'] + cfg['max_scan_ns'] <= sample_start + cfg['max_gap_ns'],
+            'dispatch lacks next scan freshness reserve')
+
+
+def _accept_exchange_grant(kind, packet, sequence, cfg, requested, now, cutoff, deadline):
+    op, n, stamp = packet
+    require(op == 'grant' and type(n) is int and n == sequence, 'invalid grant sequence')
+    if kind in ('ask', 'validate-helper'):
+        require(type(stamp) is list and len(stamp) == 2, 'missing grant sample interval')
+        sample_start, sample_end = stamp
+        require(type(sample_start) is int and type(sample_end) is int
+                and requested <= sample_start <= sample_end <= now < cutoff, 'stale or invalid admission')
+        _grant_reserve(cfg, now, sample_start, deadline)
+    else:
+        require(kind == 'done' and type(stamp) is int and requested <= stamp <= now < cutoff,
+                'stale or invalid admission')
+
+
 def _child(body,sock,root,root_handle,wake_write,cfg,deadline,lib,setup_stage):
     setup_stage[0]="parent_death_signal"
     _prctl(lib,1,signal.SIGKILL)  # PDEATHSIG is only an original-body backstop.
@@ -1267,14 +1287,13 @@ def _child(body,sock,root,root_handle,wake_write,cfg,deadline,lib,setup_stage):
             _send(sock,[kind,seq+1,value]); seq+=1
             ready=select.select([sock,root_handle],[],[],max(0,cutoff-clock())/1e9)[0]
             require(sock in ready and root_handle not in ready,'admission timeout or parent loss')
-            op,n,stamp=_receive(sock)
+            packet=_receive(sock)
             check_alive(); now=clock()
             if kind=='hello':
+                op,n,stamp=packet
                 require((op,n,stamp)==('bootstrap',1,cfg['tick']) and now<stamp,'late or invalid restricted bootstrap')
             else:
-                require(op=='grant' and n==seq and type(stamp) is int and start<=stamp<=now<cutoff,
-                        'stale or invalid admission')
-                if kind in ('ask','validate-helper'): _reserve(cfg,now,deadline)
+                _accept_exchange_grant(kind,packet,seq,cfg,start,now,cutoff,deadline)
                 policy=cfg['split_write']
                 if kind=='ask' and value in ('capture','install') and policy is not None:
                     require(now<policy['cutoff_ns'],'split writer received expired permission')
@@ -1508,13 +1527,21 @@ def _split_capture_install_gate(a, label, sequence, sample, sent_at):
     require(sample['complete'] is True and type(sequence) is int
             and policy['before_retired_ns']<sample['start_ns']<=sample['end_ns']<=sent_at<policy['cutoff_ns']
             and (not events or events[-1]['sent_ns']<sent_at),'stale or unbound split write')
-    events.append(dict(label=label, sequence=sequence, sample_sequence=sample['sequence'],
-                       sent_ns=sent_at, input_sha256=policy['before_sha256']))
+    return dict(label=label, sequence=sequence, sample_sequence=sample['sequence'],
+                input_sha256=policy['before_sha256'])
 
-def _acknowledge_grant(sock, n, end_ns, *, done, policy, record):
+def _acknowledge_grant(sock, n, stamp, *, done, policy, record, split_grant=None):
     if done:
         require(policy is None or len(record['split_write_grants'])==2,'missing split write grant')
-    _send(sock,['grant',n,end_ns])
+    if split_grant is not None:
+        sending=clock()
+        require(sending<policy['cutoff_ns'],'split grant expired before send')
+    _send(sock,['grant',n,stamp])
+    if split_grant is not None:
+        sent=clock()
+        split_grant.update(sent_ns=sending,send_return_ns=sent)
+        record['split_write_grants'].append(split_grant)
+        require(sent<policy['cutoff_ns'],'split grant send completed after cutoff')
 
 
 def _monitor(a,child,sock,wake):
@@ -1627,20 +1654,16 @@ def _monitor(a,child,sock,wake):
                 else:
                     sample=a.sample(label,child.pid,closing=kind=='done')
                 now=_live_gate(a,child,wake)
+                stamp=sample['end_ns']
                 if kind in ('ask','validate-helper'):
-                    _reserve(cfg,now,a.deadline)
-                    require(now+cfg['interval_ns']+cfg['max_scan_ns']<=a.last_start+cfg['max_gap_ns'],
-                            'dispatch lacks next scan freshness reserve')
+                    _grant_reserve(cfg,now,sample['start_ns'],a.deadline)
+                    stamp=[sample['start_ns'],sample['end_ns']]
                 policy=cfg['split_write']
-                split_label=kind=='ask' and label in ('capture','install') and policy is not None
-                if split_label:
-                    _split_capture_install_gate(a,label,n,sample,clock())
-                    require(clock()<policy['cutoff_ns'],'split grant expired before send')
-                _acknowledge_grant(sock,n,sample['end_ns'],done=kind=='done',policy=policy,record=r)
-                if split_label:
-                    sent=clock()
-                    require(sent<policy['cutoff_ns'],'split grant send completed after cutoff')
-                    r['split_write_grants'][-1]['send_return_ns']=sent
+                split_grant=None
+                if kind=='ask' and policy is not None and label in ('capture','install'):
+                    split_grant=_split_capture_install_gate(a,label,n,sample,clock())
+                _acknowledge_grant(sock,n,stamp,done=kind=='done',policy=policy,record=r,
+                                   split_grant=split_grant)
                 if kind=='done':
                     done=True; payload=value
         if child.handle in ready:
