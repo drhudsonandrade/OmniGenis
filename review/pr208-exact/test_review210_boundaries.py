@@ -866,6 +866,108 @@ class Boundaries(unittest.TestCase):
             with self.subTest(extra=extra), self.assertRaises(ValueError):
                 proc.select_mount(hidden + mounts + extra,b'42')
 
+    def test_group_cutoff_bounds_eligibility_poll_and_departure(self):
+        leaf, pin, handle = 310, 11, 22
+        info = (120, 900, True)
+        inode = os.stat_result((0, 410, 3, 1, 0, 0, 0, 0, 0, 0))
+        end = 135
+        for crossing in ('already expired', 'first pin', 'register', 'absence inode', 'timely'):
+            with self.subTest(crossing=crossing), supervisor.ExitStack() as stack:
+                now = end if crossing == 'already expired' else 100
+                probes = []
+                def record(name):
+                    nonlocal now
+                    self.assertLess(now, end, name)
+                    probes.append(name)
+                    if name == crossing:
+                        now = end
+                def fstat(fd):
+                    self.assertEqual(fd, pin)
+                    record('absence inode' if 'numeric absence' in probes else 'identity inode' if probes else 'first pin')
+                    return inode
+                def stat(path, **kwargs):
+                    if 'poll' in probes:
+                        record('numeric absence')
+                        raise FileNotFoundError()
+                    record('numeric identity')
+                    return inode
+                def pinned(fd, pid, *, before=None):
+                    record('pinned stat')
+                    if 'poll' in probes:
+                        raise FileNotFoundError()
+                    return info, None
+                def poll(timeout):
+                    record('poll')
+                    return [(handle, supervisor.select.POLLIN)]
+                watcher = types.SimpleNamespace(register=lambda *_: record('register'), poll=poll)
+                stack.enter_context(patch.object(supervisor, 'clock', lambda: now))
+                stack.enter_context(patch.object(os, 'fstat', fstat))
+                stack.enter_context(patch.object(os, 'stat', stat))
+                acquire = stack.enter_context(patch.object(os, 'pidfd_open', return_value=handle))
+                release = stack.enter_context(patch.object(os, 'close'))
+                stack.enter_context(patch.object(supervisor, '_pidfd_name', side_effect=lambda *_: record('fdinfo')))
+                stack.enter_context(patch.object(supervisor, '_stat', pinned))
+                stack.enter_context(patch.object(supervisor.select, 'poll', return_value=watcher))
+                account = types.SimpleNamespace(owner=100, previous={leaf:(pin, (120,900,False))},
+                    cfg=dict(product_group_recheck=True, readonly_collector_group_recheck=False),
+                    work_active=True, terminal_group_debit=False, receipt={'samples':[{'sequence':1}]})
+                scan = supervisor.Measurement(account, 120, lambda:None, stack, scheduled_periodic=True)
+                scan.obs = {}
+                if crossing == 'timely':
+                    with self.assertRaises(supervisor.LeafTransition):
+                        scan.terminal_worker_recheck(leaf, pin, info, end)
+                else:
+                    scan.terminal_worker_recheck(leaf, pin, info, end)
+                self.assertEqual(scan.departed, {leaf} if crossing == 'timely' else set())
+                if crossing in ('already expired', 'first pin'):
+                    self.assertEqual(probes, [] if crossing == 'already expired' else ['first pin'])
+                    self.assertFalse(account.terminal_group_debit)
+                    acquire.assert_not_called()
+                    release.assert_not_called()
+                else:
+                    self.assertEqual(account.receipt['terminal_group_recheck_debits'], 1)
+                    expected = 'original_pinned_absence' if crossing == 'timely' else 'unconfirmed'
+                    self.assertEqual(scan.obs['terminal_group_recheck']['result'], expected)
+                    acquire.assert_called_once_with(leaf, 0)
+                    release.assert_called_once_with(handle)
+
+    def test_publisher_and_worker_close_partial_reads_at_cutoff(self):
+        for route in ('retiring publisher', 'terminal worker'):
+            with self.subTest(route=route), supervisor.ExitStack() as stack:
+                now, end = 100, 135
+                opened, closed = [], []
+                def open_file(path, flags, *, dir_fd=None):
+                    self.assertLess(now, end, path)
+                    opened.append(path)
+                    return len(opened) + 20
+                def read_file(fd, size):
+                    nonlocal now
+                    self.assertLess(now, end, 'late EOF read')
+                    now = end
+                    return b'partial'
+                account = supervisor.Accounting(90, 1000, 8192, dict(interval_ns=20, lib=None))
+                child = supervisor.Custody(account)
+                child.pid = account.owner + 1
+                stack.enter_context(patch.object(supervisor, 'clock', lambda: now))
+                stack.enter_context(patch.object(os, 'open', open_file))
+                stack.enter_context(patch.object(os, 'close', closed.append))
+                stack.enter_context(patch.object(os, 'read', read_file))
+                if route == 'retiring publisher':
+                    stack.enter_context(patch.object(os, 'listdir', return_value=[str(account.owner)]))
+                    stack.enter_context(patch.object(supervisor, '_wait_disposition'))
+                    wait = stack.enter_context(patch.object(os, 'wait4'))
+                    account.latch(OSError(5, 'prior refusal'))
+                    with self.assertRaisesRegex(ValueError, 'original wait cutoff'):
+                        child.reap(end)
+                    wait.assert_not_called()
+                    self.assertEqual(opened, [f'/proc/{account.owner}', 'status'])
+                    self.assertEqual(account.receipt['failure_errno'], 5)
+                else:
+                    rows = supervisor._diagnose_terminal_workers(11, 300, 120, ['300','301','302'], end)
+                    self.assertEqual([(row['tid'],row['result']) for row in rows], [(301,'unknown')])
+                    self.assertEqual(opened, ['task/301', 'stat'])
+                self.assertEqual(closed, [22, 21])
+
     def test_parent_handoff_closes_both_endpoints_before_retirement(self):
         open_fds = supervisor._open_fds
         inherited = open_fds() - {0,1,2}
@@ -885,11 +987,15 @@ class Boundaries(unittest.TestCase):
                     writer.append(write)
                     return wake, write
                 def close_fd(fd):
+                    nonlocal now
                     real_close(fd)
                     if fd in writer:
+                        now = entry + 5_000_000
                         events.append('write')
                         if write_failure is not None: raise write_failure
                 def close_peer():
+                    nonlocal now
+                    now = entry + 35_000_000
                     events.append('peer')
                     endpoint.close()
                     if peer_failure is not None: raise peer_failure
@@ -902,7 +1008,8 @@ class Boundaries(unittest.TestCase):
                     a.receipt['entry_custody'] = {}
                 peer = types.SimpleNamespace(setblocking=endpoint.setblocking,fileno=endpoint.fileno,close=close_peer)
                 settings = dict(supervisor.TIMING,cancelled=lambda:None,parent_only_fds=())
-                now = supervisor.clock()
+                entry = 1_000_000_000
+                now = entry
                 with parent, endpoint, supervisor.ExitStack() as fixtures:
                     for name, value in (('_invoked_by', None), ('clock', lambda:now),
                             ('_open_fds', lambda:open_fds()-inherited), ('_visibility',lambda:None),
@@ -922,6 +1029,8 @@ class Boundaries(unittest.TestCase):
                 self.assertEqual(eof,[True])
                 errors = [e for e in (fork_failure,write_failure,peer_failure) if e is not None]
                 self.assertIs(caught.exception.__cause__,errors[0])
+                failure_time = entry if fork_failure else entry + (5_000_000 if write_failure else 35_000_000)
+                self.assertEqual(caught.exception.receipt['failure_ns'],failure_time)
                 self.assertEqual(caught.exception.receipt['cleanup'],['secondary: '+repr(e) for e in errors[1:]])
 
     def test_failed_pin_replacement_closes_each_owned_descriptor_once(self):
@@ -2077,53 +2186,103 @@ class Boundaries(unittest.TestCase):
                 self.assertNotIn('headroom_admission',account.receipt)
 
 
-    def test_pair_cli_reports_failed_refusal_checkpoint(self):
+    def check_cli_refusal(self,origin,storage):
         import io, pathlib, runpy
         from contextlib import redirect_stderr
         import reader_evidence_binding
         unit='omnigenis-ns-offline-1-2.service'
-        for storage_fails in (False,True):
-            with self.subTest(storage_fails=storage_fails), self.isolated_pair_observer() as (out,manifest,approved,_):
-                inventory=manifest.parent
-                # Execute the public script in this disposable qualification bundle.
-                program=inventory/'pair_namespace_relay_read.py'
-                program.write_bytes(Path(pair.__file__).read_bytes())
-                (inventory/'supervisor_namespace_overlap_v2.py').touch()
-                source=out/'source'; source.mkdir()
-                for name in ('reader_base_replay.py','verify_reader_recheck_candidate.py'):
-                    (source/name).touch()
-                redirected=types.ModuleType('pathlib')
-                redirected.__dict__.update(vars(pathlib))
-                def cli_path(*parts):
-                    return out if parts==('/run/ogn-stage2-output',) else Path(*parts)
-                redirected.Path=cli_path
-                root=out/'pair-scratch-ns-1-2'
-                refusal=root/'refusal-before.json'
-                original_open=Path.open
-                def open_file(path,*args,**kwargs):
-                    if storage_fails and path==refusal: raise PermissionError('private storage detail')
-                    return original_open(path,*args,**kwargs)
-                proc=unittest.mock.Mock(pid=123,returncode=0)
-                proc.communicate.return_value=(b'{}',b'')
-                stderr=io.StringIO()
-                argv=[str(program),'pair',unit,str(root),approved,'fixture-namespace','1','a'*64]
-                with patch.dict(sys.modules,{'pathlib':redirected}), patch.object(sys,'path',sys.path.copy()), \
-                     patch.object(sys,'argv',argv), patch.object(Path,'open',open_file), \
-                     patch.object(os,'waitid',side_effect=ChildProcessError), \
-                     patch.object(subprocess,'Popen',return_value=proc) as launch, \
-                     patch.object(reader_evidence_binding,'verify',side_effect=ValueError('fixture verification')), \
-                     redirect_stderr(stderr), self.assertRaises(SystemExit) as stopped:
-                    runpy.run_path(str(program),run_name='__main__')
-                self.assertEqual(stopped.exception.code,72)
-                launch.assert_called_once()
-                self.assertFalse((root/'before-full.json').exists())
+        with self.isolated_pair_observer() as (out,manifest,approved,_):
+            inventory=manifest.parent
+            # Execute the public script in this disposable qualification bundle.
+            program=inventory/'pair_namespace_relay_read.py'
+            program.write_bytes(Path(pair.__file__).read_bytes())
+            (inventory/'supervisor_namespace_overlap_v2.py').touch()
+            source=out/'source'; source.mkdir()
+            for name in ('reader_base_replay.py','verify_reader_recheck_candidate.py'):
+                (source/name).touch()
+            redirected=types.ModuleType('pathlib')
+            redirected.__dict__.update(vars(pathlib))
+            def cli_path(*parts):
+                return out if parts==('/run/ogn-stage2-output',) else Path(*parts)
+            redirected.Path=cli_path
+            root=out/'pair-scratch-ns-1-2'
+            refusal=root/'refusal-before.json'
+            original_open=Path.open
+            pending=refusal.with_suffix('.pending')
+
+            @contextmanager
+            def failing_writer(stream):
+                with stream:
+                    def write(raw):
+                        stream.write(raw[:1])
+                        raise OSError('private storage detail')
+                    yield types.SimpleNamespace(write=write)
+
+            def open_file(path,*args,**kwargs):
+                if path==pending and storage=='denied':
+                    raise PermissionError('private storage detail')
+                stream=original_open(path,*args,**kwargs)
+                return failing_writer(stream) if path==pending and storage=='partial' else stream
+            proc=unittest.mock.Mock(pid=123,returncode=0)
+            proc.communicate.return_value=(b'{}',b'')
+            if origin=='timeout':
+                proc.communicate.side_effect=subprocess.TimeoutExpired(['fixture publisher'],122)
+                proc.wait.side_effect=subprocess.TimeoutExpired(['fixture publisher'],1)
+                lines=['publisher timed out; no next phase','publisher reap failed: TimeoutExpired']
+                expected=dict(refusal='publisher did not retire within bounded cleanup',
+                              cleanup=lines[1:],admission=False)
+            elif origin=='reader':
+                proc.returncode=70
+                lines=['reader refused; no next phase']
+                expected=dict(role='before',exit=70,observer_echild=True,admission=False)
+            else:
                 lines=['verification refused; no next phase']
-                if storage_fails:
-                    lines.append('refusal checkpoint failed: PermissionError')
-                    self.assertFalse(refusal.exists())
-                else:
-                    self.assertEqual(json.loads(refusal.read_bytes()),dict(refusal='fixture verification',admission=False))
-                self.assertEqual(stderr.getvalue().splitlines(),lines)
+                expected=dict(refusal='fixture verification',admission=False)
+            stderr=io.StringIO()
+            argv=[str(program),'pair',unit,str(root),approved,'fixture-namespace','1','a'*64]
+            with patch.dict(sys.modules,{'pathlib':redirected}), patch.object(sys,'path',sys.path.copy()), \
+                 patch.object(sys,'argv',argv), patch.object(Path,'open',open_file), \
+                 patch.object(os,'waitid',side_effect=ChildProcessError), \
+                 patch.object(subprocess,'Popen',return_value=proc) as launch, \
+                 patch.object(reader_evidence_binding,'verify',side_effect=ValueError('fixture verification')), \
+                 redirect_stderr(stderr), self.assertRaises(SystemExit) as stopped:
+                runpy.run_path(str(program),run_name='__main__')
+            self.assertEqual(stopped.exception.code,72)
+            launch.assert_called_once()
+            self.assertEqual(launch.call_args.args[0][7],'before')
+            self.assertFalse(any(root.glob('*-full.json')))
+            self.assertFalse(any(root.glob('*-observation.json')))
+            if origin=='timeout':
+                proc.kill.assert_called_once_with()
+                proc.wait.assert_called_once_with(timeout=1)
+                proc.stdout.close.assert_called_once_with()
+                proc.stderr.close.assert_called_once_with()
+            if storage=='ok':
+                self.assertEqual(json.loads(refusal.read_bytes()),expected)
+            else:
+                error='PermissionError' if storage=='denied' else 'OSError'
+                lines.append('refusal checkpoint failed: '+error)
+                self.assertFalse(refusal.exists())
+            if storage=='partial':
+                self.assertEqual(pending.read_bytes(),b'{')
+            else:
+                self.assertFalse(pending.exists())
+            self.assertEqual(stderr.getvalue().splitlines(),lines)
+
+    def test_pair_cli_reports_failed_refusal_checkpoint(self):
+        for storage in ('ok','denied'):
+            with self.subTest(storage=storage):
+                self.check_cli_refusal('verification',storage)
+
+    def test_pair_cli_retains_timeout_reap_and_checkpoint_diagnostics(self):
+        for storage in ('ok','denied','partial'):
+            with self.subTest(storage=storage):
+                self.check_cli_refusal('timeout',storage)
+
+    def test_pair_cli_retains_reader_refusal_on_storage_failure(self):
+        for storage in ('ok','denied','partial'):
+            with self.subTest(storage=storage):
+                self.check_cli_refusal('reader',storage)
 
     def test_final_phase_refusals_checkpoint_before_success_files(self):
         for fault in ('missing','hash','namespace','native','between phases','success'):
@@ -2402,7 +2561,7 @@ class Boundaries(unittest.TestCase):
                     nonlocal now
                     probes.append((kind,pid))
                     if len(probes)==stops_after: now=30
-                def pinned(fd,pid):
+                def pinned(fd,pid,*,before=None):
                     record('pin',pid)
                     self.assertEqual(fd,account.previous[pid][0])
                     if pid==owner: return account.previous[pid][1],None
@@ -2592,9 +2751,9 @@ class LedgerProof(unittest.TestCase):
         run='a'*64; unit='omnigenis-ns-offline-1-2.service'
         with tempfile.TemporaryDirectory() as d, patch.object(verifier.m,'native_identity',return_value={'test':1}):
             root=Path(d); broker=dict(run_id=run,worker_unit=unit,admission=False,broker_phases=[])
-            def store(p,obj):
+            def store(p,obj,*,producer_path=None):
                 raw=json.dumps(obj).encode(); p.write_bytes(raw)
-                return dict(path=str(p),bytes=len(raw),sha256=hashlib.sha256(raw).hexdigest())
+                return dict(path=str(producer_path if producer_path is not None else p),bytes=len(raw),sha256=hashlib.sha256(raw).hexdigest())
             endpoint='/repos/drhudsonandrade/OmniGenis/pulls/208'
             raw_a=b'{"id": 208}'; raw_b=b'{"id":208}'
             names=('reader','supervisor','config','base_replay','group_replay')
@@ -2605,10 +2764,14 @@ class LedgerProof(unittest.TestCase):
                 boot=started+1
                 cap=root/('capture-'+role);cap.mkdir()
                 d1=dict(endpoint=endpoint,method='GET',query=None,pagination=None,response=json.loads(raw_a),public_write=False)
-                refs=[store(cap/('NATIVE_%03d.json'%j),d1) for j in (1,2)]
+                producer=Path('/run/ogn-stage2-output/pair-scratch-ns-1-2')/cap.name
+                refs=[]
+                for seq in (1,2):
+                    name=f'NATIVE_{seq:03d}.json'
+                    refs.append(store(cap/name,d1,producer_path=producer/name))
                 snap=store(cap/'QUALIFIED_SNAPSHOT.json',dict(evidence_sha256=verifier.m.digest({'test':1}),
-                    pagination_complete=True,native_transports=refs,raw_transport_sha256=[verifier.sha(raw_a)]*2))
-                snap['path']=f'/run/ogn-stage2-output/pair-scratch-ns-1-2/capture-{role}/QUALIFIED_SNAPSHOT.json'
+                    pagination_complete=True,native_transports=refs,raw_transport_sha256=[verifier.sha(raw_a)]*2),
+                    producer_path=producer/'QUALIFIED_SNAPSHOT.json')
                 entry,deadline=boot+1,boot+pair.WALL
                 full=store(root/(role+'-full.json'),dict(role=role,tx=run,boot=boot,entry=entry,deadline=deadline,
                     snapshot=snap,record=dict(entry_ns=entry,deadline_ns=deadline,custody_confirmation=dict(no_debt=True))))
@@ -2639,6 +2802,30 @@ class LedgerProof(unittest.TestCase):
             store(paths[1],dict(originals[1],lock=[3,5]))
             with self.assertRaisesRegex(ValueError,'broken pairing'):
                 check(broker)
+
+    def test_native_reference_binds_producer_path_and_relocated_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            local=Path(directory)
+            producer_root=Path('/run/ogn-stage2-output/pair-scratch-ns-1-2')
+            for role,other in (('before','after'),('after','before')):
+                capture=local/('capture-'+role)
+                capture.mkdir()
+                producer=producer_root/capture.name
+                for seq in (1,2):
+                    name=f'NATIVE_{seq:03d}.json'
+                    doc=dict(sequence=seq,role=role)
+                    payload=json.dumps(doc).encode()
+                    (capture/name).write_bytes(payload)
+                    ref=dict(path=str(producer/name),bytes=len(payload),sha256=verifier.sha(payload))
+                    self.assertEqual(verifier.read_native(capture,producer,seq,ref),doc)
+                    for wrong in (producer_root/('capture-'+other)/name,
+                                  producer_root.parent/'pair-scratch-ns-2-1'/capture.name/name,
+                                  producer/f'NATIVE_{3-seq:03d}.json',capture/name,Path(name)):
+                        with self.subTest(role=role,seq=seq,path=wrong), self.assertRaisesRegex(ValueError,'native receipt path'):
+                            verifier.read_native(capture,producer,seq,dict(ref,path=str(wrong)))
+                    for wrong in (dict(bytes=len(payload)-1),dict(bytes=float(len(payload))),dict(sha256='0'*64)):
+                        with self.subTest(role=role,seq=seq,metadata=wrong), self.assertRaisesRegex(ValueError,'transport bytes'):
+                            verifier.read_native(capture,producer,seq,dict(ref,**wrong))
 
     def test_verifier_binds_snapshot_path_to_source_unit_and_phase(self):
         with self.paired_ledger() as (root,broker,store,check,_):

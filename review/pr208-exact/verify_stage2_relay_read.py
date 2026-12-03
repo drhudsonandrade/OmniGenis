@@ -10,6 +10,14 @@ def need(ok,msg):
     if not ok: raise ValueError(msg)
 def sha(b): return hashlib.sha256(b).hexdigest()
 
+def read_native(capture,producer_capture,i,ref):
+    name=f'NATIVE_{i:03d}.json'
+    need(ref['path']==str(producer_capture/name),'invalid native receipt path')
+    payload=(capture/name).read_bytes()
+    need(type(ref['bytes']) is int and ref['bytes']==len(payload) and ref['sha256']==sha(payload),
+         'transport bytes differ')
+    return json.loads(payload)
+
 def api_args(row):
     if row['method']=='READ_GRAPHQL':
         q=row['query']
@@ -61,8 +69,9 @@ def verify(root,broker,*,run_id,worker_unit):
             need(all(old[k]==o[k] for k in ('tx','lock','inputs')) and old['returned']<o['started'],'broken pairing')
         old=o
         capture=root/('capture-'+role)
+        producer_capture=producer_root/('capture-'+role)
         snapshot_name='QUALIFIED_SNAPSHOT.json'
-        expected_path=producer_root/('capture-'+role)/snapshot_name
+        expected_path=producer_capture/snapshot_name
         need(d['snapshot'].get('path')==str(expected_path),'invalid snapshot receipt path')
         snapraw=(capture/snapshot_name).read_bytes()
         need(d['snapshot']['sha256']==sha(snapraw) and d['snapshot']['bytes']==len(snapraw),'snapshot not bound')
@@ -72,10 +81,7 @@ def verify(root,broker,*,run_id,worker_unit):
         refs=snap['native_transports']; rows=phase['requests']; raw_digests=snap['raw_transport_sha256']
         need(type(raw_digests) is list and 1<len(refs)==len(rows)==len(raw_digests)<=256,'request count differs')
         for i,(ref,row,raw_digest) in enumerate(zip(refs,rows,raw_digests),1):
-            name='NATIVE_%03d.json'%i
-            payload=(capture/name).read_bytes()
-            need(Path(ref['path']).name==name and ref['bytes']==len(payload) and ref['sha256']==sha(payload),'transport bytes differ')
-            doc=json.loads(payload)
+            doc=read_native(capture,producer_capture,i,ref)
             need(doc['public_write'] is False and row['argv_sha256']==m.digest(api_args(doc)) and
                  row['response_sha256']==m.digest(doc['response']) and HEX.fullmatch(raw_digest) is not None and row['raw_sha256']==raw_digest,
                  'relay and collector evidence differs')

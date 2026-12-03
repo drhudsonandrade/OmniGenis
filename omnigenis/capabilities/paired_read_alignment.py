@@ -1101,6 +1101,19 @@ class _RuntimeTrace:
         # nonblocking group observation when entering with an expired budget.
         confirm_empty_on_entry = not self.tids and self.leader_exit is not None and time.monotonic() >= end
         cancellation = None
+
+        def time_left():
+            nonlocal cancellation
+            # Retry an interrupted clock read once. Without a timestamp we
+            # cannot admit another wait within the original budget.
+            for _ in range(2):
+                try:
+                    return time.monotonic() < end
+                except (KeyboardInterrupt, SystemExit) as error:
+                    if cancellation is None:
+                        cancellation = error
+            return False
+
         try:
             for tid in tuple(self.tids):
                 try:
@@ -1111,7 +1124,7 @@ class _RuntimeTrace:
                     if cancellation is None:
                         cancellation = error
             first_observation = True
-            while first_observation or time.monotonic() <= end:
+            while first_observation or time_left():
                 first_observation = False
                 try:
                     empty, progress = self._reap_ready(end)
@@ -1126,7 +1139,7 @@ class _RuntimeTrace:
                 except (KeyboardInterrupt, SystemExit) as error:
                     if cancellation is None:
                         cancellation = error
-                    if time.monotonic() >= end:
+                    if not time_left():
                         break
             _require(self.retirement_verified, "native_execution_failed")
         except (OSError, _Failure) as cleanup_error:
@@ -3520,6 +3533,9 @@ def align_paired_fastq(
             try:
                 observed.index_view.close()
             except BaseException as cleanup_error:
+                if (isinstance(cleanup_error, (KeyboardInterrupt, SystemExit))
+                        and not isinstance(error, (KeyboardInterrupt, SystemExit))):
+                    raise cleanup_error from error
                 try:
                     notes = getattr(error, "__notes__", [])
                     if type(notes) is list and len(notes) < 8:

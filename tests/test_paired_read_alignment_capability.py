@@ -541,6 +541,10 @@ def _run_fixture_watchdog(action, *, budget=24, stop_fd=None, ready_fd=None):
 
 
 def _fixture_terminal_sigint_probe(stop_fd,identity_fd):
+    # This isolated wrapper must receive the terminal interrupt even when
+    # the invoking runner ignored or blocked SIGINT.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
     def stall():
         if os.fork()==0:
             os.setsid()
@@ -746,8 +750,29 @@ class FixtureWatchdogContractTests(unittest.TestCase):
             fallback.assert_called_once_with(pin, signal.SIGKILL)
 
     def test_terminal_sigint_retires_adopted_detached_child(self):
-        code=("import runpy,sys; "
-              "runpy.run_path(sys.argv[1])['_fixture_terminal_sigint_probe'](int(sys.argv[2]),int(sys.argv[3]))")
+        self.check_terminal_sigint_probe("inherited")
+
+    def test_terminal_sigint_probe_handles_ignored_and_blocked_interrupt(self):
+        original = signal.getsignal(signal.SIGINT), signal.pthread_sigmask(signal.SIG_BLOCK, set())
+        for mode in ("default", "ignore", "block", "ignore-block"):
+            with self.subTest(mode=mode):
+                self.check_terminal_sigint_probe(mode)
+        self.assertEqual(original, (signal.getsignal(signal.SIGINT), signal.pthread_sigmask(signal.SIG_BLOCK, set())))
+
+    def check_terminal_sigint_probe(self, mode):
+        code = """
+import runpy, signal, sys
+probe = runpy.run_path(sys.argv[1])['_fixture_terminal_sigint_probe']
+mode = sys.argv[4]
+if mode != 'inherited':
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
+    signal.signal(signal.SIGINT, signal.SIG_IGN if 'ignore' in mode else signal.default_int_handler)
+    signal.pthread_sigmask(signal.SIG_BLOCK if 'block' in mode else signal.SIG_UNBLOCK, {signal.SIGINT})
+mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+probe(int(sys.argv[2]), int(sys.argv[3]))
+if signal.pthread_sigmask(signal.SIG_BLOCK, set()) != mask - {signal.SIGINT}:
+    raise RuntimeError("terminal probe changed an unrelated signal mask")
+"""
         self.assertTrue(hasattr(os,"pidfd_open"))
         with ExitStack() as owned:
             stop_r,stop_w=os.pipe2(os.O_CLOEXEC)
@@ -764,7 +789,7 @@ class FixtureWatchdogContractTests(unittest.TestCase):
             run=child_pin=None
             try:
                 run=subprocess.Popen([sys.executable,*("-O",)*sys.flags.optimize,"-B","-c",code,__file__,
-                                      str(stop_r),str(sender.fileno())],
+                                      str(stop_r),str(sender.fileno()),mode],
                                      pass_fds=(stop_r,sender.fileno()),start_new_session=True,
                                      stdout=subprocess.PIPE,stderr=subprocess.PIPE)
                 _fixture_own_close(owned,run.stdout.close,"fixture stdout")
@@ -1198,6 +1223,48 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 self.assertEqual(failure['unreaped_leader_pid'], None if leader_seen else pid)
                 self.assertEqual(receipt['exit_code'], -signal.SIGKILL if leader_seen else None)
                 self.assertEqual(len(pauses), {'expired': 1, 'available': 2, 'oversleep': 2}.get(window, 0))
+
+    def test_traced_retirement_preserves_pause_cancellation_at_clock_checks(self):
+        for interrupted_read, expired in ((1, False), (2, False), (1, True), (2, True), ("every", False)):
+            with self.subTest(interrupted_read=interrupted_read, expired=expired):
+                trace = self.api._RuntimeTrace.__new__(self.api._RuntimeTrace)
+                trace.leader, trace.leader_exit, trace.tids = 42001, None, {42001}
+                first, second = KeyboardInterrupt("pause"), SystemExit("clock")
+                cutoff, now, reads = 105, 100, 0
+
+                def clock():
+                    nonlocal now, reads
+                    if pause.called:
+                        reads += 1
+                        if interrupted_read == "every" or reads == interrupted_read:
+                            self.assertLess(reads, 4, "unbounded retries of an interrupted clock")
+                            if expired:
+                                now = cutoff
+                            raise second
+                    return now
+
+                def reap(end):
+                    self.assertEqual(end, cutoff)
+                    self.assertLess(now, cutoff)
+                    if pause.called:
+                        trace.tids.clear()
+                        trace.leader_exit = -signal.SIGKILL
+                        return True, True
+                    return False, False
+
+                with patch.object(self.api.time, "sleep", side_effect=first) as pause, \
+                     patch.object(self.api.time, "monotonic", side_effect=clock), \
+                     patch.object(self.api.os, "kill") as kill, patch.object(trace, "_reap_ready", side_effect=reap), \
+                     self.assertRaises(KeyboardInterrupt) as caught:
+                    trace.kill_and_reap(cutoff)
+                self.assertIs(caught.exception, first)
+                kill.assert_called_once_with(trace.leader, signal.SIGKILL)
+                pause.assert_called_once()
+                self.assertGreaterEqual(reads, 2)
+                retired = not expired and interrupted_read != "every"
+                self.assertEqual(trace.retirement_verified, retired)
+                self.assertEqual(trace.tids, set() if retired else {trace.leader})
+                self.assertEqual(trace.leader_exit, -signal.SIGKILL if retired else None)
 
     def test_untraced_retirement_resumes_interrupted_wait_and_pause(self):
         pid = 42001
@@ -5948,6 +6015,9 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 ("executor_close", "executor", None, False),
                 ("loader_close", "loader", None, False),
                 ("deadline_with_index_close", "index", "failure", False),
+                ("command_with_index_interrupt", "index", "failure", False),
+                ("bind_with_index_exit", "index", "failure", False),
+                ("exit_with_index_interrupt", "index", "system_exit", False),
                 ("keyboard_with_snapshot_close", "snapshot", "keyboard", False),
                 ("system_exit_with_loader_close", "loader", "system_exit", False),
                 ("deadline_during_close", None, None, False),
@@ -5962,11 +6032,18 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 injected = [False]
                 clock = [time.monotonic()]
                 cleanup_error = OSError("Constructed real owner close failure")
+                if owner_case in ("command_with_index_interrupt", "exit_with_index_interrupt"):
+                    cleanup_error = KeyboardInterrupt("index close")
+                elif owner_case == "bind_with_index_exit":
+                    cleanup_error = SystemExit("index close")
                 caller_error = LookupError("Unrelated owner caller exception")
                 initiating = (self.api._Failure("deadline_exceeded") if initial_kind == "failure"
                               else KeyboardInterrupt("Constructed owner cancellation")
                               if initial_kind == "keyboard" else SystemExit(29)
                               if initial_kind == "system_exit" else None)
+                cancellation = (initiating if isinstance(initiating, (KeyboardInterrupt, SystemExit))
+                                else cleanup_error if isinstance(cleanup_error, (KeyboardInterrupt, SystemExit))
+                                else None)
 
                 def retain_fds(role, descriptors):
                     for fd in descriptors:
@@ -6020,7 +6097,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     return real_observed_close(owner)
 
                 def owner_command(*args, **kwargs):
-                    if initiating is not None:
+                    if initiating is not None and owner_case != "bind_with_index_exit":
                         raise initiating
                     return materialize_controls(*args, **kwargs)
 
@@ -6056,12 +6133,16 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                         stack.enter_context(patch.object(self.api, "_refusal", side_effect=observe_refusal))
                         stack.enter_context(patch.object(self.api, "_save_terminal", side_effect=observe_seal))
                         stack.enter_context(patch.object(self.api.time, "monotonic", side_effect=lambda: clock[0]))
-                        if initial_kind in ("keyboard", "system_exit"):
-                            with self.assertRaises(type(initiating)) as raised:
+                        if owner_case == "bind_with_index_exit":
+                            stack.enter_context(patch.object(self.api, "_bind_output", side_effect=initiating))
+                        if cancellation is not None:
+                            with self.assertRaises(type(cancellation)) as raised:
                                 self.api.align_paired_fastq(
                                     r1, r2, bound_profile(r1, r2), execution_profile=execution_profile(),
                                     resources=self.unused_resources())
-                            self.assertIs(raised.exception, initiating)
+                            self.assertIs(raised.exception, cancellation)
+                            if cancellation is cleanup_error:
+                                self.assertIs(cancellation.__cause__, initiating)
                         else:
                             if caller_except:
                                 try:
@@ -6088,9 +6169,9 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                         with self.assertRaises(OSError):
                             os.fstat(fd)
                     self.assertEqual(injected[0], fault_role is not None)
-                    if initial_kind == "failure":
+                    if initial_kind == "failure" and cancellation is None:
                         self.assertTrue(any(error is initiating for error in refusal_errors))
-                    if initiating is not None:
+                    if initiating is not None and cancellation is not cleanup_error:
                         self.assertTrue(getattr(initiating, "__notes__", []))
                         self.assertLessEqual(len(initiating.__notes__), 8)
                     if owner_case in ("success", "caller_success"):
@@ -6099,7 +6180,10 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     else:
                         self.assertEqual(valid_seals, [])
                         self.assertFalse((control_workspaces[-1] / "terminal.pending").exists())
-                        if initial_kind not in ("keyboard", "system_exit"):
+                        if cancellation is not None:
+                            for name in ("result.json", "terminal.json"):
+                                self.assertFalse((control_workspaces[-1] / name).exists())
+                        else:
                             self.assertFalse(owner_result.is_valid)
                             expected_code = ("deadline_exceeded" if initial_kind == "failure"
                                              or owner_case == "deadline_during_close" else "malformed_output")

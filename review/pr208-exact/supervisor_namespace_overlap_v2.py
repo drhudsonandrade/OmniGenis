@@ -80,6 +80,19 @@ def _checked_probe(before, probe, *args, **kwargs):
     return probe(*args, **kwargs)
 
 
+class _DiagnosticCutoff(Exception):
+    """The optional terminal-group observation has used its local budget."""
+
+
+def _diagnostic_guard(end):
+    def before():
+        now = clock()
+        if now >= end:
+            raise _DiagnosticCutoff()
+        return now
+    return before
+
+
 def _read(fd, path, cap, before=None):
     if before is not None: before()
     src = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=fd)
@@ -141,7 +154,7 @@ def _absent(pid, pin, *, before=None):
     # must no longer supply stat AND there must not be a replacement by number.
     if before is not None: before()
     try:
-        _stat(pin, pid)
+        _stat(pin, pid, before=before)
     except GONE as gone:
         _require_clean_read(gone)
         if before is not None: before()
@@ -218,14 +231,17 @@ class Measurement:
                 self.obs['identity_conflict']=dict(pid=pid,previous=old,observed=info)
                 raise ValueError('changed pinned identity, parent or exited state: '+str(pid))
 
-    def departure(self, pid):
+    def departure_proof(self, pid, *, before=None):
         require(pid in self.leaves and pid not in (self.a.owner,self.child) and pid not in self.parents,
                 'unknown or non-leaf process departure: '+str(pid))
         fd, info = self.known[pid]
-        kind = _absent(pid, fd)
-        inode=os.fstat(fd)
-        proof = dict(pid=pid,ppid=info[0],start_ticks=info[1],proc_dev=inode.st_dev,proc_ino=inode.st_ino,
-                     pin_stat_error=kind,numeric_path_absent=True)
+        kind = _absent(pid, fd, before=before)
+        inode = _checked_probe(before, os.fstat, fd)
+        return dict(pid=pid,ppid=info[0],start_ticks=info[1],proc_dev=inode.st_dev,proc_ino=inode.st_ino,
+                    pin_stat_error=kind,numeric_path_absent=True)
+
+    def departure(self, pid):
+        proof = self.departure_proof(pid)
         self.departed.add(pid)
         return proof
 
@@ -444,37 +460,34 @@ class Measurement:
                 or not self.a.work_active or info[0]!=self.child or not info[2]
                 or pid not in self.leaves or pid in self.parents or pid in (self.a.owner,self.child)
                 or prior is None or prior[1][:2]!=info[:2] or prior[1][2]
-                or not os.path.samestat(os.fstat(fd),os.fstat(prior[0]))
                 or self.owed.keys()-self.known.keys()):
+            return
+        begin=clock()
+        close=min(cutoff,begin+5_000_000)
+        before = _diagnostic_guard(close)
+        try:
+            inode = _checked_probe(before, os.fstat, fd)
+            prior_inode = _checked_probe(before, os.fstat, prior[0])
+        except _DiagnosticCutoff:
+            self.check()
+            return
+        if not os.path.samestat(inode, prior_inode):
             return
         self.a.terminal_group_debit=True
         self.a.receipt["terminal_group_recheck_debits"]=1
-        begin=clock()
-        close=min(cutoff,begin+5_000_000)
-        inode=os.fstat(fd)
         audit=dict(pid=pid,parent=info[0],birth=info[1],proc_dev=inode.st_dev,proc_ino=inode.st_ino,
                    previous_sequence=self.a.receipt['samples'][-1]['sequence'],
                    start_ns=begin,cutoff_ns=close,result='unconfirmed')
         self.obs['terminal_group_recheck']=audit
 
-        def original_absence(reason):
-            self.check()
-            if clock()>=close:
-                return
-            proof=self.departure(pid)
-            self.check()
-            observed=clock()
-            if observed>=close:
-                return
-            audit.update(result='original_pinned_absence',proof=proof,absence_returned_ns=observed,reason=reason)
-            self.changed(pid,proof,'pinned leaf departed in bounded group-exit recheck')
-
         self.check()
-        if clock()>=close:
-            return
-        self.identity(pid,info)
         try:
-            h=os.pidfd_open(pid,0)  # process-group, not thread
+            before()
+            self.identity(pid,info)
+            h=_checked_probe(before,os.pidfd_open,pid,0)  # process-group, not thread
+        except _DiagnosticCutoff:
+            self.check()
+            return
         except GONE:
             audit['pidfd_open_gone']=True
             return
@@ -482,47 +495,58 @@ class Measurement:
             audit.update(probe_error='pidfd_open',probe_errno=error.errno)
             return
         with self.scan_fd(pid,h):
+            try:
+                self._observe_terminal_group(pid,fd,info,h,before,audit)
+            except _DiagnosticCutoff as expired:
+                _require_clean_read(expired)
+                self.check()
+
+    def _observe_terminal_group(self, pid, fd, info, handle, before, audit):
+        self.check()
+        try:
+            _pidfd_name(handle,pid,before)
+            fresh=_checked_probe(before,os.stat,'/proc/'+str(pid),follow_symlinks=False)
+            inode=_checked_probe(before,os.fstat,fd)
+            current,_=_stat(fd,pid,before=before)
+        except (OSError,ValueError,TypeError,KeyError) as error:
+            _require_clean_read(error)
+            audit.update(probe_error='post_open_identity',probe_errno=getattr(error,'errno',None))
+            return
+        if ((inode.st_dev,inode.st_ino)!=(audit['proc_dev'],audit['proc_ino'])
+                or not os.path.samestat(inode,fresh) or current!=info):
+            audit['probe_error']='unexpected_identity'
+            return
+        self.identity(pid,current)
+        watcher=_checked_probe(before,select.poll)
+        _checked_probe(before,watcher.register,handle,select.POLLIN)
+        now=before()
+        try:
+            events=watcher.poll(0)
+        except OSError as error:
+            audit.update(probe_error='poll',probe_errno=error.errno)
+            return
+        self.check()
+        received=before()
+        if len(events)!=1:
+            return
+        item,mask=events[0]
+        if item!=handle or not (mask&select.POLLIN) or mask&~(select.POLLIN|select.POLLHUP):
+            return
+        audit.update(poll_mask=mask,poll_begin_ns=now,poll_returned_ns=received,group_exit_observed=True)
+        # Readiness is not admission. Still require the original proof.
+        try:
+            before()
+            _stat(fd,pid,before=before)
+        except GONE as gone:
+            _require_clean_read(gone)
             self.check()
-            if clock()>=close:
-                return
-            try:
-                _pidfd_name(h,pid)
-                fresh=os.stat('/proc/'+str(pid),follow_symlinks=False)
-                current,_=_stat(fd,pid)
-            except (OSError,ValueError,TypeError,KeyError) as error:
-                _require_clean_read(error)
-                audit.update(probe_error='post_open_identity',probe_errno=getattr(error,'errno',None))
-                return
-            if not os.path.samestat(inode,fresh) or current!=info:
-                audit['probe_error']='unexpected_identity'
-                return
-            self.identity(pid,current)
-            watcher=select.poll()
-            watcher.register(h,select.POLLIN)
-            now=clock()
-            if now>=close:
-                return
-            try:
-                # Do not request a timed kernel wait against a cleanup cutoff.
-                # Schedule delays may still expire the observation; test again below.
-                events=watcher.poll(0)
-            except OSError as error:
-                audit.update(probe_error='poll',probe_errno=error.errno)
-                return
+            proof=self.departure_proof(pid,before=before)
             self.check()
-            received=clock()
-            if received>=close or len(events)!=1:
-                return
-            item,mask=events[0]
-            if item!=h or not (mask&select.POLLIN) or mask&~(select.POLLIN|select.POLLHUP):
-                return
-            audit.update(poll_mask=mask,poll_begin_ns=now,poll_returned_ns=received,group_exit_observed=True)
-            # Readiness is not admission. Still require the original proof.
-            try:
-                _stat(fd,pid)
-            except GONE as gone:
-                _require_clean_read(gone)
-                original_absence('same_group_ready_and_pinned_stat_gone')
+            observed=before()
+            self.departed.add(pid)
+            audit.update(result='original_pinned_absence',proof=proof,absence_returned_ns=observed,
+                         reason='same_group_ready_and_pinned_stat_gone')
+            self.changed(pid,proof,'pinned leaf departed in bounded group-exit recheck')
 
     def launch_endpoint(self, custody, root_identity, endpoints):
         # Only the synchronous publisher and its as-yet unadmitted child can
@@ -839,7 +863,7 @@ class Accounting:
         for pid,(old_fd,old) in self.previous.items():
             if before is not None: before()
             try:
-                info,_=_stat(old_fd,pid)
+                info,_=_stat(old_fd,pid,before=before)
             except GONE as gone:
                 _require_clean_read(gone)
                 _absent(pid,old_fd,before=before)
@@ -1014,12 +1038,12 @@ def _flag(lib):
     return value.value
 
 
-def _wait_disposition(lib):
+def _wait_disposition(lib,before=None):
     sa=Sigaction()
-    require(lib.sigaction(signal.SIGCHLD,None,ctypes.byref(sa))==0 and
+    require(_checked_probe(before,lib.sigaction,signal.SIGCHLD,None,ctypes.byref(sa))==0 and
             sa.handler is None and not sa.flags & 2 and
-            signal.getsignal(signal.SIGCHLD)==signal.SIG_DFL and
-            signal.SIGCHLD not in signal.pthread_sigmask(signal.SIG_BLOCK,()),
+            _checked_probe(before,signal.getsignal,signal.SIGCHLD)==signal.SIG_DFL and
+            signal.SIGCHLD not in _checked_probe(before,signal.pthread_sigmask,signal.SIG_BLOCK,()),
             'true default unblocked SIGCHLD without SA_NOCLDWAIT required')
 
 
@@ -1077,6 +1101,7 @@ def _diagnose_terminal_workers(fd, leader, expected_ppid, names, sample_cutoff):
     """Bounded observational evidence only; never a grant or departure proof."""
     observations = []
     end = min(sample_cutoff, clock() + 5_000_000)
+    guard = _diagnostic_guard(end)
     for name in names[:4]:
         if name == str(leader) or not (0 < len(name) <= 16 and name.isascii() and name.isdecimal()):
             continue
@@ -1086,11 +1111,11 @@ def _diagnose_terminal_workers(fd, leader, expected_ppid, names, sample_cutoff):
         row = dict(tid=tid, result='unknown')
         observations.append(row)
         try:
-            tfd = os.open('task/'+name, DIR, dir_fd=fd)
+            tfd = _checked_probe(guard, os.open, 'task/'+name, DIR, dir_fd=fd)
             try:
-                before, _ = _stat(tfd, tid)
-                fields = _status(tfd)
-                after, _ = _stat(tfd, tid)
+                before, _ = _stat(tfd, tid, guard)
+                fields = _status(tfd, guard)
+                after, _ = _stat(tfd, tid, guard)
             finally:
                 os.close(tfd)
             state = fields[b'State'].split()[0].decode('ascii')
@@ -1103,6 +1128,9 @@ def _diagnose_terminal_workers(fd, leader, expected_ppid, names, sample_cutoff):
                            result='observed_terminal' if before[2] else 'observed_nonterminal')
             else:
                 row['reason'] = 'identity_state_or_budget_inconclusive'
+        except _DiagnosticCutoff:
+            row['reason'] = 'identity_state_or_budget_inconclusive'
+            break
         except GONE:
             row['reason'] = 'gone_during_read'
         except (OSError,ValueError,TypeError,KeyError,IndexError):
@@ -1117,21 +1145,17 @@ def _publisher_proc_fd(a):
 
 def _root_view(a, *, established=True, before=None):
     cfg=a.cfg
-    require(os.getpid()==a.owner and os.listdir('/proc/self/task')==[str(a.owner)],
+    require(_checked_probe(before,os.getpid)==a.owner and
+            _checked_probe(before,os.listdir,'/proc/self/task')==[str(a.owner)],
             'exclusive single-thread publisher lost')
-    if before: before()
-    _wait_disposition(cfg['lib'])
-    if before: before()
-    with _publisher_proc_fd(a) as fd:
-        if before: before()
-        fields=_actor(fd,a.owner,cfg)
+    _wait_disposition(cfg['lib'],before)
+    with _checked_probe(before,_publisher_proc_fd,a) as fd:
+        fields=_actor(fd,a.owner,cfg,before=before)
         require(int(fields[b'SigCgt'],16)==sum(1<<(int(s)-1) for s in CANCEL_SIGNALS),
                 'unaccounted signal handler or missing cancellation handler')
-        if before: before()
-        require(_stat(fd,a.owner)[0]==cfg['root_identity'],'publisher identity drift')
-        if before: before()
-        raw=_read(fd,'task/%d/children'%a.owner,65536).split()
-    if established: require(_flag(cfg['lib'])==1,'invocation subreaper lost')
+        require(_stat(fd,a.owner,before=before)[0]==cfg['root_identity'],'publisher identity drift')
+        raw=_read(fd,'task/%d/children'%a.owner,65536,before).split()
+    if established: require(_checked_probe(before,_flag,cfg['lib'])==1,'invocation subreaper lost')
     require(len(raw)<=MAX_MEMBERS and len(set(raw))==len(raw),'direct child cap or duplicate')
     return [int(x) for x in raw]
 
@@ -1926,9 +1950,13 @@ def supervise(body, *, entry_ns, deadline_ns, rss_limit, settings, validate_help
             r['cleanup'].append('secondary: '+repr(exc)[:512])
     def close_at_handoff(fn,*args):
         def close(exc_type,primary,traceback):
+            if primary is not None and not hasattr(primary,'refused_ns'):
+                primary.refused_ns=clock()
             try: fn(*args)
             except BaseException as exc:
-                if primary is None: raise
+                if primary is None:
+                    if not hasattr(exc,'refused_ns'): exc.refused_ns=clock()
+                    raise
                 r['cleanup'].append('secondary: '+repr(exc)[:512])
         return close
     def tail_guard():

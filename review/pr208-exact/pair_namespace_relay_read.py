@@ -134,8 +134,26 @@ def reader(unit,root,role,tx,shared,owner,nsdev,nsino,cgroup):
 
 def checkpoint(p,raw):
     with p.open('xb') as f:
-        f.write(raw)
+        if f.write(raw)!=len(raw): raise OSError('incomplete checkpoint write')
         f.flush();os.fsync(f.fileno())
+
+def refuse(path,message,raw,*,cause=None,cleanup=()):
+    refusal=RuntimeError(message)
+    for note in cleanup:
+        refusal.add_note(note)
+    # An interrupted write may leave this private staging file in a retired attempt.
+    # The final name appears only after writing, syncing and closing the complete receipt.
+    pending=path.with_suffix('.pending')
+    try:
+        checkpoint(pending,raw)
+        os.link(pending,path)
+    except OSError as storage:
+        refusal.add_note('refusal checkpoint failed: '+type(storage).__name__)
+    else:
+        try: pending.unlink()
+        except OSError as storage:
+            refusal.add_note('refusal staging cleanup failed: '+type(storage).__name__)
+    raise refusal from cause
 
 def refusal_bytes(role,code,observer_echild,err):
     fail=dict(role=role,exit=code,observer_echild=observer_echild,admission=False)
@@ -245,21 +263,23 @@ def pair(unit,root,approved,host_namespace,host_pid,run_id):
             cutoff=started+READER_CUTOFF_NS
             cmd=['/usr/bin/python3','-I','-B',str(Path(__file__).resolve()),'reader',unit,str(root),
                  role,tx,str(lease.fd),str(lease.owner),str(ids[0]),str(ids[1]),cgroup]
+            refusal_path=root/('refusal-'+role+'.json')
             p=subprocess.Popen(cmd,env=ENV,pass_fds=(lease.fd,),stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE,stderr=subprocess.PIPE)
             try:
                 raw,err=capture_publisher(p,deadline_ns=cutoff)
             except TimeoutError as exc:
                 detail=dict(refusal=str(exc),admission=False)
-                if getattr(exc,'__notes__',None): detail['cleanup']=exc.__notes__
-                checkpoint(root/('refusal-'+role+'.json'),jsonbytes(detail))
-                raise RuntimeError('publisher timed out; no next phase') from exc
+                cleanup=getattr(exc,'__notes__',())
+                if cleanup: detail['cleanup']=cleanup
+                refuse(refusal_path,'publisher timed out; no next phase',jsonbytes(detail),
+                       cause=exc,cleanup=cleanup)
             returned=time.monotonic_ns()
             pid=p.pid
             code=p.returncode
-            if code or err or not no_children():
-                checkpoint(root/('refusal-'+role+'.json'),refusal_bytes(role,code,no_children(),err))
-                raise RuntimeError('reader refused; no next phase')
+            observer_echild=no_children()
+            if code or err or not observer_echild:
+                refuse(refusal_path,'reader refused; no next phase',refusal_bytes(role,code,observer_echild,err))
             obs=dict(role=role,tx=tx,worker_unit=unit,lock=tag,inputs=source_identity(),started=started,returned=returned,
                      waited=True,exit=code,pid=pid,lease_held=lease.held(),sha256=sha(raw))
             exp=dict(role=role,tx=tx,lock=tag,inputs=pins,cutoff=cutoff,
@@ -277,12 +297,8 @@ def pair(unit,root,approved,host_namespace,host_pid,run_id):
                 if result:
                     need(result[0]['state']==identity,'GitHub changed between phases')
             except Exception as exc:
-                refusal=RuntimeError('verification refused; no next phase')
-                try:
-                    checkpoint(root/('refusal-'+role+'.json'),jsonbytes(dict(refusal=str(exc)[:250],admission=False)))
-                except OSError as storage:
-                    refusal.add_note('refusal checkpoint failed: '+type(storage).__name__)
-                raise refusal from exc
+                refuse(refusal_path,'verification refused; no next phase',
+                       jsonbytes(dict(refusal=str(exc)[:250],admission=False)),cause=exc)
             checkpoint(root/(role+'-full.json'),raw)
             checkpoint(root/(role+'-observation.json'),jsonbytes(obs))
             result.append(dict(role=role,read_count=len(snap['native_transports']),state=identity,
