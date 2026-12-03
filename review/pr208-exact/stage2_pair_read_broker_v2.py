@@ -90,6 +90,23 @@ def expect_worker(unit):
         raise ValueError('worker retired before second relay phase') from exc
     require(len(raw)<=4096 and b'populated 1' in raw.splitlines(),'worker retired before second relay phase')
 
+def publish_ledger(ledger,raw):
+    tmp=ledger.with_suffix('.tmp')
+    fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+    try:
+        with os.fdopen(fd,'wb') as f:
+            if f.write(raw)!=len(raw): raise OSError('incomplete ledger write')
+            f.flush()
+            os.fsync(f.fileno())
+        os.link(tmp,ledger,follow_symlinks=False)
+    except BaseException as primary:
+        try: tmp.unlink()
+        except BaseException as cleanup:
+            primary.add_note('ledger temporary file cleanup failed: '+type(cleanup).__name__)
+        raise
+    else:
+        tmp.unlink()
+
 def serve(listener,worker,scope,run_id):
     require(re.fullmatch(r"[a-f0-9]{64}",run_id) is not None,"invalid independent run identity")
     scoped(scope)
@@ -111,14 +128,7 @@ def serve(listener,worker,scope,run_id):
     require(stat.st_uid==1000 and stat.st_mode&0o077==0,'ledger mount not private')
     raw=json.dumps(dict(broker_phases=phases,run_id=run_id,worker_unit=worker,admission=False),separators=(',',':')).encode()
     require(0<len(raw)<=1<<20,'ledger too large')
-    tmp=ledger.with_suffix('.tmp')
-    fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
-    try:
-        with os.fdopen(fd,'wb') as f:
-            f.write(raw); f.flush(); os.fsync(f.fileno())
-        os.link(tmp,ledger,follow_symlinks=False)
-    finally:
-        tmp.unlink()
+    publish_ledger(ledger,raw)
     print(json.dumps(dict(read_counts=[len(p['requests']) for p in phases],
                          ledger_sha256=hashlib.sha256(raw).hexdigest(),admission=False)),file=sys.stderr,flush=True)
 

@@ -364,6 +364,9 @@ def constructed_accepted(snapshot, r1, r2, paths, accounting):
 
 # Keep fallback outside the fixture worker so it cannot race its waits.
 def _fixture_adopt_orphans():
+    # Each caller is a dedicated, single-threaded fixture process. Retain
+    # child statuses for its own waits, even if the launcher used auto-reap.
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     lib=ctypes.CDLL(None,use_errno=True)
     if lib.prctl(36,1,0,0,0)!=0:
         raise OSError(ctypes.get_errno(),'fixture subreaper')
@@ -387,6 +390,10 @@ def _fixture_poll(fds,timeout):
 def _fixture_kill_exact(pid):
     fd=os.pidfd_open(pid)
     try:
+        # The census supplied a number. Establish direct-child eligibility on
+        # the opened identity without consuming an exit needed by the waiter.
+        if os.waitid(os.P_PIDFD, fd, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+            return
         try: signal.pidfd_send_signal(fd,signal.SIGKILL)
         except ProcessLookupError: pass
     finally: os.close(fd)
@@ -540,6 +547,40 @@ def _run_fixture_watchdog(action, *, budget=24, stop_fd=None, ready_fd=None):
         if cancel_w is not None: os.close(cancel_w)
 
 
+def _fixture_own_terminal_probe(action):
+    # This dedicated interpreter has no children outside the probe. If the
+    # wrapper dies, its watchdog and even setsid descendants stay in custody.
+    _fixture_adopt_orphans()
+    previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+    escalation = False
+
+    def request_escalation(signum, frame):
+        nonlocal escalation
+        escalation = True
+
+    previous_term = signal.signal(signal.SIGTERM, request_escalation)
+    wrapper = os.fork()
+    if wrapper == 0:
+        try:
+            signal.signal(signal.SIGTERM, previous_term)
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+            action()
+        except BaseException as error:
+            print(f"fixture wrapper failed: {error!r}", file=sys.stderr, flush=True)
+            os._exit(1)
+        os._exit(0)
+    try:
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+        status = _fixture_wait(wrapper, time.monotonic() + 20, cancelled=lambda: escalation)
+    finally:
+        recovered = _fixture_retire_adopted(time.monotonic() + 3)
+    if escalation:
+        # Distinguish verified forced retirement from an ordinary SIGINT pass.
+        raise SystemExit(_FIXTURE_ESCALATION_REAPED)
+    if status != 0 or recovered:
+        raise AssertionError(f"fixture wrapper status {status}, reaped {recovered} during escalation")
+
+
 def _fixture_terminal_sigint_probe(stop_fd,identity_fd):
     # This isolated wrapper must receive the terminal interrupt even when
     # the invoking runner ignored or blocked SIGINT.
@@ -579,26 +620,36 @@ def _fixture_own_close(stack,close,label):
     stack.push(on_exit)
 
 
+_FIXTURE_ESCALATION_REAPED = 75
+
+
 def _retire_fixture_probe(run,request_stop,child_pin,error):
     try:
         request_stop()
     except BaseException as cleanup_error:
         error.add_note("fixture cancellation pipe: "+type(cleanup_error).__name__)
+    status = None
     try:
         status=run.wait(timeout=6)
     except BaseException as cleanup_error:
         error.add_note("fixture watchdog retirement not verified: "+type(cleanup_error).__name__)
-        # Keep the subreaper alive even when the PID has not been published.
+        # The isolated subreaper handles SIGTERM and waits for its whole tree.
         try:
-            run.kill()
-            run.wait(timeout=3)
+            run.terminate()
+            status=run.wait(timeout=5)
         except BaseException as wrapper_error:
-            error.add_note("fixture wrapper retirement: "+type(wrapper_error).__name__)
-    else:
-        if status==0:
-            return
+            error.add_note("fixture owner retirement not verified: "+type(wrapper_error).__name__)
+    if status == _FIXTURE_ESCALATION_REAPED:
+        error.add_note("fixture owner confirmed descendant retirement after escalation")
+    elif status is not None and status != 0:
         error.add_note("fixture wrapper cleanup exited with status "+str(status))
     if child_pin is not None:
+        if status == 0:
+            try:
+                if _fixture_poll([child_pin], 0).get(child_pin, 0) & select.POLLIN:
+                    return
+            except BaseException as cleanup_error:
+                error.add_note("detached fixture initial poll: "+type(cleanup_error).__name__)
         try:
             try: signal.pidfd_send_signal(child_pin,signal.SIGKILL)
             except ProcessLookupError: pass
@@ -609,6 +660,25 @@ def _retire_fixture_probe(run,request_stop,child_pin,error):
 
 
 class FixtureWatchdogContractTests(unittest.TestCase):
+    def test_fixture_signals_only_a_wait_eligible_pinned_child(self):
+        pid, fd = 51001, 88001
+        for observation in (None, SimpleNamespace(si_pid=pid), ChildProcessError(), ProcessLookupError()):
+            with self.subTest(observation=observation), patch.object(os, 'pidfd_open', return_value=fd), \
+                 patch.object(os, 'waitid', return_value=observation) as wait, \
+                 patch.object(signal, 'pidfd_send_signal') as send, patch.object(os, 'close') as close:
+                if isinstance(observation, OSError):
+                    wait.side_effect = observation
+                    with self.assertRaises(type(observation)):
+                        _fixture_kill_exact(pid)
+                else:
+                    _fixture_kill_exact(pid)
+                wait.assert_called_once_with(os.P_PIDFD, fd, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                if observation is None:
+                    send.assert_called_once_with(fd, signal.SIGKILL)
+                else:
+                    send.assert_not_called()
+                close.assert_called_once_with(fd)
+
     def test_adopted_children_are_all_signaled_before_waiting(self):
         first, second = 51001, 51002
         for stalled in (False, True):
@@ -683,6 +753,113 @@ class FixtureWatchdogContractTests(unittest.TestCase):
         with patch(__name__+'._run_fixture_watchdog', side_effect=inspect):
             self.test_fixture_watchdog_does_not_credit_recovered_leak()
 
+    def test_zero_status_fallback_checks_received_pidfd(self):
+        pin = 88001
+        for already_exited in (False, True):
+            with self.subTest(already_exited=already_exited):
+                primary = RuntimeError("wrapper communication failed")
+                polls = []
+                def poll(fds, timeout):
+                    self.assertEqual(fds, [pin])
+                    polls.append(timeout)
+                    return {pin: select.POLLIN} if already_exited or timeout else {}
+                run = SimpleNamespace(wait=lambda *, timeout: 0)
+                with patch.dict(globals(), _fixture_poll=poll), patch.object(signal, 'pidfd_send_signal') as send:
+                    _retire_fixture_probe(run, lambda: None, pin, primary)
+                self.assertEqual(polls, [0] if already_exited else [0, 3])
+                if already_exited:
+                    send.assert_not_called()
+                else:
+                    send.assert_called_once_with(pin, signal.SIGKILL)
+                self.assertFalse(getattr(primary, '__notes__', []))
+
+    def test_stalled_watchdog_escalation_reaps_descendants_before_pidfd_handoff(self):
+        # The independent observer gets pins for verification. The cleanup path
+        # has no child pin and the synthetic watchdog never services its stop pipe.
+        code = """
+import os, runpy, signal, socket, sys, time
+fixtures = runpy.run_path(sys.argv[1])
+def wrapper():
+    if signal.SIGTERM not in signal.pthread_sigmask(signal.SIG_BLOCK, set()):
+        raise RuntimeError("wrapper lost its inherited SIGTERM mask")
+    if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        raise RuntimeError("wrapper inherited automatic reaping")
+    with socket.socket(fileno=int(sys.argv[2])) as reporter:
+        def announce(role):
+            pin = os.pidfd_open(os.getpid())
+            try:
+                socket.send_fds(reporter, [role], [pin])
+            finally:
+                os.close(pin)
+        announce(b'wrapper')
+        if os.fork() == 0:
+            fixtures['_fixture_adopt_orphans']()
+            announce(b'watchdog')
+            if os.fork() == 0:
+                announce(b'actor')
+                if os.fork() == 0:
+                    os.setsid()
+                    announce(b'detached')
+        time.sleep(24)
+# Older fixtures launched the wrapper directly. Exercise that actual topology
+# if the independent owner is absent; the outer test watchdog retains custody.
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+if '_fixture_own_terminal_probe' in fixtures:
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    fixtures['_fixture_own_terminal_probe'](wrapper)
+else:
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    wrapper()
+"""
+        def drive():
+            primary = AssertionError("child identity unavailable")
+            with ExitStack() as owned:
+                receiver, sender = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                owned.callback(receiver.close)
+                owned.callback(sender.close)
+                stop_r, stop_w = os.pipe2(os.O_CLOEXEC)
+                owned.callback(os.close, stop_r)
+                stop = owned.enter_context(os.fdopen(stop_w, 'wb'))
+                run = subprocess.Popen([sys.executable, *("-O",)*sys.flags.optimize, "-B", "-c", code,
+                                        __file__, str(sender.fileno())], pass_fds=(sender.fileno(), stop_r),
+                                       start_new_session=True)
+                sender.close()
+                pins = {}
+                try:
+                    end = time.monotonic() + 4
+                    while len(pins) < 4:
+                        self.assertTrue(_fixture_poll([receiver.fileno()], end - time.monotonic()))
+                        role, fds, flags, _ = socket.recv_fds(receiver, 16, 1)
+                        for fd in fds:
+                            owned.callback(os.close, fd)
+                        self.assertEqual(len(fds), 1)
+                        self.assertFalse(flags & (socket.MSG_CTRUNC | socket.MSG_TRUNC))
+                        self.assertNotIn(role, pins)
+                        pins[role] = fds[0]
+                    self.assertEqual(set(pins), {b'wrapper', b'watchdog', b'actor', b'detached'})
+                    _retire_fixture_probe(run, stop.close, None, primary)
+                    ready = _fixture_poll(pins.values(), 0)
+                    for role, pin in pins.items():
+                        self.assertTrue(ready.get(pin, 0) & select.POLLIN, role)
+                    self.assertEqual(run.returncode, _FIXTURE_ESCALATION_REAPED, primary.__notes__)
+                    self.assertIn("fixture owner confirmed descendant retirement after escalation", primary.__notes__)
+                finally:
+                    stop.close()
+                    if run.poll() is None:
+                        run.terminate()
+                        run.wait(timeout=5)
+
+        # This second, independent subreaper owns the regression itself. It
+        # retires any surviving processes even if the implementation fails.
+        # Set the independent guardian's wait policy inside its forked process
+        # even when exercising historical fixtures that inherited auto-reap.
+        adopt = _fixture_adopt_orphans
+        def adopt_for_regression():
+            signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+            adopt()
+        with patch.dict(globals(), _fixture_adopt_orphans=adopt_for_regression):
+            self.assertEqual(_run_fixture_watchdog(drive, budget=20), ('pass', 0))
+
     def test_watchdog_wait_error_retires_owned_children_before_propagating(self):
         for cleanup_error in (None, OSError('retirement evidence unavailable')):
             with self.subTest(cleanup_error=cleanup_error):
@@ -743,35 +920,37 @@ class FixtureWatchdogContractTests(unittest.TestCase):
             run.wait.return_value = 1
             run.communicate.side_effect = primary
             with self.assertRaises(RuntimeError) as caught:
-                self.test_terminal_sigint_retires_adopted_detached_child()
+                self.check_terminal_sigint_probe("inherited")
             self.assertIs(caught.exception, primary)
             receive.assert_called_once()
             lookup.assert_not_called()
             fallback.assert_called_once_with(pin, signal.SIGKILL)
 
     def test_terminal_sigint_retires_adopted_detached_child(self):
-        self.check_terminal_sigint_probe("inherited")
+        self.assertEqual(_run_fixture_watchdog(lambda: self.check_terminal_sigint_probe("inherited")), ('pass', 0))
 
     def test_terminal_sigint_probe_handles_ignored_and_blocked_interrupt(self):
         original = signal.getsignal(signal.SIGINT), signal.pthread_sigmask(signal.SIG_BLOCK, set())
         for mode in ("default", "ignore", "block", "ignore-block"):
             with self.subTest(mode=mode):
-                self.check_terminal_sigint_probe(mode)
+                self.assertEqual(_run_fixture_watchdog(lambda: self.check_terminal_sigint_probe(mode)), ('pass', 0))
         self.assertEqual(original, (signal.getsignal(signal.SIGINT), signal.pthread_sigmask(signal.SIG_BLOCK, set())))
 
     def check_terminal_sigint_probe(self, mode):
         code = """
 import runpy, signal, sys
-probe = runpy.run_path(sys.argv[1])['_fixture_terminal_sigint_probe']
+fixtures = runpy.run_path(sys.argv[1])
 mode = sys.argv[4]
 if mode != 'inherited':
     signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
     signal.signal(signal.SIGINT, signal.SIG_IGN if 'ignore' in mode else signal.default_int_handler)
     signal.pthread_sigmask(signal.SIG_BLOCK if 'block' in mode else signal.SIG_UNBLOCK, {signal.SIGINT})
-mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
-probe(int(sys.argv[2]), int(sys.argv[3]))
-if signal.pthread_sigmask(signal.SIG_BLOCK, set()) != mask - {signal.SIGINT}:
-    raise RuntimeError("terminal probe changed an unrelated signal mask")
+def probe():
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+    fixtures['_fixture_terminal_sigint_probe'](int(sys.argv[2]), int(sys.argv[3]))
+    if signal.pthread_sigmask(signal.SIG_BLOCK, set()) != mask - {signal.SIGINT}:
+        raise RuntimeError("terminal probe changed an unrelated signal mask")
+fixtures['_fixture_own_terminal_probe'](probe)
 """
         self.assertTrue(hasattr(os,"pidfd_open"))
         with ExitStack() as owned:
@@ -831,11 +1010,11 @@ if signal.pthread_sigmask(signal.SIG_BLOCK, set()) != mask - {signal.SIGINT}:
                         raise subprocess.TimeoutExpired("probe",timeout)
                     return 0
                 run.wait.side_effect=wait
-                run.kill.side_effect=lambda:events.append(("kill wrapper",))
+                run.terminate.side_effect=lambda:events.append(("request owner escalation",))
                 with patch.dict(globals(),_fixture_poll=lambda *args:{}), \
                      self.assertRaisesRegex(AssertionError,"detached fixture not ready") as caught:
-                    self.test_terminal_sigint_retires_adopted_detached_child()
-                self.assertEqual(events,[("wait",6,True)] + ([("kill wrapper",),("wait",3,True)] if stalled else []))
+                    self.check_terminal_sigint_probe("inherited")
+                self.assertEqual(events,[("wait",6,True)] + ([("request owner escalation",),("wait",5,True)] if stalled else []))
                 self.assertEqual(getattr(caught.exception,"__notes__",[]),
                                  ["fixture watchdog retirement not verified: TimeoutExpired"] if stalled else [])
                 group_signal.assert_not_called()
@@ -864,7 +1043,7 @@ if signal.pthread_sigmask(signal.SIG_BLOCK, set()) != mask - {signal.SIGINT}:
                      patch.object(signal,"pidfd_send_signal"), patch.object(os,"close",side_effect=close):
                     expected=close_error if primary is None else primary
                     with self.assertRaises(type(expected)) as caught:
-                        self.test_terminal_sigint_retires_adopted_detached_child()
+                        self.check_terminal_sigint_probe("inherited")
                     self.assertIs(caught.exception,expected)
                     self.assertEqual(attempted,[88001])
                     if primary is not None:
@@ -1394,6 +1573,52 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                     self.assertEqual(failure['remaining_group_member_ids'], expected_members)
                     if outcome == 'interrupted':
                         self.assertIs(caught.exception, cancelled)
+
+    def test_untraced_wait_invalidates_cached_adopted_child_membership(self):
+        leader, adopted = 42001, 42002
+        usage = SimpleNamespace(ru_maxrss=0, ru_utime=0, ru_stime=0)
+        for late in (True, False):
+            with self.subTest(late=late):
+                work = self.work / str(late)
+                work.mkdir()
+                now, waits, scans = 100, [], []
+                initial = self.api._Failure('deadline_exceeded')
+                def fail_setup():
+                    raise initial
+                stream = SimpleNamespace(fileno=fail_setup, close=lambda: None)
+                proc = SimpleNamespace(pid=leader, stdout=stream, stderr=stream)
+                def wait(target, flags):
+                    nonlocal now
+                    self.assertEqual((target, flags), (-leader, os.WNOHANG))
+                    waited = (leader, adopted)[len(waits)]
+                    waits.append(waited)
+                    if waited == adopted:
+                        now = 105.1 if late else 101
+                    return waited, signal.SIGKILL, usage
+                def members(pid):
+                    self.assertEqual(pid, leader)
+                    self.assertLess(now, 105)
+                    scans.append(now)
+                    return 0, 0, [adopted] if len(waits) == 1 else []
+                with patch.object(self.api.subprocess, 'Popen', return_value=proc), \
+                     patch.object(self.api, '_signal_group'), patch.object(self.api, '_group_usage', side_effect=members), \
+                     patch.object(self.api.os, 'wait4', side_effect=wait), \
+                     patch.object(self.api.time, 'monotonic', side_effect=lambda: now), patch.object(self.api.time, 'sleep'), \
+                     self.assertRaises(self.api._Failure) as raised:
+                    self.api._run_native([sys.executable, '-c', 'pass'], cwd=work, deadline=105,
+                        limits=self.small_limits(), stdout_path=work/'out', stderr_path=work/'err')
+                self.assertIs(raised.exception, initial)
+                receipt = json.loads((work/'out.receipt.json').read_text())
+                self.assertEqual(receipt['exit_code'], -signal.SIGKILL)
+                self.assertEqual(waits, [leader, adopted])
+                self.assertEqual(scans, [100] if late else [100, 101])
+                if late:
+                    failure = receipt['cleanup_failure']
+                    self.assertFalse(failure['group_exit_verified'])
+                    self.assertIsNone(failure['remaining_group_member_ids'])
+                    self.assertIsNone(failure['remaining_group_members'])
+                else:
+                    self.assertNotIn('cleanup_failure', receipt)
 
     def test_group_cleanup_and_pipe_close_preserve_first_cancellation(self):
         class Guard:

@@ -137,6 +137,22 @@ def checkpoint(p,raw):
         if f.write(raw)!=len(raw): raise OSError('incomplete checkpoint write')
         f.flush();os.fsync(f.fileno())
 
+def publish_phase(root,role,raw,observation):
+    report=root/(role+'-full.json')
+    observed=root/(role+'-observation.json')
+    pending_report=report.with_suffix('.pending')
+    pending_observed=observed.with_suffix('.pending')
+    checkpoint(pending_report,raw)
+    checkpoint(pending_observed,jsonbytes(observation))
+    os.link(pending_report,report)
+    pending_report.unlink()
+    # The observer owns this fresh directory. Both files have been synced and
+    # closed; linking the observation commits the pair without replacing a file.
+    os.link(pending_observed,observed)
+    try: pending_observed.unlink()
+    except OSError as cleanup:
+        print('committed observation staging cleanup failed: '+type(cleanup).__name__,file=sys.stderr)
+
 def refuse(path,message,raw,*,cause=None,cleanup=()):
     refusal=RuntimeError(message)
     for note in cleanup:
@@ -204,19 +220,25 @@ def capture_publisher(p, *, timeout=122, reap_timeout=1, deadline_ns=None):
             if deadline_ns is not None and time.monotonic_ns()>=deadline_ns:
                 raise subprocess.TimeoutExpired('publisher',timeout)
             return output
-        except subprocess.TimeoutExpired as expired:
+        except BaseException as primary:
             cleanup=[]
             try: p.kill()
             except ProcessLookupError: pass
             except BaseException as exc: cleanup.append('publisher kill failed: '+type(exc).__name__)
             try: p.wait(timeout=reap_timeout)
             except BaseException as exc:
-                failure=TimeoutError('publisher did not retire within bounded cleanup')
+                retired=False
                 cleanup.append('publisher reap failed: '+type(exc).__name__)
             else:
-                failure=TimeoutError('publisher timeout; retired direct child, no reuse')
-            for note in cleanup: failure.add_note(note)
-            raise failure from expired
+                retired=True
+            if isinstance(primary,subprocess.TimeoutExpired):
+                message=('publisher timeout; retired direct child, no reuse' if retired
+                         else 'publisher did not retire within bounded cleanup')
+                failure=TimeoutError(message)
+                for note in cleanup: failure.add_note(note)
+                raise failure from primary
+            for note in cleanup: primary.add_note(note)
+            raise
 
 def parse_snapshot(path,ref):
     need(ref['path']==str(path),'snapshot path not bound')
@@ -299,8 +321,7 @@ def pair(unit,root,approved,host_namespace,host_pid,run_id):
             except Exception as exc:
                 refuse(refusal_path,'verification refused; no next phase',
                        jsonbytes(dict(refusal=str(exc)[:250],admission=False)),cause=exc)
-            checkpoint(root/(role+'-full.json'),raw)
-            checkpoint(root/(role+'-observation.json'),jsonbytes(obs))
+            publish_phase(root,role,raw,obs)
             result.append(dict(role=role,read_count=len(snap['native_transports']),state=identity,
                                stdout_sha256=sha(raw),outer_echild=True,admission=False))
     print(json.dumps(dict(phases=result,scope='isolated_read_only_candidate',admission=False)),flush=True)

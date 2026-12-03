@@ -10,6 +10,13 @@ def need(ok,msg):
     if not ok: raise ValueError(msg)
 def sha(b): return hashlib.sha256(b).hexdigest()
 
+def paired_pid_namespace(entry_custody,previous):
+    identity=entry_custody.get('pid_ns') if isinstance(entry_custody,dict) else None
+    need(isinstance(identity,list) and len(identity)==2 and all(type(n) is int for n in identity)
+         and identity[0]>=0 and identity[1]>0,'invalid PID namespace identity')
+    need(previous is None or identity==previous,'PID namespace differs between phases')
+    return identity
+
 def read_native(capture,producer_capture,i,ref):
     name=f'NATIVE_{i:03d}.json'
     need(ref['path']==str(producer_capture/name),'invalid native receipt path')
@@ -41,6 +48,7 @@ def verify(root,broker,*,run_id,worker_unit):
     phases=broker['broker_phases']
     need([p['role'] for p in phases]==['before','after'],'relay phases differ')
     snapshots=[]; old=None; counts=[]
+    pid_namespace=None
     for phase in phases:
         role=phase['role']
         raw=(root/(role+'-full.json')).read_bytes()
@@ -48,6 +56,7 @@ def verify(root,broker,*,run_id,worker_unit):
         need(o['sha256']==sha(raw) and o['role']==d['role']==role and o['tx']==d['tx']==run_id and o.get('worker_unit')==worker_unit and
              type(o['exit']) is int and o['exit']==0 and o['waited'] is True and o['lease_held'] is True and d['record']['custody_confirmation']['no_debt'] is True,
              'invalid publisher evidence')
+        pid_namespace=paired_pid_namespace(d['record'].get('entry_custody'),pid_namespace)
         started,returned=o.get('started'),o.get('returned')
         boot,entry,deadline=d.get('boot'),d.get('entry'),d.get('deadline')
         need(all(type(stamp) is int for stamp in (started,boot,entry,returned,deadline))

@@ -149,6 +149,11 @@ def _require_clean_read(error):
         raise error
 
 
+def _record_proc_read_cleanup(receipt, error):
+    if hasattr(error, 'proc_read_cleanup'):
+        receipt['cleanup'].append(error.proc_read_cleanup)
+
+
 def _absent(pid, pin, *, before=None):
     # ENOENT on a fresh path is not an identity witness. The old proc inode
     # must no longer supply stat AND there must not be a replacement by number.
@@ -637,9 +642,11 @@ class Measurement:
             headroom=self.a.receipt['headroom_attempt']
             # Give the restricted child a bounded chance to be scheduled
             # between the existing checks. No progress means original refusal.
-            headroom['overlap_wait']=__import__('busy_overlap_trial').wait_for_overlap(
-                lambda:_units(self.a.progress),headroom['first_units'],self.check,
+            window_units = _units(self.a.progress)
+            overlap = headroom['overlap_wait'] = __import__('busy_overlap_trial').wait_for_overlap(
+                lambda:_units(self.a.progress),window_units,self.check,
                 now=clock,pause=time.sleep,cutoff=self.a.cfg['tick']+self.a.cfg['interval_ns'])
+            require(overlap['observed_units']-window_units>=2,'insufficient progress between membership observations')
         second=self.flat(first)
         # Validate every observation already collected before acting on a
         # recoverable change. A transition cannot mask a second ambiguity.
@@ -755,8 +762,7 @@ class Accounting:
         if self.first_failure is None:
             now=getattr(exc,'refused_ns',clock())
             self.first_failure = f'{type(exc).__name__}: {str(exc)[:1024]}'
-            if hasattr(exc,'proc_read_cleanup'):
-                self.receipt['cleanup'].append(exc.proc_read_cleanup)
+            _record_proc_read_cleanup(self.receipt, exc)
             self.receipt.update(automatic_retry=False,attempt_reusable=False,publication_allowed=False,failure_ns=now, failure_errno=getattr(exc, 'errno', None), since_last_complete_end_ns=now-self.last_end,
                                 incomplete_scan=self.active_scan)
         if 'custody_confirmation' in self.receipt:
@@ -846,7 +852,7 @@ class Accounting:
                 current={}
                 try:
                     for pid,info in first.items(): current[pid]=os.dup(scan.known[pid][0]),info
-                    _close_tree(self.previous)
+                    self.close_previous()
                 except BaseException as original:
                     if not hasattr(original,'refused_ns'): original.refused_ns=clock()
                     try:
@@ -859,7 +865,15 @@ class Accounting:
                     obs['terminal_replacement_end_ns']=clock()
                 return obs['members']
 
+    def close_previous(self):
+        try:
+            _close_tree(self.previous)
+        except BaseException:
+            self.receipt['prior_pin_check_unavailable'] = True
+            raise
+
     def check_previous(self, current, *, before=None):
+        require(not self.receipt.get('prior_pin_check_unavailable'), 'prior pin identity checks unavailable')
         for pid,(old_fd,old) in self.previous.items():
             if before is not None: before()
             try:
@@ -903,7 +917,7 @@ class Accounting:
             return now
         if child is None:
             rows=self.solo(); self.check_previous({self.owner:(None,None)})
-            _close_tree(self.previous)
+            self.close_previous()
         else:
             try:
                 rows=self.combined(child,bounded,closing,launch,scheduled_periodic=scheduled_periodic,
@@ -1252,10 +1266,12 @@ def _wait_row(pid,status,usage,returned):
 
 class DirectPin:
     """Two independent pins and kernel wait eligibility. Never opens a signal target by ancestry alone."""
-    def __init__(self,pid,proc,handle):
+    def __init__(self,pid,proc,handle,before=None):
         self.pid,self.proc,self.handle=pid,proc,handle
-        self.proc_id=_fd_identity(proc); self.handle_id=_fd_identity(handle)
-        self.birth=_stat(proc,pid)[0][1]
+        self.proc_id=_checked_probe(before,_fd_identity,proc)
+        self.handle_id=_checked_probe(before,_fd_identity,handle)
+        if before is not None: before()
+        self.birth=_stat(proc,pid,before)[0][1]
 
     def proof(self,a,before=None):
         return self._proof(a,before,retirement=False)
@@ -1555,6 +1571,7 @@ class Custody:
                     try:
                         _root_view(a,before=time_left); proof=self.pin.retirement_proof(a,time_left)
                     except (ValueError,OSError) as exc:
+                        _record_proc_read_cleanup(r, exc)
                         time_left()
                         r['cleanup'].append('no proven original pidfd stop: '+str(exc)[:256])
                     else:
@@ -1590,6 +1607,7 @@ class Custody:
             if later_error is not None:
                 if not isinstance(later_error,Exception): return
                 a.receipt['cleanup'].append('secondary: '+repr(later_error)[:512])
+                _record_proc_read_cleanup(a.receipt, later_error)
             raise first_close_error
         with ExitStack() as all_pins:
             all_pins.push(finish_drain)
@@ -1609,7 +1627,8 @@ class Custody:
                         proc=fds.enter_context(_scan_fd(a,pid,os.open('/proc/'+str(pid),DIR),retirement=True))
                         time_left()
                         handle=fds.enter_context(_scan_fd(a,pid,os.pidfd_open(pid,0),retirement=True))
-                        time_left(); pin=DirectPin(pid,proc,handle); proof=pin.retirement_proof(a,time_left); in_bound()
+                        pin=DirectPin(pid,proc,handle,time_left)
+                        time_left(); proof=pin.retirement_proof(a,time_left); in_bound()
                         key=(pid,pin.birth,*pin.proc_id[:2]); require(key not in identities,'duplicate retired identity')
                         identities.add(key)
                         row=dict(proof=proof,verified_ns=clock()); ret['adoptees'].append(row)
@@ -2030,6 +2049,7 @@ def supervise(body, *, entry_ns, deadline_ns, rss_limit, settings, validate_help
                         error=str(secondary)[:512],errno=getattr(secondary,'errno',None),observation_ns=clock(),
                         body_waited=child.waited,wake_eof=child.wake_eof,peer_eof=child.peer_eof)
                 r['quarantine']=True; r['cleanup'].append('retirement: '+repr(secondary)[:512])
+                _record_proc_read_cleanup(r, secondary)
             raise primary from exc
         finally: release(_close_tree,a.previous)
     try:

@@ -1483,6 +1483,10 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                             note_cleanup_failure("group_child_wait", cleanup_error)
                             wait_children = wait_leader = False
                         else:
+                            if waited:
+                                # Only a fresh scan can describe group membership
+                                # after a child status has been consumed.
+                                remaining_group_member_ids = None
                             if waited == proc.pid:
                                 reaped, usage = True, child_usage
                                 proc.returncode = os.waitstatus_to_exitcode(wait_status)
