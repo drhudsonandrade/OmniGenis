@@ -12,6 +12,76 @@ import supervisor_namespace_overlap_v2 as supervisor
 import verify_stage2_relay_read as verifier
 
 class Boundaries(unittest.TestCase):
+    def test_solo_preserves_first_refusal_during_directory_cleanup(self):
+        pid = os.getpid()
+        proc_path = '/proc/'+str(pid)
+        names = (str(pid),'task',proc_path)
+        real_open, real_close = os.open, os.close
+        cases = (('extra TID',names), ('missing leader',names[1:]),
+                 ('single close',('task',)), ('multiple closes',names), ('success',()))
+        for case, failing in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                tasks = root/'task'
+                tasks.mkdir()
+                if case!='missing leader':
+                    leader = tasks/str(pid)
+                    leader.mkdir()
+                    (leader/'children').write_bytes(b'')
+                if case=='extra TID':
+                    (tasks/str(pid+1)).mkdir()
+                fields = ['S']+['0']*21
+                fields[19], fields[21] = '99','1'
+                (root/'stat').write_text(f'{pid} (solo) '+' '.join(fields))
+                account = supervisor.Accounting(10,1000,supervisor.PAGESIZE,dict(
+                    interval_ns=100,max_gap_ns=100,max_scan_ns=100,cancelled=lambda:None))
+                owned, closed = {}, []
+                now = [30]
+                close_errors = {name:OSError(number,'directory close '+name)
+                                for name,number in zip(names,(5,9,16))}
+
+                def open_proc(path,flags,*,dir_fd=None):
+                    fd = real_open(root if path==proc_path else path,flags,dir_fd=dir_fd)
+                    if flags & os.O_DIRECTORY:
+                        owned[fd] = path
+                    return fd
+
+                def close(fd):
+                    real_close(fd)
+                    name = owned.pop(fd,None)
+                    if name is not None:
+                        closed.append(name)
+                    if name in failing:
+                        now[0] += 1
+                        raise close_errors[name]
+
+                with patch.object(os,'open',side_effect=open_proc), patch.object(os,'close',side_effect=close), \
+                     patch.object(supervisor,'clock',side_effect=lambda:now[0]):
+                    if case=='success':
+                        self.assertEqual(account.final()['rss_bytes'],supervisor.PAGESIZE)
+                    else:
+                        with self.assertRaises(supervisor.SupervisionError) as stopped:
+                            account.final()
+                        receipt = stopped.exception.receipt
+                        primary = stopped.exception.__cause__
+                        if case=='extra TID':
+                            self.assertEqual(str(primary),'root-only membership or single-thread assumption failed')
+                        elif case=='missing leader':
+                            self.assertIsInstance(primary,FileNotFoundError)
+                        else:
+                            self.assertIs(primary,close_errors[failing[0]])
+                        refused_before_close = case in ('extra TID','missing leader')
+                        self.assertEqual(receipt['failure'],type(primary).__name__+': '+str(primary))
+                        self.assertEqual(receipt['failure_errno'],getattr(primary,'errno',None))
+                        self.assertEqual(receipt['failure_ns'],30 if refused_before_close else 31)
+                        secondary = failing if refused_before_close else failing[1:]
+                        self.assertEqual(receipt['incomplete_scan'].get('pin_cleanup_errors',[]),
+                                         [dict(pid=pid,error='OSError',errno=close_errors[name].errno)
+                                          for name in secondary])
+                        self.assertEqual(receipt['samples'],[])
+                self.assertEqual(owned,{})
+                self.assertEqual(closed,list(names[1:] if case=='missing leader' else names))
+
     def test_proc_read_keeps_first_refusal_and_records_close_error(self):
         for case in ('first read','second read','cap','close only','read only','success'):
             with self.subTest(case=case):
@@ -345,6 +415,48 @@ class Boundaries(unittest.TestCase):
                 self.assertEqual((h['bootstrap_begin_ns'],h['first_chunk_ns'],h['bootstrap_sent_ns']),
                                  (80,first_chunk,110))
 
+    def test_monitor_polls_with_the_remaining_budget_after_preemption(self):
+        ms=1_000_000
+        due=90*ms
+        wake,sock,pidfd=11,12,13
+        class SampleDue(Exception): pass
+        for resumed,ready,expected in ((due-ms//2,False,[ms//2]),(due+ms,False,[0]),
+                                       (due-3*ms,True,[ms]),(due-3*ms,False,[ms]*3)):
+            with self.subTest(resumed=resumed,ready=ready):
+                now=10*ms
+                waits=[]
+                class Child:
+                    pid=10
+                    launch_state='released'
+                    @property
+                    def handle(self):
+                        nonlocal now
+                        now=max(now,resumed)
+                        return pidfd
+                def poll(readers, _writers, _errors, timeout):
+                    nonlocal now
+                    self.assertEqual(readers,[wake,pidfd,sock])
+                    delay=round(timeout*1e9)
+                    waits.append(delay)
+                    self.assertLessEqual(len(waits),len(expected))
+                    now+=min(delay,ms//4) if ready else delay
+                    return ([wake] if ready else [],[],[])
+                account=types.SimpleNamespace(cfg=dict(tick=0,interval_ns=ms,reap_ns=10*ms,
+                    max_gap_ns=120*ms),receipt={},next_tick=due,last_start=0,deadline=due+10*ms,
+                    check=lambda:now,sample=unittest.mock.Mock(side_effect=SampleDue))
+                with patch.object(supervisor,'clock',side_effect=lambda:now), \
+                     patch.object(supervisor.select,'select',side_effect=poll), \
+                     patch.object(supervisor.os,'read',return_value=b'x'):
+                    if ready:
+                        with self.assertRaisesRegex(ValueError,'body cancellation signal'):
+                            supervisor._monitor(account,Child(),sock,wake)
+                        account.sample.assert_not_called()
+                    else:
+                        with self.assertRaises(SampleDue): supervisor._monitor(account,Child(),sock,wake)
+                        self.assertEqual(now,max(due,resumed))
+                        account.sample.assert_called_once()
+                self.assertEqual(waits,expected)
+
     def test_busy_dispatch_uses_child_timestamp_across_late_send_return(self):
         # Scan ends at 120, grant begins at 122, and the parent resumes at 160.
         send = supervisor._send
@@ -380,6 +492,67 @@ class Boundaries(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, 'invalid first real dispatch receipt'):
                             supervisor._monitor(account, child, parent, object())
                         self.assertNotIn('headroom_admission', account.receipt)
+
+    def test_child_rechecks_cleanup_reserve_at_body_dispatch(self):
+        send,receive=supervisor._send,supervisor._receive
+        reserve_error='dispatch lacks next-scan and shared cleanup reserve'
+        for admitted,dispatch,deadline,error in (
+                (125,139,210,None), (125,140,210,reserve_error), (141,141,210,reserve_error),
+                (150,150,300,None), (125,151,300,'body callable dispatch missed transfer tick')):
+            with self.subTest(admitted=admitted,dispatch=dispatch,deadline=deadline), supervisor.ExitStack() as fixtures:
+                child,parent=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
+                fixtures.enter_context(child)
+                fixtures.enter_context(parent)
+                child.setblocking(False)
+                parent.setblocking(False)
+                root_handle,wake=os.pipe()
+                fixtures.callback(os.close,root_handle)
+                fixtures.callback(os.close,wake)
+                now=80
+                packets,body_calls=[],[]
+                def close_memory():
+                    nonlocal now
+                    now=admitted
+                def child_receive(sock):
+                    nonlocal now
+                    packet=receive(sock)
+                    if packet[:2]==['grant',1]:
+                        now=110
+                    return packet
+                def child_send(sock,packet):
+                    nonlocal now
+                    send(sock,packet)
+                    packets.append(receive(parent))
+                    if packet[0]=='hello':
+                        send(parent,['bootstrap',1,100])
+                        send(parent,['grant',1,110])
+                    elif packet[0]=='started':
+                        now=dispatch
+                    elif packet[0]=='done':
+                        send(parent,['grant',2,now])
+                def body(admit):
+                    body_calls.append(now)
+                    return 'result'
+                cfg=dict(tick=100,interval_ns=50,max_scan_ns=10,reap_ns=10,max_gap_ns=100,
+                         parent_only_fds=(),cancelled=lambda:None,split_write=None,
+                         memory=types.SimpleNamespace(close=close_memory))
+                # Keep this test in-process while exercising the real child protocol.
+                for obj,name in ((supervisor,'_prctl'),(supervisor,'_scheduler'),(os,'dup2'),
+                                 (os,'register_at_fork'),(signal,'signal'),(signal,'set_wakeup_fd'),
+                                 (signal,'pthread_sigmask')):
+                    fixtures.enter_context(patch.object(obj,name))
+                fixtures.enter_context(patch.object(supervisor,'_flag',return_value=0))
+                fixtures.enter_context(patch.object(supervisor,'_open_fds',
+                    return_value={0,1,2,child.fileno(),root_handle,wake}))
+                fixtures.enter_context(patch.object(supervisor,'clock',side_effect=lambda:now))
+                fixtures.enter_context(patch.object(supervisor,'_send',side_effect=child_send))
+                fixtures.enter_context(patch.object(supervisor,'_receive',side_effect=child_receive))
+                result=supervisor._child(body,child,os.getppid(),root_handle,wake,cfg,deadline,None,[None])
+                self.assertEqual(packets[:2],[['hello',1,None],['started',1,admitted]])
+                if error is None:
+                    self.assertEqual((result,body_calls,packets[2:]),(0,[dispatch],[['done',2,'result']]))
+                else:
+                    self.assertEqual((result,body_calls,packets[2:]),(1,[],[['error',2,'ValueError: '+error]]))
 
     def test_late_counter_not_read_twice(self):
         ticks=iter((0,8_000_000,9_000_000))
@@ -607,45 +780,65 @@ class Boundaries(unittest.TestCase):
                 self.assertTrue(all(0<delay<=millisecond for delay in waits))
 
     def test_group_readiness_only_rebuilds_after_original_pin_is_proven_absent(self):
-        leaf=310
-        info=(120,900,True)
-        proof={'pid':leaf,'numeric_path_absent':True}
-        inode=os.stat(__file__)
-        for pinned_stat_gone in (False,True):
-            with self.subTest(pinned_stat_gone=pinned_stat_gone):
-                ledger=dict(samples=[{'sequence':1}])
-                budget=types.SimpleNamespace(previous={leaf:(11,(120,900,False))},
+        leaf, pin, pidfd = 310, 11, 22
+        info = (120,900,True)
+        inode = types.SimpleNamespace(st_dev=3,st_ino=410)
+        replacement = types.SimpleNamespace(st_dev=3,st_ino=411)
+        gone = FileNotFoundError(2,'pinned stat gone')
+        absent = FileNotFoundError(2,'numeric PID absent')
+        for case in ('pin remains','pin readable at proof','numeric path absent','replacement PID'):
+            with self.subTest(case=case):
+                pin_reads = [(info,None), (info,None) if case=='pin remains' else gone]
+                numeric_lookups = [inode]
+                if case!='pin remains':
+                    pin_reads.append((info,None) if case=='pin readable at proof' else gone)
+                if case in ('numeric path absent','replacement PID'):
+                    numeric_lookups.append(absent if case=='numeric path absent' else replacement)
+                ledger = dict(samples=[{'sequence':1}])
+                budget = types.SimpleNamespace(previous={leaf:(pin,(120,900,False))},
                     cfg=dict(product_group_recheck=False,readonly_collector_group_recheck=True),
                     terminal_group_debit=False,work_active=True,owner=100,receipt=ledger)
-                observation={}
-                measurement=types.SimpleNamespace(a=budget,scheduled_periodic=True,unclassified_pid=None,
-                    child=120,leaves={leaf},parents=set(),owed={},known={leaf:(11,info)},obs=observation,
-                    identity=lambda *_:None,check=lambda:None)
-                gone=FileNotFoundError(2,'fixture pinned stat gone')
-                effects=[(info,None),gone if pinned_stat_gone else (info,None)]
-                watcher=types.SimpleNamespace(register=lambda *_:None,
-                    poll=lambda _: [(22,supervisor.select.POLLIN)])
-                measurement.changed=lambda *args: supervisor.Measurement.changed(measurement,*args)
-                with patch.object(supervisor,'clock',return_value=100), \
-                     patch.object(supervisor.os,'fstat',return_value=inode), \
-                     patch.object(supervisor.os,'stat',return_value=inode), \
-                     patch.object(supervisor.os,'pidfd_open',return_value=22), \
-                     patch.object(supervisor.os,'close') as close, \
-                     patch.object(supervisor,'_pidfd_name'), \
-                     patch.object(supervisor,'_stat',side_effect=effects), \
-                     patch.object(supervisor.select,'poll',return_value=watcher), \
-                     patch.object(measurement,'departure',return_value=proof,create=True) as departure:
-                    if pinned_stat_gone:
+                watcher = types.SimpleNamespace(register=lambda *_:None,
+                    poll=lambda _: [(pidfd,supervisor.select.POLLIN)])
+                with supervisor.ExitStack() as stack:
+                    measurement = supervisor.Measurement(budget,120,lambda:None,stack,scheduled_periodic=True)
+                    measurement.obs = {}
+                    stack.enter_context(patch.object(supervisor,'clock',return_value=100))
+                    stack.enter_context(patch.object(os,'fstat',return_value=inode))
+                    numeric_stat = stack.enter_context(patch.object(os,'stat',side_effect=numeric_lookups))
+                    open_pidfd = stack.enter_context(patch.object(os,'pidfd_open',return_value=pidfd))
+                    close = stack.enter_context(patch.object(os,'close'))
+                    stack.enter_context(patch.object(supervisor,'_pidfd_name'))
+                    pinned_stat = stack.enter_context(patch.object(supervisor,'_stat',side_effect=pin_reads))
+                    stack.enter_context(patch.object(supervisor.select,'poll',return_value=watcher))
+                    def recheck():
+                        return measurement.terminal_worker_recheck(leaf,pin,info,1000)
+                    if case=='numeric path absent':
                         with self.assertRaises(supervisor.LeafTransition):
-                            supervisor.Measurement.terminal_worker_recheck(measurement,leaf,11,info,1000)
-                        departure.assert_called_once_with(leaf)
-                        self.assertEqual(observation['transition'],proof)
+                            recheck()
+                        proof = dict(pid=leaf,ppid=120,start_ticks=900,proc_dev=3,proc_ino=410,
+                                     pin_stat_error='FileNotFoundError',numeric_path_absent=True)
+                        self.assertEqual(measurement.obs['transition'],proof)
+                        self.assertEqual(measurement.obs['terminal_group_recheck']['proof'],proof)
+                        self.assertEqual(measurement.departed,{leaf})
                     else:
-                        self.assertIsNone(supervisor.Measurement.terminal_worker_recheck(measurement,leaf,11,info,1000))
-                        departure.assert_not_called()
-                        self.assertNotIn('transition',observation)
-                    close.assert_called_once_with(22)
-                self.assertEqual(ledger['terminal_group_recheck_debits'],1)
+                        if case=='pin remains':
+                            self.assertIsNone(recheck())
+                        else:
+                            reason = 'detected numeric PID reuse' if case=='replacement PID' else 'pinned member still live or reparented'
+                            with self.assertRaisesRegex(ValueError,reason+': '+str(leaf)):
+                                recheck()
+                        self.assertNotIn('transition',measurement.obs)
+                        self.assertEqual(measurement.obs['terminal_group_recheck']['result'],'unconfirmed')
+                        self.assertEqual(measurement.departed,set())
+                    self.assertEqual([row.args for row in pinned_stat.call_args_list],[(pin,leaf)]*len(pin_reads))
+                    self.assertEqual([(row.args,row.kwargs) for row in numeric_stat.call_args_list],
+                                     [(('/proc/'+str(leaf),),{'follow_symlinks':False})]*len(numeric_lookups))
+                    self.assertTrue(budget.terminal_group_debit)
+                    self.assertEqual(ledger['terminal_group_recheck_debits'],1)
+                    self.assertIsNone(recheck())
+                    open_pidfd.assert_called_once_with(leaf,0)
+                    close.assert_called_once_with(pidfd)
 
     def test_split_write_receipt_records_only_successfully_sent_packets(self):
         record = {'split_write_grants': []}

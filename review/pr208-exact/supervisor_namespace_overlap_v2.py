@@ -136,6 +136,26 @@ def _absent(pid, pin):
     raise ValueError('pinned member still live or reparented: '+str(pid))
 
 
+def _note_pin_cleanup_error(account, pid, err):
+    errors = account.active_scan.setdefault('pin_cleanup_errors', [])
+    if len(errors) < 8:
+        errors.append(dict(pid=pid, error=type(err).__name__, errno=getattr(err,'errno',None)))
+
+
+@contextmanager
+def _scan_fd(account, pid, fd):
+    try:
+        yield fd
+    except BaseException as primary:
+        if not hasattr(primary,'refused_ns'): primary.refused_ns=clock()
+        try: os.close(fd)
+        except BaseException as cleanup:
+            _note_pin_cleanup_error(account,pid,cleanup)
+        raise
+    else:
+        os.close(fd)
+
+
 class Measurement:
     """Pins and outstanding edges live across all rebuilds of this one scan."""
     def __init__(self, accounting, child, check, stack, *, scheduled_periodic=False):
@@ -158,22 +178,8 @@ class Measurement:
         self.parents.add(info[0])
         if info[2]: self.exited.add(pid)
 
-    def note_pin_cleanup_error(self, pid, err):
-        errors = self.a.active_scan.setdefault('pin_cleanup_errors', [])
-        if len(errors) < 8:
-            errors.append(dict(pid=pid, error=type(err).__name__, errno=getattr(err,'errno',None)))
-
-    @contextmanager
     def scan_fd(self, pid, fd):
-        try:
-            yield fd
-        except BaseException:
-            try: os.close(fd)
-            except BaseException as cleanup:
-                self.note_pin_cleanup_error(pid,cleanup)
-            raise
-        else:
-            os.close(fd)
+        return _scan_fd(self.a,pid,fd)
 
     def note_read_failure(self, pid, err):
         self.obs.setdefault('first_read_failure',dict(pid=pid,stage=self.obs['stage'],
@@ -226,7 +232,7 @@ class Measurement:
             if not hasattr(exc,'refused_ns'): exc.refused_ns=clock()
             try: os.close(fd)
             except BaseException as cleanup:
-                self.note_pin_cleanup_error(pid,cleanup)
+                _note_pin_cleanup_error(self.a,pid,cleanup)
             raise
 
     def rooted(self):
@@ -716,9 +722,9 @@ class Accounting:
         # both sides of the RSS read; an existing child (even zombie) vetoes.
         pid=self.owner
         with ExitStack() as stack:
-            fd=os.open('/proc/'+str(pid),DIR); stack.callback(os.close,fd)
-            tasks=os.open('task',DIR,dir_fd=fd); stack.callback(os.close,tasks)
-            task=os.open(str(pid),DIR,dir_fd=tasks); stack.callback(os.close,task)
+            fd=stack.enter_context(_scan_fd(self,pid,os.open('/proc/'+str(pid),DIR)))
+            tasks=stack.enter_context(_scan_fd(self,pid,os.open('task',DIR,dir_fd=fd)))
+            task=stack.enter_context(_scan_fd(self,pid,os.open(str(pid),DIR,dir_fd=tasks)))
             def empty():
                 require(os.listdir(tasks)==[str(pid)] and not _read(task,'children',65536).strip(),
                         'root-only membership or single-thread assumption failed')
@@ -941,6 +947,7 @@ TIMING = dict(interval_ns=100_000_000, max_scan_ns=150_000_000,
               max_gap_ns=500_000_000, grace_ns=250_000_000, reap_ns=500_000_000)
 WORK_BLOCK = bytes(8192)
 MAX_CHUNKS = 1_000_000
+MAX_PARENT_POLL_NS = 1_000_000
 _invoked_by = None
 
 
@@ -1362,13 +1369,15 @@ def _child(body,sock,root,root_handle,wake_write,cfg,deadline,lib,setup_stage):
         admitted=clock()
         require(admitted<=transfer_end,'late transfer to body callable')
         _send(sock,['started',1,admitted])
-        require(clock()<=transfer_end,'body callable dispatch missed transfer tick')
         def admit(label): return exchange('ask',label)
         def before_validate_helper():
             require(cfg['validate_helper_remeasurement'] is True,'helper channel not enabled for this phase')
             return exchange('validate-helper',None)
         admit.before_validate_helper=before_validate_helper
         admit.check_alive=check_alive
+        dispatch=clock()
+        require(dispatch<=transfer_end,'body callable dispatch missed transfer tick')
+        _reserve(cfg,dispatch,deadline)
         payload=body(admit)
         exchange('done',payload)
         return 0
@@ -1622,7 +1631,7 @@ def _prove_closing_exit(a,child):
         remaining=cutoff-a.check()
         require(remaining>=0,'closing observation expired')
         # Recheck cancellation and the cutoff between waits, including after preemption.
-        wait_ns=min(remaining,1_000_000)
+        wait_ns=min(remaining,MAX_PARENT_POLL_NS)
         if child.handle in select.select([child.handle],[],[],wait_ns/1e9)[0]:
             break
         require(wait_ns<remaining,'closing body not terminal within scan budget')
@@ -1640,13 +1649,15 @@ def _monitor(a,child,sock,wake):
     cfg=a.cfg; tick=cfg['tick']; transfer=tick+cfg['interval_ns']
     sequence=0; done=False; payload=None; r=a.receipt
     while True:
-        now=a.check()
+        a.check()
         waiting=child.launch_state in ('awaiting hello','restricted')
         due=tick if waiting else a.next_tick
         until=min(due,a.deadline-cfg['reap_ns'],a.last_start+cfg['max_gap_ns'])
         channels=[wake,child.handle]
         if not done: channels.append(sock)
-        ready=select.select(channels,[],[],max(0,until-now)/1e9)[0]
+        # Prepare the descriptors before sampling the remaining wait budget.
+        wait_ns=min(MAX_PARENT_POLL_NS,max(0,until-clock()))
+        ready=select.select(channels,[],[],wait_ns/1e9)[0]
         now=a.check()
         if done and now>=due and child.handle not in ready:
             # The timed select may have expired immediately before exit.
