@@ -149,14 +149,17 @@ def _note_pin_cleanup_error(account, pid, err):
 
 
 @contextmanager
-def _scan_fd(account, pid, fd):
+def _scan_fd(account, pid, fd, *, retirement=False):
     try:
         yield fd
     except BaseException as primary:
         if not hasattr(primary,'refused_ns'): primary.refused_ns=clock()
         try: os.close(fd)
         except BaseException as cleanup:
-            _note_pin_cleanup_error(account,pid,cleanup)
+            if retirement or account.active_scan is None:
+                account.receipt['cleanup'].append('secondary: '+repr(cleanup)[:512])
+            else:
+                _note_pin_cleanup_error(account,pid,cleanup)
         raise
     else:
         os.close(fd)
@@ -377,7 +380,7 @@ class Measurement:
             require(not info[2] or pages==0,'unexpected RSS on exited process')
             if info[2]:
                 try:
-                    task_names = _terminal_task_names(fd,self.check)
+                    task_names = _terminal_task_names(self.a,pid,fd,self.check)
                 except GONE as exc:
                     self.note_read_failure(pid,exc)
                     task_names = []
@@ -467,7 +470,7 @@ class Measurement:
         except OSError as error:
             audit.update(probe_error='pidfd_open',probe_errno=error.errno)
             return
-        try:
+        with self.scan_fd(pid,h):
             self.check()
             if clock()>=close:
                 return
@@ -509,8 +512,6 @@ class Measurement:
             except GONE as gone:
                 _require_clean_read(gone)
                 original_absence('same_group_ready_and_pinned_stat_gone')
-        finally:
-            os.close(h)
 
     def launch_endpoint(self, custody, root_identity, endpoints):
         # Only the synchronous publisher and its as-yet unadmitted child can
@@ -1038,10 +1039,9 @@ def _actor(fd,pid,cfg,terminal=False,*,retirement=False):
     return fields
 
 
-def _terminal_task_names(fd,check):
+def _terminal_task_names(account,pid,fd,check,*,retirement=False):
     check()
-    tasks=os.open('task',DIR,dir_fd=fd)
-    try:
+    with _scan_fd(account,pid,os.open('task',DIR,dir_fd=fd),retirement=retirement) as tasks:
         names=[]
         with os.scandir(tasks) as entries:
             for entry in entries:
@@ -1052,7 +1052,6 @@ def _terminal_task_names(fd,check):
                 names.append(name)
         check()
         return names
-    finally: os.close(tasks)
 
 
 
@@ -1091,10 +1090,6 @@ def _diagnose_terminal_workers(fd, leader, expected_ppid, names, sample_cutoff):
         except (OSError,ValueError,TypeError,KeyError,IndexError):
             row['reason'] = 'unreadable_or_unstable'
     return observations
-
-def _single_terminal_leader(fd,pid,check):
-    require(_terminal_task_names(fd,check)==[str(pid)],'exited leader with possible living worker threads')
-
 
 def _root_view(a, *, established=True, before=None):
     cfg=a.cfg
@@ -1246,7 +1241,9 @@ class DirectPin:
         # already pinned group; its future-child namespace cannot authorize any grant.
         _actor(self.proc,pid,a.cfg,terminal=terminal is not None,retirement=retirement)
         if info[2] and not (retirement and terminal is None):
-            _single_terminal_leader(self.proc,pid,before if before is not None else a.check)
+            names=_terminal_task_names(a,pid,self.proc,before if before is not None else a.check,
+                                       retirement=retirement)
+            require(names==[str(pid)],'exited leader with possible living worker threads')
             require(terminal is not None, 'exited leader without terminal group wait')
         if before: before()
         require(_stat(self.proc,pid)[0][:2]==(a.owner,self.birth),'direct parent or birth changed')
@@ -1366,6 +1363,7 @@ def _child(body,sock,root,root_handle,wake_write,cfg,deadline,lib,setup_stage):
                 if kind=='ask' and value in ('capture','install') and policy is not None:
                     _accept_split_grant(sock,seq,now,policy)
                     sample_start,_=packet[2]
+                    check_alive()
                     _grant_reserve(cfg,clock(),sample_start,deadline)
         except BaseException as exc:
             if failure is None: failure=exc
@@ -1395,6 +1393,7 @@ def _child(body,sock,root,root_handle,wake_write,cfg,deadline,lib,setup_stage):
             return exchange('validate-helper',None)
         admit.before_validate_helper=before_validate_helper
         admit.check_alive=check_alive
+        check_alive()
         dispatch=clock()
         require(dispatch<=transfer_end,'body callable dispatch missed transfer tick')
         _reserve(cfg,dispatch,deadline)

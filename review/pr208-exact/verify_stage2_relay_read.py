@@ -44,6 +44,11 @@ def verify(root,broker,*,run_id,worker_unit):
         need(all(type(stamp) is int for stamp in (started,boot,entry,returned,deadline))
              and 0 < started <= boot <= entry < returned < deadline <= started+READER_CUTOFF_NS
              and deadline-boot==READER_WALL_NS, 'invalid observation interval')
+        record_entry=d['record'].get('entry_ns')
+        record_deadline=d['record'].get('deadline_ns')
+        need(type(record_entry) is int and record_entry==entry
+             and type(record_deadline) is int and record_deadline==deadline,
+             'supervisor clocks differ from publisher')
         inputs=o.get('inputs')
         need(isinstance(inputs,dict) and inputs.keys()==SOURCE_KEYS
              and all(isinstance(value,str) and HEX.fullmatch(value) for value in inputs.values()),

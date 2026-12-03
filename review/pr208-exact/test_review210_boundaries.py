@@ -404,6 +404,92 @@ class Boundaries(unittest.TestCase):
                                  [dict(pid=2 if case=='parent edge' else 1,error='OSError',errno=9)
                                   for _ in secondary])
 
+    def test_terminal_task_directory_cleanup_preserves_census_and_pin_proof(self):
+        real_open, real_close = os.open, os.close
+        for route in ('census','pin proof','retirement'):
+            for fault in ('both','close only','success'):
+                with self.subTest(route=route,fault=fault), tempfile.TemporaryDirectory() as directory:
+                    account = supervisor.Accounting(10,1000,8192,dict(interval_ns=100,pid_ns=(3,4)))
+                    pid = account.owner+1
+                    info = (account.owner,91,True)
+                    (Path(directory)/'task'/str(pid)).mkdir(parents=True)
+                    now = [47]
+                    held = set()
+                    closed = []
+                    refused = ValueError('terminal task walk cancelled')
+                    close_error = OSError(5,'task directory close')
+
+                    def check():
+                        if held and fault=='both':
+                            raise refused
+                    def open_tasks(path,flags,*,dir_fd=None):
+                        self.assertEqual(path,'task')
+                        fd = real_open(path,flags,dir_fd=dir_fd)
+                        held.add(fd)
+                        return fd
+                    def close_tasks(fd):
+                        held.remove(fd)
+                        real_close(fd)
+                        closed.append(fd)
+                        now[0] += 1
+                        if fault!='success': raise close_error
+
+                    obs = dict(stage='member RSS',members=[],partial_rss_bytes=0)
+                    if route!='pin proof':
+                        account.active_scan = dict(attempts=[obs])
+                    if route=='retirement':
+                        prior = account.latch(ValueError('publisher already refused')).receipt
+                    with supervisor.ExitStack() as stack:
+                        procfd = real_open(directory,supervisor.DIR)
+                        stack.callback(real_close,procfd)
+                        handle = os.dup(procfd)
+                        stack.callback(real_close,handle)
+                        stack.enter_context(patch.object(supervisor,'_stat',return_value=(info,0)))
+                        stack.enter_context(patch.object(supervisor,'clock',side_effect=lambda:now[0]))
+                        stack.enter_context(patch.object(os,'open',side_effect=open_tasks))
+                        stack.enter_context(patch.object(os,'close',side_effect=close_tasks))
+                        if route=='census':
+                            account.previous[pid] = procfd,info
+                            scan = supervisor.Measurement(account,pid,check,stack)
+                            scan.obs = obs
+                            def run(): return scan.read_rows({pid:info})
+                        else:
+                            pin = supervisor.DirectPin(pid,procfd,handle)
+                            stack.enter_context(patch.object(os,'stat',return_value=os.fstat(procfd)))
+                            stack.enter_context(patch.object(supervisor,'_actor'))
+                            stack.enter_context(patch.object(supervisor,'_pidfd_name'))
+                            status = types.SimpleNamespace(si_pid=pid,si_code=os.CLD_EXITED)
+                            stack.enter_context(patch.object(os,'waitid',return_value=status))
+                            prove = pin.retirement_proof if route=='retirement' else pin.proof
+                            def run(): return prove(account,check)
+                        if fault=='success':
+                            result = run()
+                            if route=='census':
+                                self.assertEqual([row['pid'] for row in obs['members']],[pid])
+                            else:
+                                self.assertTrue(result['terminal'])
+                            self.assertEqual(account.receipt['cleanup'],[])
+                        else:
+                            with self.assertRaises((ValueError,OSError)) as stopped:
+                                run()
+                            primary = refused if fault=='both' else close_error
+                            self.assertIs(stopped.exception,primary)
+                            if route=='retirement':
+                                self.assertEqual(prior['failure'],'ValueError: publisher already refused')
+                                self.assertNotIn('pin_cleanup_errors',prior['incomplete_scan'])
+                            else:
+                                receipt = account.latch(primary).receipt
+                                self.assertEqual(receipt['failure'],type(primary).__name__+': '+str(primary))
+                                self.assertEqual(receipt['failure_errno'],getattr(primary,'errno',None))
+                                self.assertEqual(receipt['failure_ns'],47 if fault=='both' else 48)
+                            if route=='census':
+                                self.assertEqual(receipt['incomplete_scan'].get('pin_cleanup_errors',[]),
+                                                 [dict(pid=pid,error='OSError',errno=5)] if fault=='both' else [])
+                            secondary = ['secondary: '+repr(close_error)] if route!='census' and fault=='both' else []
+                            self.assertEqual(account.receipt['cleanup'],secondary)
+                    self.assertEqual(held,set())
+                    self.assertEqual(len(closed),1)
+
     def test_fresh_proc_close_failure_preserves_identity_refusal(self):
         pid, pinned, fresh = 37, 51, 52
         account = supervisor.Accounting(10,1000,8192,dict(interval_ns=100))
@@ -608,9 +694,12 @@ class Boundaries(unittest.TestCase):
         due=90*ms
         wake,sock,pidfd=11,12,13
         class SampleDue(Exception): pass
-        for resumed,ready,expected in ((due-ms//2,False,[ms//2]),(due+ms,False,[0]),
-                                       (due-3*ms,True,[ms]),(due-3*ms,False,[ms]*3)):
-            with self.subTest(resumed=resumed,ready=ready):
+        # The two half-millisecond waits differ only in the start of the cleanup reserve.
+        cases=(('sample',due-ms//2,[ms//2]),('sample',due+ms,[0]),('sample',due-3*ms,[ms]*3),
+               ('cancel',due-3*ms,[ms]),('cleanup cutoff',due-ms//2,[ms//2]))
+        for outcome,resumed,expected in cases:
+            with self.subTest(resumed=resumed,outcome=outcome):
+                ready=outcome=='cancel'
                 now=10*ms
                 waits=[]
                 class Child:
@@ -629,20 +718,31 @@ class Boundaries(unittest.TestCase):
                     self.assertLessEqual(len(waits),len(expected))
                     now+=min(delay,ms//4) if ready else delay
                     return ([wake] if ready else [],[],[])
-                account=types.SimpleNamespace(cfg=dict(tick=0,interval_ns=ms,reap_ns=10*ms,
-                    max_gap_ns=120*ms),receipt={},next_tick=due,last_start=0,deadline=due+10*ms,
-                    check=lambda:now,sample=unittest.mock.Mock(side_effect=SampleDue))
-                with patch.object(supervisor,'clock',side_effect=lambda:now), \
+                cutoff=due if outcome=='cleanup cutoff' else due+2*ms
+                cfg=dict(tick=0,interval_ns=ms,reap_ns=10*ms,max_gap_ns=120*ms,cancelled=lambda:None)
+                account=supervisor.Accounting(0,cutoff+cfg['reap_ns'],8192,cfg)
+                account.work_active=True
+                account.next_tick=due
+                with patch.object(account,'sample',side_effect=SampleDue) as sample, \
+                     patch.object(supervisor,'clock',side_effect=lambda:now), \
                      patch.object(supervisor.select,'select',side_effect=poll), \
                      patch.object(supervisor.os,'read',return_value=b'x'):
                     if ready:
                         with self.assertRaisesRegex(ValueError,'body cancellation signal'):
                             supervisor._monitor(account,Child(),sock,wake)
-                        account.sample.assert_not_called()
+                        sample.assert_not_called()
+                    elif outcome=='cleanup cutoff':
+                        with self.assertRaisesRegex(ValueError,'phase deadline cleanup reserve reached'):
+                            supervisor._monitor(account,Child(),sock,wake)
+                        self.assertEqual(now,cutoff)
+                        sample.assert_not_called()
+                        self.assertEqual(account.receipt['samples'],[])
                     else:
                         with self.assertRaises(SampleDue): supervisor._monitor(account,Child(),sock,wake)
                         self.assertEqual(now,max(due,resumed))
-                        account.sample.assert_called_once()
+                        self.assertLess(now,cutoff)
+                        sample.assert_called_once_with('periodic',Child.pid,
+                            _periodic_capability=supervisor._PERIODIC_REMEASUREMENT_CAPABILITY)
                 self.assertEqual(waits,expected)
 
     def test_busy_dispatch_uses_child_timestamp_across_late_send_return(self):
@@ -801,6 +901,79 @@ class Boundaries(unittest.TestCase):
                     expected_labels=[] if target=='capture' else ['capture']
                     self.assertEqual((result,returned,packets[-1]),
                                      (1,expected_labels,['error',target_sequence+1,'ValueError: '+error]))
+
+    def check_child_handoff_cancellation(self,target,mode):
+        send,receive=supervisor._send,supervisor._receive
+        kind,sequence={'started':('started',1),'capture':('split-accepted',2),'install':('split-accepted',3)}[target]
+        with self.child_protocol() as protocol:
+            fixtures,child,parent,root_handle,wake=protocol
+            now=80
+            delay_probe=False
+            handlers,packets,work={},{},[]
+            def cancellation_probe():
+                nonlocal now,delay_probe
+                if delay_probe:
+                    delay_probe=False
+                    now=140
+                return None
+            def child_receive(sock):
+                nonlocal now
+                packet=receive(sock)
+                if packet[:2]==['grant',1]:
+                    now=110
+                return packet
+            def child_send(sock,packet):
+                nonlocal now,delay_probe
+                send(sock,packet)
+                op,n,value=receive(parent)
+                packets.setdefault((op,n),[]).append(value)
+                if op=='hello':
+                    send(parent,['bootstrap',1,100])
+                    send(parent,['grant',1,110])
+                elif op=='ask':
+                    send(parent,['grant',n,[now,now]])
+                elif op=='done':
+                    send(parent,['grant',n,now])
+                if (op,n)==(kind,sequence):
+                    now=140 if mode=='cancel at reserve limit' else 130
+                    if mode in ('cancel','cancel at reserve limit'):
+                        handlers[signal.SIGTERM](signal.SIGTERM,None)
+                    elif mode=='slow probe':
+                        delay_probe=True
+            def body(admit):
+                work.append('body')
+                for label in ('capture','install'):
+                    admit(label)
+                    work.append(label)
+                return 'result'
+            cfg=dict(tick=100,interval_ns=50,max_scan_ns=10,reap_ns=10,max_gap_ns=100,
+                     parent_only_fds=(),cancelled=cancellation_probe,memory=types.SimpleNamespace(close=lambda:None),
+                     split_write={'cutoff_ns':150})
+            fixtures.enter_context(patch.object(signal,'signal',side_effect=handlers.__setitem__))
+            fixtures.enter_context(patch.object(supervisor,'clock',side_effect=lambda:now))
+            fixtures.enter_context(patch.object(supervisor,'_send',side_effect=child_send))
+            fixtures.enter_context(patch.object(supervisor,'_receive',side_effect=child_receive))
+            result=supervisor._child(body,child,os.getppid(),root_handle,wake,cfg,210,None,[None])
+            self.assertEqual(packets[(kind,sequence)],[110])
+            if mode=='healthy':
+                self.assertEqual((result,work,packets[('done',4)]),(0,['body','capture','install'],['result']))
+                return
+            expected_work={'started':[],'capture':['body'],'install':['body','capture']}[target]
+            self.assertEqual((result,work),(1,expected_work))
+            reason=('dispatch lacks next-scan and shared cleanup reserve' if mode=='slow probe' else 'body cancellation')
+            self.assertEqual(packets[('error',sequence+1)],['ValueError: '+reason])
+            self.assertNotIn(('done',4),packets)
+
+    def test_started_cancellation_precedes_body_dispatch(self):
+        for mode in ('cancel','cancel at reserve limit','slow probe','healthy'):
+            with self.subTest(mode=mode):
+                self.check_child_handoff_cancellation('started',mode)
+
+    def test_split_ack_cancellation_precedes_writer_return(self):
+        for label in ('capture','install'):
+            for mode in ('cancel','cancel at reserve limit','slow probe','healthy'):
+                with self.subTest(label=label,mode=mode):
+                    self.check_child_handoff_cancellation(label,mode)
 
     def test_late_counter_not_read_twice(self):
         ticks=iter((0,8_000_000,9_000_000))
@@ -1026,6 +1199,69 @@ class Boundaries(unittest.TestCase):
                         self.assertEqual(len(waits),1)
                         witness.assert_not_called()
                 self.assertTrue(all(0<delay<=millisecond for delay in waits))
+
+    def test_group_pidfd_close_preserves_post_poll_cancellation_receipt(self):
+        pin,pidfd=11,22
+        inode=types.SimpleNamespace(st_dev=3,st_ino=410)
+        for cancelled,close_fails in ((True,True),(True,False),(False,True),(False,False)):
+            with self.subTest(cancelled=cancelled,close_fails=close_fails):
+                now=100
+                cancellation=None
+                close_error=OSError(5,'group pidfd close failed')
+                def poll(timeout):
+                    nonlocal now,cancellation
+                    self.assertEqual(timeout,0)
+                    now=110
+                    cancellation='during group poll' if cancelled else None
+                    return [(pidfd,supervisor.select.POLLIN)]
+                def close(fd):
+                    nonlocal now
+                    now=120
+                    if close_fails:
+                        raise close_error
+                cfg=dict(interval_ns=10,max_gap_ns=1000,reap_ns=10,cancelled=lambda:cancellation,
+                         product_group_recheck=False,readonly_collector_group_recheck=True)
+                account=supervisor.Accounting(90,1000,8192,cfg)
+                child,leaf=account.owner+1,account.owner+2
+                info=(child,900,True)
+                account.previous={leaf:(pin,(child,900,False))}
+                account.receipt['samples'].append({'sequence':1})
+                account.work_active=True
+                observation={'stage':'member RSS','pid':leaf}
+                account.active_scan={'attempts':[observation]}
+                with supervisor.ExitStack() as fixtures:
+                    measurement=supervisor.Measurement(account,child,account.check,fixtures,scheduled_periodic=True)
+                    measurement.obs=observation
+                    fixtures.enter_context(patch.object(supervisor,'clock',side_effect=lambda:now))
+                    fixtures.enter_context(patch.object(os,'fstat',return_value=inode))
+                    fixtures.enter_context(patch.object(os,'stat',return_value=inode))
+                    fixtures.enter_context(patch.object(os,'pidfd_open',return_value=pidfd))
+                    close_fd=fixtures.enter_context(patch.object(os,'close',side_effect=close))
+                    fixtures.enter_context(patch.object(supervisor,'_pidfd_name'))
+                    fixtures.enter_context(patch.object(supervisor,'_stat',return_value=(info,None)))
+                    watcher=fixtures.enter_context(patch.object(supervisor.select,'poll')).return_value
+                    watcher.poll.side_effect=poll
+                    if cancelled or close_fails:
+                        with self.assertRaises((OSError,ValueError)) as caught:
+                            measurement.terminal_worker_recheck(leaf,pin,info,1000)
+                        receipt=account.latch(caught.exception).receipt
+                        if cancelled:
+                            expected='ValueError: parent cancellation: during group poll'
+                            self.assertEqual((receipt['failure'],receipt['failure_ns'],receipt['failure_errno']),
+                                             (expected,110,None))
+                        else:
+                            self.assertIs(caught.exception,close_error)
+                            self.assertEqual((receipt['failure_ns'],receipt['failure_errno']),(120,5))
+                        secondary=[dict(pid=leaf,error='OSError',errno=5)] if cancelled and close_fails else []
+                        self.assertEqual(receipt['incomplete_scan'].get('pin_cleanup_errors',[]),secondary)
+                        self.assertFalse(receipt['automatic_retry'])
+                    else:
+                        self.assertIsNone(measurement.terminal_worker_recheck(leaf,pin,info,1000))
+                        self.assertIsNone(account.receipt['failure'])
+                    audit=observation['terminal_group_recheck']
+                    self.assertEqual((audit.get('group_exit_observed',False),audit['result']),(not cancelled,'unconfirmed'))
+                    watcher.poll.assert_called_once_with(0)
+                    close_fd.assert_called_once_with(pidfd)
 
     def test_group_readiness_only_rebuilds_after_original_pin_is_proven_absent(self):
         leaf, pin, pidfd = 310, 11, 22
@@ -1306,8 +1542,9 @@ class LedgerProof(unittest.TestCase):
                 refs=[store(cap/('NATIVE_%03d.json'%j),d1) for j in (1,2)]
                 snap=store(cap/'QUALIFIED_SNAPSHOT.json',dict(evidence_sha256=verifier.m.digest({'test':1}),
                     pagination_complete=True,native_transports=refs,raw_transport_sha256=[verifier.sha(raw_a)]*2))
-                full=store(root/(role+'-full.json'),dict(role=role,tx=run,boot=boot,entry=boot+1,deadline=boot+pair.WALL,
-                    snapshot=snap,record=dict(custody_confirmation=dict(no_debt=True))))
+                entry,deadline=boot+1,boot+pair.WALL
+                full=store(root/(role+'-full.json'),dict(role=role,tx=run,boot=boot,entry=entry,deadline=deadline,
+                    snapshot=snap,record=dict(entry_ns=entry,deadline_ns=deadline,custody_confirmation=dict(no_debt=True))))
                 store(root/(role+'-observation.json'),dict(role=role,tx=run,worker_unit=unit,lock=[3,4],inputs=inputs,
                     started=started,returned=started+5,sha256=full['sha256'],exit=0,waited=True,lease_held=True))
                 row=dict(argv_sha256=verifier.m.digest([endpoint,'--method','GET']),response_sha256=verifier.m.digest(json.loads(raw_a)),
@@ -1377,7 +1614,9 @@ class LedgerProof(unittest.TestCase):
                 start=observation['started']
                 cutoff=start+122_000_000_000
                 def replay(changed_report,changed_observation):
-                    ref=store(report_path,dict(report,**changed_report))
+                    updated=dict(report,**changed_report)
+                    updated['record']=dict(report['record'],entry_ns=updated['entry'],deadline_ns=updated['deadline'])
+                    ref=store(report_path,updated)
                     store(observation_path,dict(observation,sha256=ref['sha256'],**changed_observation))
                     return check(broker)
                 for boot in (start,cutoff-pair.WALL):
@@ -1405,6 +1644,31 @@ class LedgerProof(unittest.TestCase):
                     with self.subTest(role=role,reason=reason), self.assertRaisesRegex(ValueError,'observation interval'):
                         replay(inner,outer)
                 replay({},{})
+
+    def test_supervisor_clocks_match_publisher_in_each_phase(self):
+        with self.paired_ledger() as (root,broker,store,check,_):
+            for role in ('before','after'):
+                report_path=root/(role+'-full.json')
+                observation_path=root/(role+'-observation.json')
+                report=json.loads(report_path.read_bytes())
+                observation=json.loads(observation_path.read_bytes())
+                def replay(record):
+                    ref=store(report_path,dict(report,record=record))
+                    store(observation_path,dict(observation,sha256=ref['sha256']))
+                    return check(broker)
+                original=report['record']
+                for field in ('entry_ns','deadline_ns'):
+                    value=original[field]
+                    for case,replacement in (('missing',{}),('mismatch',{field:value+1}),
+                            ('equal float',{field:float(value)}),('boolean',{field:True})):
+                        with self.subTest(role=role,field=field,case=case):
+                            changed=original.copy()
+                            del changed[field]
+                            changed.update(replacement)
+                            with self.assertRaisesRegex(ValueError,'supervisor clocks differ'):
+                                replay(changed)
+                self.assertEqual(replay(original)[0],[2,2])
+
 class SecondPhaseWait(unittest.TestCase):
     def test_phase_accepts_populated_eof_only_before_deadline(self):
         args=['/repos/drhudsonandrade/OmniGenis/pulls/208','--method','GET']
