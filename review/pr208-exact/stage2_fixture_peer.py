@@ -45,9 +45,15 @@ def accept_one(listener,unit,cut,*,alive=None):
             break
         except socket.timeout:
             if alive is None: raise
+    pin=None
     try:
+        require(time.monotonic()<cut,'relay accept deadline')
         pin=check_peer(s,unit)
+        require(time.monotonic()<cut,'relay accept deadline after peer validation')
     except BaseException:
-        s.close()
+        try:
+            if pin is not None: os.close(pin)
+        finally:
+            s.close()
         raise
     return s,pin

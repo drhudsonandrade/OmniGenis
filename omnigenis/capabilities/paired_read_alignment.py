@@ -1489,7 +1489,10 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                 "group_exit_verified": group_exit_verified if trace is None else None,
                 "unreaped_leader_pid": proc.pid if proc is not None and not reaped else None,
             }
-        preserved_error = active_error if active_error is not None else finalization_error
+        first_cancellation = (active_error if isinstance(active_error, (KeyboardInterrupt, SystemExit))
+                              else cleanup_cancellation)
+        preserved_error = (first_cancellation if first_cancellation is not None else
+                           active_error if active_error is not None else finalization_error)
         if preserved_error is not None:
             try:
                 notes = getattr(preserved_error, "__notes__", [])
@@ -1501,10 +1504,9 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                 pass
         try:
             _private_json(stdout_path.with_name(stdout_path.name + ".receipt.json"), receipt)
-        except (KeyboardInterrupt, SystemExit):
-            raise
         except BaseException as storage_error:
-            if preserved_error is None:
+            if preserved_error is None or (
+                    isinstance(storage_error, (KeyboardInterrupt, SystemExit)) and first_cancellation is None):
                 raise
             try:
                 notes = getattr(preserved_error, "__notes__", [])

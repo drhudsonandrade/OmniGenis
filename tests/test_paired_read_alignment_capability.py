@@ -22,6 +22,7 @@ from pathlib import Path
 import select
 import signal
 import struct
+import subprocess
 from types import SimpleNamespace
 import sys
 import tempfile
@@ -403,13 +404,15 @@ def _fixture_retire_adopted(end):
         time.sleep(.005)
     raise AssertionError('fixture descendants did not retire')
 
-def _fixture_watch(action, budget, w, cancel_r):
+def _fixture_watch(action, budget, w, cancel_r, actor_mask):
     _fixture_adopt_orphans()
     actor=os.fork()
     if actor==0:
         os.close(w)
         os.close(cancel_r)
-        try: action()
+        try:
+            signal.pthread_sigmask(signal.SIG_SETMASK, actor_mask)
+            action()
         except BaseException as e:
             print(f'fixture actor failure: {type(e).__name__}: {e}',file=sys.stderr,flush=True)
             os._exit(1)
@@ -435,20 +438,31 @@ def _run_fixture_watchdog(action, *, budget=24):
     except BaseException:
         os.close(r); os.close(w)
         raise
+    # A terminal SIGINT is sent to the whole foreground process group.
+    # Block it before fork so the watchdog can clean up after wrapper EOF.
+    try:
+        previous_mask=signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+    except BaseException:
+        for fd in (r,w,cancel_r,cancel_w): os.close(fd)
+        raise
     try:
         pid=os.fork()
     except BaseException:
         for fd in (r,w,cancel_r,cancel_w): os.close(fd)
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
         raise
     if pid==0:
         os.close(r); os.close(cancel_w)
-        try: _fixture_watch(action,budget,w,cancel_r)
+        try: _fixture_watch(action,budget,w,cancel_r,previous_mask)
         except BaseException as e:
             print(f'fixture watchdog refusal: {type(e).__name__}: {e}',file=sys.stderr,flush=True)
             os._exit(1)
     os.close(w); os.close(cancel_r)
     reaped=False
     try:
+        # A pending SIGINT can be delivered here; this is already inside
+        # the cancellation path that closes the pipe and waits for cleanup.
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
         end=time.monotonic()+budget+5
         if not select.select([r],[],[],budget+4)[0]:
             raise AssertionError('fixture watchdog not responding')
@@ -475,7 +489,58 @@ def _run_fixture_watchdog(action, *, budget=24):
         if cancel_w is not None: os.close(cancel_w)
 
 
+def _fixture_terminal_sigint_probe():
+    r,w=os.pipe2(os.O_CLOEXEC)
+    child=[]
+    def stall():
+        if os.fork()==0:
+            os.setsid()
+            payload=str(os.getpid()).encode()
+            os.write(w,payload)
+            os.write(1,payload+b"\n")
+            time.sleep(10)
+            os._exit(0)
+        time.sleep(10)
+    try:
+        _run_fixture_watchdog(stall,budget=8)
+    except KeyboardInterrupt:
+        child.append(int(os.read(r,64)))
+        try: fd=os.pidfd_open(child[0])
+        except ProcessLookupError: pass
+        else:
+            os.close(fd)
+            raise RuntimeError("detached fixture left running")
+        try: os.waitpid(-1,os.WNOHANG)
+        except ChildProcessError: return
+        raise RuntimeError("watchdog was not reaped")
+    finally:
+        os.close(r); os.close(w)
+    raise RuntimeError("foreground interrupt was not propagated")
+
+
 class FixtureWatchdogContractTests(unittest.TestCase):
+    def test_terminal_sigint_retires_adopted_detached_child(self):
+        code=("import runpy,sys; "
+              "runpy.run_path(sys.argv[1])['_fixture_terminal_sigint_probe']()")
+        self.assertTrue(hasattr(os,"pidfd_open"))
+        with subprocess.Popen([sys.executable,*("-O",)*sys.flags.optimize,"-B","-c",code,__file__],
+                              start_new_session=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE) as run:
+            child_pin=None
+            try:
+                self.assertTrue(select.select([run.stdout],[],[],4)[0],"detached fixture not ready")
+                line=run.stdout.readline()
+                child_pin=os.pidfd_open(int(line))
+                os.killpg(run.pid,signal.SIGINT)
+                _,err=run.communicate(timeout=7)
+                self.assertEqual(run.returncode,0,err.decode(errors="replace"))
+            finally:
+                if run.poll() is None:
+                    os.killpg(run.pid,signal.SIGKILL)
+                if child_pin is not None:
+                    try: signal.pidfd_send_signal(child_pin,signal.SIGKILL)
+                    except ProcessLookupError: pass
+                    finally: os.close(child_pin)
+
     def test_fixture_watchdog_reaps_on_wrapper_cancellation(self):
         r,w=os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
         parent=os.getpid()
@@ -619,6 +684,21 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
             runtime_guard=guard, execution_role="SCIENTIFIC_EXECUTOR",
             cpu=min(os.sched_getaffinity(0)))
         return value, work
+
+    def test_receipt_storage_preserves_an_earlier_cancellation(self):
+        for early in (True,False):
+            with self.subTest(early=early), tempfile.TemporaryDirectory() as d:
+                w=Path(d).resolve()
+                original=SystemExit(7) if early else self.api._Failure("deadline_exceeded")
+                storage=KeyboardInterrupt()
+                with patch.object(self.api.subprocess,"Popen",side_effect=original), \
+                     patch.object(self.api,"_private_json",side_effect=storage):
+                    with self.assertRaises(SystemExit if early else KeyboardInterrupt) as caught:
+                        self.api._run_native([sys.executable,"-B","-c","pass"],cwd=w,deadline=time.monotonic()+5,
+                            limits=self.small_limits(),stdout_path=w/"out",stderr_path=w/"err")
+                self.assertIs(caught.exception,original if early else storage)
+                if early:
+                    self.assertIn("_run_native.receipt: KeyboardInterrupt",original.__notes__)
 
     def test_trace_close_cancellation_wins_over_ordinary_pipe_failure(self):
         class Guard:

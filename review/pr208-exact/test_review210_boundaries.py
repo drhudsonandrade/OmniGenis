@@ -141,6 +141,29 @@ class SecondPhaseWait(unittest.TestCase):
         def retired():raise ValueError('worker retired')
         with self.assertRaisesRegex(ValueError,'worker retired'):
             peer.accept_one(listener,'omnigenis-ns-offline-1-2.service',time.monotonic()+1,alive=retired)
+    def test_cutoff_during_accept_or_identity_validation_closes_owned_handles(self):
+        unit='omnigenis-ns-offline-1-2.service'
+        for terminal_times,expected_validate,expired in (
+            ((0.0,1.0),False,True),
+            ((0.0,.5,1.0),True,True),
+            ((0.0,.25,.5),True,False),
+        ):
+            with self.subTest(times=terminal_times):
+                closed=[]
+                stream=types.SimpleNamespace(close=lambda:closed.append('stream'))
+                listener=types.SimpleNamespace(settimeout=lambda _:None,accept=lambda:(stream,None))
+                with patch.object(peer.time,'monotonic',side_effect=terminal_times), \
+                     patch.object(peer,'check_peer',return_value=21) as check, \
+                     patch.object(peer.os,'close',side_effect=lambda fd:closed.append(fd)):
+                    if expired:
+                        with self.assertRaisesRegex(ValueError,'relay accept deadline'):
+                            peer.accept_one(listener,unit,1.0)
+                        self.assertEqual(closed,[21,'stream'] if expected_validate else ['stream'])
+                    else:
+                        self.assertEqual(peer.accept_one(listener,unit,1.0),(stream,21))
+                        self.assertEqual(closed,[])
+                    self.assertEqual(check.call_count,int(expected_validate))
+
     def test_unavailable_peer_wait_is_bounded(self):
         slices=[]; checks=[]
         listener=types.SimpleNamespace(settimeout=slices.append)
