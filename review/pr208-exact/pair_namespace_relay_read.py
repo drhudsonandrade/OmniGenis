@@ -214,10 +214,29 @@ def publisher_pipe(stream,name):
     else:
         stream.close()
 
-def capture_publisher(p, *, timeout=122, reap_timeout=1, deadline_ns=None):
+@contextmanager
+def defer_launch_sigint():
+    # The observer is single-threaded. Keep SIGINT pending until the reader's
+    # pipes and bounded retirement handler are owned. The reader installs its
+    # own cancellation handlers before unblocking SIGINT.
+    previous=signal.pthread_sigmask(signal.SIG_BLOCK,{signal.SIGINT})
+    deferred=True
+    def restore():
+        nonlocal deferred
+        if deferred:
+            deferred=False
+            signal.pthread_sigmask(signal.SIG_SETMASK,previous)
+    try:
+        yield restore
+    finally:
+        restore()
+
+def capture_publisher(p, *, timeout=122, reap_timeout=1, deadline_ns=None, restore_signals=None):
     # Popen.__exit__ could wait past both deadlines. Retire explicitly on timeout.
     with publisher_pipe(p.stderr,'stderr'), publisher_pipe(p.stdout,'stdout'):
         try:
+            if restore_signals is not None:
+                restore_signals()
             if deadline_ns is not None:
                 timeout=min(timeout,(deadline_ns-time.monotonic_ns())/1e9)
                 if timeout<=0: raise subprocess.TimeoutExpired('publisher',0)
@@ -226,6 +245,9 @@ def capture_publisher(p, *, timeout=122, reap_timeout=1, deadline_ns=None):
                 raise subprocess.TimeoutExpired('publisher',timeout)
             return output
         except BaseException as primary:
+            if isinstance(primary,KeyboardInterrupt) and p.returncode is not None:
+                # communicate() may already have waited before SIGINT arrived.
+                raise
             cleanup=[]
             try: p.kill()
             except ProcessLookupError: pass
@@ -301,16 +323,17 @@ def pair(unit,root,approved,host_namespace,host_pid,run_id):
                 cutoff=started+READER_CUTOFF_NS
                 cmd=['/usr/bin/python3','-I','-B',str(Path(__file__).resolve()),'reader',unit,str(root),
                      role,tx,str(lease.fd),str(lease.owner),str(ids[0]),str(ids[1]),cgroup]
-                p=subprocess.Popen(cmd,env=ENV,pass_fds=(lease.fd,),stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.PIPE,stderr=subprocess.PIPE)
-                try:
-                    raw,err=capture_publisher(p,deadline_ns=cutoff)
-                    returned=time.monotonic_ns()
-                    if returned>=cutoff:
-                        raise TimeoutError('publisher observation reached cutoff after capture')
-                except TimeoutError as exc:
-                    refuse_caused(refusal_path,'publisher timed out; no next phase',
-                                  dict(refusal=str(exc),admission=False),exc)
+                with defer_launch_sigint() as restore_signals:
+                    p=subprocess.Popen(cmd,env=ENV,pass_fds=(lease.fd,),stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+                    try:
+                        raw,err=capture_publisher(p,deadline_ns=cutoff,restore_signals=restore_signals)
+                        returned=time.monotonic_ns()
+                        if returned>=cutoff:
+                            raise TimeoutError('publisher observation reached cutoff after capture')
+                    except TimeoutError as exc:
+                        refuse_caused(refusal_path,'publisher timed out; no next phase',
+                                      dict(refusal=str(exc),admission=False),exc)
                 pid=p.pid
                 code=p.returncode
                 observer_echild=no_children()

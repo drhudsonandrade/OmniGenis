@@ -1047,6 +1047,26 @@ class _RuntimeTrace:
             else:
                 return
 
+    def _retiring_event_child(self, tid, time_left, on_cancel):
+        # The wait consumed the event. Read the same stopped tracee's message
+        # before another wait or signal can invalidate it.
+        for _ in range(2):
+            _require(time_left(), "native_execution_failed")
+            child = self.ctypes.c_ulong()
+            try:
+                self._ptrace(0x4201, tid, 0, self.ctypes.byref(child))
+            except (KeyboardInterrupt, SystemExit) as error:
+                if on_cancel is None:
+                    raise
+                on_cancel(error)
+            except _Failure:
+                # SIGKILL can invalidate the message. Group waits also discover children.
+                break
+            else:
+                _require(child.value > 0, "native_execution_failed")
+                return child.value
+        return None
+
     def _cleanup_status(self, tid, status, usage, time_left, on_cancel):
         if tid not in self.owned_tids:
             self.owned_tids.add(tid)
@@ -1060,22 +1080,14 @@ class _RuntimeTrace:
         _require(os.WIFSTOPPED(status), "native_execution_failed")
         self.tids.add(tid)
         if status >> 16 in (1, 2, 3):
-            child = self.ctypes.c_ulong()
-            _require(time_left(), "native_execution_failed")
-            try:
-                self._ptrace(0x4201, tid, 0, self.ctypes.byref(child))
-            except _Failure:
-                # SIGKILL can invalidate a queued creation event. The scoped
-                # group wait below still discovers and reaps its child.
-                pass
-            else:
-                _require(child.value > 0, "native_execution_failed")
-                if child.value not in self.owned_tids:
-                    self.owned_tids.add(child.value)
+            child = self._retiring_event_child(tid, time_left, on_cancel)
+            if child is not None:
+                if child not in self.owned_tids:
+                    self.owned_tids.add(child)
                     self.created_tracees += 1
-                self.tids.add(child.value)
-                self.new_tids.add(child.value)
-                self._stop_tracee(child.value, time_left, on_cancel)
+                self.tids.add(child)
+                self.new_tids.add(child)
+                self._stop_tracee(child, time_left, on_cancel)
         self._stop_tracee(tid, time_left, on_cancel)
 
     def _reap_ready(self, end, *, time_left=None, on_cancel=None):
@@ -1154,10 +1166,12 @@ class _RuntimeTrace:
                         # The recorded leader exit and this ECHILD complete the proof.
                         self.retirement_verified = True
                         break
-                    remaining = end - time.monotonic()
                     if empty:
-                        self.retirement_verified = self.leader_exit is not None and remaining >= 0
+                        completed = read_clock()
+                        self.retirement_verified = (self.leader_exit is not None
+                                                    and completed is not None and completed <= end)
                         break
+                    remaining = end - time.monotonic()
                     if remaining <= 0:
                         break
                     if not progress:

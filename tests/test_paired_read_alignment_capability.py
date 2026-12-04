@@ -499,6 +499,15 @@ def _fixture_retire_adopted(end):
             time.sleep(min(.005, remaining))
     raise AssertionError('fixture descendants did not retire')
 
+def _fixture_exit_failure(label, error):
+    try:
+        print(f'{label}: {type(error).__name__}: {error}', file=sys.stderr, flush=True)
+    except BaseException as log_error:
+        error.add_note(f'fixture stderr failed: {type(log_error).__name__}')
+    finally:
+        os._exit(1)
+
+
 def _fixture_watch(action, budget, w, cancel_r, actor_mask, stop_fd, ready_fd=None, *, require_startup_exit=False):
     _fixture_adopt_orphans()
     actor=os.fork()
@@ -511,8 +520,7 @@ def _fixture_watch(action, budget, w, cancel_r, actor_mask, stop_fd, ready_fd=No
             signal.pthread_sigmask(signal.SIG_SETMASK, actor_mask)
             action()
         except BaseException as e:
-            print(f'fixture actor failure: {type(e).__name__}: {e}',file=sys.stderr,flush=True)
-            os._exit(1)
+            _fixture_exit_failure('fixture actor failure', e)
         os._exit(0)
     cancellation_fds=[cancel_r] if stop_fd is None else [cancel_r,stop_fd]
     end=None
@@ -601,8 +609,7 @@ def _run_fixture_watchdog(action, *, budget=24, stop_fd=None, ready_fd=None, req
         except SystemExit as exit_status:
             os._exit(_FIXTURE_ESCALATION_REAPED if exit_status.code==_FIXTURE_ESCALATION_REAPED else 1)
         except BaseException as e:
-            print(f'fixture watchdog refusal: {type(e).__name__}: {e}',file=sys.stderr,flush=True)
-            os._exit(1)
+            _fixture_exit_failure('fixture watchdog refusal', e)
         os._exit(0)
     os.close(w); os.close(cancel_r)
     owner_exit=[]
@@ -681,8 +688,7 @@ def _fixture_own_terminal_probe(action, *, budget=20, cancel_fd=None):
             signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
             action()
         except BaseException as error:
-            print(f"fixture wrapper failed: {error!r}", file=sys.stderr, flush=True)
-            os._exit(1)
+            _fixture_exit_failure('fixture wrapper failed', error)
         os._exit(0)
     cooperative_cutoff = None
     def stop_waiting():
@@ -1345,6 +1351,50 @@ else:
 
     def test_terminal_sigint_retires_adopted_detached_child(self):
         self.assertEqual(_run_fixture_watchdog(lambda: self.check_terminal_sigint_probe("inherited")), ('pass', 0))
+
+    def test_forked_fixture_failures_exit_even_when_stderr_fails(self):
+        class ChildExited(BaseException):
+            pass
+
+        for role in ('owner', 'wrapper', 'actor'):
+            for outcome in ('pass', 'refusal', 'write failure', 'flush failure', 'escalation'):
+                if outcome == 'escalation' and role != 'owner':
+                    continue
+                with self.subTest(role=role, outcome=outcome), ExitStack() as mocks:
+                    primary = KeyboardInterrupt('fixture cancelled')
+                    def action():
+                        if outcome == 'escalation':
+                            raise SystemExit(_FIXTURE_ESCALATION_REAPED)
+                        if outcome != 'pass':
+                            raise primary
+
+                    stream = io.StringIO()
+                    mocks.enter_context(patch.object(sys, 'stderr', stream))
+                    if outcome in ('write failure', 'flush failure'):
+                        mocks.enter_context(patch.object(stream, outcome.split()[0], side_effect=BrokenPipeError()))
+                    mocks.enter_context(patch.object(signal, 'signal'))
+                    mocks.enter_context(patch.object(signal, 'pthread_sigmask', return_value=set()))
+                    mocks.enter_context(patch.object(signal, 'getsignal', return_value=signal.SIG_DFL))
+                    mocks.enter_context(patch.object(os, 'listdir', return_value=['one-thread']))
+                    mocks.enter_context(patch.object(os, 'pipe2', side_effect=[(3, 4), (5, 6)]))
+                    mocks.enter_context(patch.object(os, 'fork', return_value=0))
+                    mocks.enter_context(patch.object(os, 'close'))
+                    mocks.enter_context(patch(__name__+'._fixture_adopt_orphans'))
+                    leave = mocks.enter_context(patch.object(os, '_exit', side_effect=ChildExited()))
+                    with self.assertRaises(ChildExited):
+                        if role == 'actor':
+                            _fixture_watch(action, 1, 4, 5, set(), None)
+                        elif role == 'wrapper':
+                            _fixture_own_terminal_probe(action)
+                        else:
+                            with patch(__name__+'._fixture_own_terminal_probe', side_effect=lambda *a, **kw: action()):
+                                _run_fixture_watchdog(action)
+                    expected = {'pass': 0, 'escalation': _FIXTURE_ESCALATION_REAPED}.get(outcome, 1)
+                    leave.assert_called_once_with(expected)
+                    if outcome == 'refusal':
+                        self.assertIn('fixture cancelled', stream.getvalue())
+                    if outcome in ('write failure', 'flush failure'):
+                        self.assertIn('fixture stderr failed: BrokenPipeError', primary.__notes__)
 
     def test_terminal_sigint_requires_confirmed_normal_owner_exit(self):
         owner = 51001
@@ -2591,6 +2641,73 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 else:
                     self.assertIn(leader, trace.tids)
 
+    def test_consumed_clone_stop_finishes_after_event_message_interrupt(self):
+        leader, reporter, child, cutoff = 42001, 42002, 42003, 105
+        for case in ('uninterrupted', 'retry succeeds', 'twice interrupted', 'invalidated', 'cutoff'):
+            with self.subTest(case=case):
+                trace = self.api._RuntimeTrace.__new__(self.api._RuntimeTrace)
+                trace.ctypes, trace.leader, trace.leader_exit = ctypes, leader, 0
+                trace.tids, trace.owned_tids, trace.new_tids, trace.created_tracees = set(), {leader}, set(), 1
+                now, reported = 100, False
+                reads, signals, live = [], [], {reporter, child}
+                primary, secondary = KeyboardInterrupt('event read'), SystemExit('event retry')
+
+                def wait(target, flags):
+                    nonlocal now, reported
+                    self.assertEqual(flags, os.WNOHANG | trace._WALL)
+                    if not reported:
+                        self.assertEqual(target, -leader)
+                        reported = True
+                        return reporter, (3 << 16) | (signal.SIGTRAP << 8) | 0x7f, None
+                    if reporter not in signals:
+                        # The consumed clone stop is never delivered a second time.
+                        now = cutoff
+                        return 0, 0, None
+                    if target == -leader and child not in trace.owned_tids:
+                        return child, (signal.SIGSTOP << 8) | 0x7f, None
+                    for tid in signals:
+                        if tid in live and target in (tid, -leader):
+                            live.remove(tid)
+                            return tid, signal.SIGKILL, None
+                    raise ChildProcessError()
+
+                def ptrace(request, tid, address, data):
+                    nonlocal now
+                    self.assertEqual((request, tid), (0x4201, reporter))
+                    self.assertLess(now, cutoff)
+                    reads.append(tid)
+                    if case != 'uninterrupted' and len(reads) == 1:
+                        if case == 'cutoff':
+                            now = cutoff
+                        raise primary
+                    if case == 'twice interrupted':
+                        raise secondary
+                    if case == 'invalidated':
+                        raise self.api._Failure('executor_unavailable')
+                    ctypes.cast(data, ctypes.POINTER(ctypes.c_ulong)).contents.value = child
+
+                def stop(tid, sig):
+                    self.assertLess(now, cutoff)
+                    self.assertEqual(sig, signal.SIGKILL)
+                    self.assertIn(tid, trace.owned_tids)
+                    signals.append(tid)
+
+                with patch.object(self.api.time, 'monotonic', side_effect=lambda: now), \
+                     patch.object(self.api.os, 'wait4', side_effect=wait), patch.object(self.api.os, 'kill', side_effect=stop), \
+                     patch.object(trace, '_ptrace', side_effect=ptrace):
+                    if case == 'uninterrupted':
+                        trace.kill_and_reap(cutoff)
+                    else:
+                        with self.assertRaises(KeyboardInterrupt) as caught:
+                            trace.kill_and_reap(cutoff)
+                        self.assertIs(caught.exception, primary)
+                expected = ([child, reporter] if case in ('uninterrupted', 'retry succeeds') else
+                            [] if case == 'cutoff' else [reporter, child])
+                self.assertEqual(signals, expected)
+                self.assertEqual(len(reads), 1 if case in ('uninterrupted', 'cutoff') else 2)
+                self.assertEqual(trace.retirement_verified, case != 'cutoff')
+                self.assertEqual(trace.tids, {reporter} if case == 'cutoff' else set())
+
     def test_interrupted_clock_resumes_consumed_trace_stop(self):
         leader, child, end = 42001, 42002, 105
         for gate, retry in (("ptrace", "timely"), ("child", "timely"), ("leader", "timely"),
@@ -2892,7 +3009,8 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
             executable_fd, loader_fd = 71, 72
 
         leader, cutoff = 42001, 105
-        for window in ('expired entry', 'timely completion', 'late completion', 'interrupted late completion'):
+        for window in ('expired entry', 'timely completion', 'late completion', 'interrupted late completion',
+                       'interrupted timely completion', 'interrupted cutoff completion', 'timestamp unavailable'):
             with self.subTest(window=window), ExitStack() as mocks:
                 work = self.work / window
                 work.mkdir()
@@ -2900,7 +3018,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 trace.tids, trace.owned_tids = set(), set()
                 usage = SimpleNamespace(ru_maxrss=0, ru_utime=0, ru_stime=0)
                 primary = KeyboardInterrupt('command cancelled')
-                now, pending = 100, False
+                now, pending = 100, 0
 
                 def drain():
                     trace._cleanup_status(leader, 0, usage, self.fail, self.fail)
@@ -2915,15 +3033,24 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 def wait(target, flags):
                     nonlocal now, pending
                     self.assertEqual((target, flags), (-leader, os.WNOHANG | trace._WALL))
-                    if window != 'timely completion':
+                    if group_wait.call_count > 1:
+                        # A fresh wait cannot substitute for the earlier timely observation.
                         now = cutoff + 1
-                    pending = window in ('expired entry', 'interrupted late completion')
+                    else:
+                        if window in ('late completion', 'interrupted late completion', 'expired entry'):
+                            now = cutoff + 1
+                        elif window == 'interrupted cutoff completion':
+                            now = cutoff
+                        if window == 'timestamp unavailable':
+                            pending = 2
+                        elif window.startswith('interrupted') or window == 'expired entry':
+                            pending = 1
                     raise ChildProcessError()
 
                 def clock():
                     nonlocal pending
                     if pending:
-                        pending = False
+                        pending -= 1
                         raise SystemExit('clock after empty group wait')
                     return now
 
@@ -2949,7 +3076,11 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 receipt = json.loads((work/'out.receipt.json').read_bytes())
                 self.assertEqual((receipt['status'], receipt['exit_code']), ('FAIL', 0))
                 cleanup = receipt['cleanup_failure']
-                self.assertEqual(cleanup['reaping_verified'], window in ('expired entry', 'timely completion'))
+                self.assertEqual(cleanup['reaping_verified'], window in (
+                    'expired entry', 'timely completion', 'interrupted timely completion', 'interrupted cutoff completion'))
+                if window.startswith('interrupted') or window == 'timestamp unavailable':
+                    self.assertIn(('kill_and_reap', 'SystemExit'),
+                                  [(row['stage'], row['exception_type']) for row in cleanup['errors']])
                 self.assertIsNone(cleanup['unreaped_leader_pid'])
                 self.assertEqual(cleanup['remaining_tracee_ids'], [])
 

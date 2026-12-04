@@ -13,6 +13,174 @@ import supervisor_namespace_overlap_v2 as supervisor
 import verify_stage2_relay_read as verifier
 
 class Boundaries(unittest.TestCase):
+    def test_busy_census_probes_use_original_transfer_cutoff(self):
+        for label,after_open,cancel in (('busy-admission',199,False),('busy-admission',200,False),
+                                       ('busy-admission',201,False),('busy-admission',201,True),('periodic',201,False)):
+            with self.subTest(label=label,after_open=after_open,cancel=cancel),supervisor.ExitStack() as stack:
+                now,pending=190,None
+                a=supervisor.Accounting(150,1000,8*supervisor.PAGESIZE,dict(tick=100,interval_ns=100,
+                    max_scan_ns=150,max_gap_ns=300,cancelled=lambda:pending))
+                pid=a.owner+1
+                info=(a.owner,11,False)
+                a.previous={pid:(41,info)}
+                a.receipt.update(fork_begin_ns=80,headroom_attempt=dict(bootstrap_begin_ns=80,tick_ns=100))
+                a.progress=bytearray(16)
+                supervisor.ctypes.c_uint64.from_buffer(a.progress).value=1
+                supervisor.ctypes.c_uint64.from_buffer(a.progress,8).value=95
+                fields=['S']+['0']*21
+                fields[1],fields[19],fields[21]=str(a.owner),'11','1'
+                raw=(f'{pid} (fixture) '+' '.join(fields)).encode()
+                def run(scan,obs,closing):
+                    scan.obs=obs
+                    scan.read_rows({pid:info})
+                    return {pid:info}
+                def open_stat(path,flags,*,dir_fd):
+                    nonlocal now,pending
+                    self.assertEqual((path,dir_fd),('stat',41))
+                    now=after_open
+                    if cancel: pending=signal.SIGTERM
+                    return 51
+                stack.enter_context(patch.object(supervisor.Measurement,'run',run))
+                stack.enter_context(patch.object(supervisor,'clock',side_effect=lambda:now))
+                stack.enter_context(patch.object(os,'open',side_effect=open_stat))
+                reads=stack.enter_context(patch.object(os,'read',side_effect=[raw,b'']))
+                closes=stack.enter_context(patch.object(os,'close'))
+                dup=stack.enter_context(patch.object(os,'dup',return_value=61))
+                if label=='busy-admission' and after_open>=200:
+                    reason='parent cancellation' if cancel else 'busy census reached transfer cutoff'
+                    with self.assertRaisesRegex(ValueError,reason): a.sample(label,pid,closing=True)
+                    reads.assert_not_called(); dup.assert_not_called()
+                    closes.assert_called_once_with(51)
+                    self.assertEqual((a.previous,a.receipt['samples']),({pid:(41,info)},[]))
+                else:
+                    sample=a.sample(label,pid,closing=label=='busy-admission')
+                    self.assertTrue(sample['complete'])
+                    self.assertEqual((sample['start_ns'],sample['end_ns']),(190,after_open))
+                    self.assertEqual(reads.call_count,2)
+                    self.assertEqual(a.previous,{pid:(61,info)})
+
+    def test_adoptee_wait_receipt_survives_return_clock_failure(self):
+        for outcome in ('timely','clock failure','late'):
+            with self.subTest(outcome=outcome),supervisor.ExitStack() as stack:
+                a=supervisor.Accounting(10,1000,8192,dict(interval_ns=20,grace_ns=10,reap_ns=40,lib=None))
+                child=supervisor.Custody(a)
+                child.pid=a.owner+1
+                child.waited=child.set_here=child.wake_eof=child.peer_eof=True
+                a.receipt['body_wait4']={'returned_ns':20}
+                pid=a.owner+2
+                now,consumed,missed=30,False,False
+                clock_error=OSError(5,'wait return clock unavailable')
+                def clock():
+                    nonlocal missed
+                    if outcome=='clock failure' and consumed and not missed:
+                        missed=True
+                        raise clock_error
+                    return now
+                def wait(target,flags):
+                    nonlocal consumed,now
+                    self.assertEqual((target,flags),(pid,os.WNOHANG|supervisor.WALL))
+                    self.assertFalse(consumed)
+                    consumed=True
+                    if outcome=='late': now=71
+                    return pid,7<<8,types.SimpleNamespace(ru_maxrss=2,ru_utime=.1,ru_stime=.2)
+                def make_pin(target,fd,handle,before):
+                    self.assertEqual((target,fd,handle),(pid,61,62))
+                    return types.SimpleNamespace(birth=2,proc_id=(1,61),handle=handle,
+                        retirement_proof=lambda *_:dict(pid=pid,terminal=True))
+                stack.enter_context(patch.multiple(supervisor,clock=clock,_root_view=lambda *args,**kw:[] if consumed else [pid],
+                    _empty_wait=lambda:consumed,DirectPin=make_pin,_prctl=lambda *_:None,_flag=lambda *_:0))
+                stack.enter_context(patch.multiple(os,open=lambda *args:61,pidfd_open=lambda *args:62))
+                waited=stack.enter_context(patch.object(os,'wait4',side_effect=wait))
+                closed=stack.enter_context(patch.object(os,'close'))
+                a.latch(ValueError('initial refusal'))
+                if outcome=='timely': child.retire(None,None)
+                elif outcome=='clock failure':
+                    with self.assertRaises(OSError) as failed: child.retire(None,None)
+                    self.assertIs(failed.exception,clock_error)
+                else:
+                    with self.assertRaisesRegex(ValueError,'late retirement evidence'): child.retire(None,None)
+                ret=a.receipt['retirement']
+                entry,=ret['adoptees']
+                self.assertEqual(entry['wait4'],dict(pid=pid,status=7<<8,exitcode=7,
+                    returned_ns=None if outcome=='clock failure' else now,
+                    ru_maxrss_bytes=2048,user_seconds=.1,system_seconds=.2))
+                self.assertEqual(ret['status'],'REFUSED_RETIRED' if outcome=='timely' else 'RETIREMENT_UNCONFIRMED')
+                self.assertEqual(ret['quarantine'],outcome!='timely')
+                self.assertEqual(closed.call_args_list,[unittest.mock.call(62),unittest.mock.call(61)])
+                waited.assert_called_once()
+
+    def test_split_grant_send_receipt_survives_return_clock_failure(self):
+        for outcome in ('delivered','clock failure','send failure','expired'):
+            with self.subTest(outcome=outcome),supervisor.ExitStack() as stack:
+                sender,receiver=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
+                stack.enter_context(sender); stack.enter_context(receiver)
+                sent=False
+                clock_error=OSError(5,'send return clock unavailable')
+                send_error=OSError(5,'send failed')
+                original_send=supervisor._send
+                record={'split_write_grants':[]}
+                grant={'sequence':2,'label':'capture'}
+                def send(sock,message):
+                    nonlocal sent
+                    if outcome=='send failure': raise send_error
+                    original_send(sock,message)
+                    sent=True
+                def clock():
+                    if sent and outcome=='clock failure': raise clock_error
+                    return 30 if outcome=='expired' else 22 if sent else 20
+                stack.enter_context(patch.multiple(supervisor,_send=send,clock=clock))
+                def issue():
+                    supervisor._acknowledge_grant(sender,2,18,done=False,policy={'cutoff_ns':30},record=record,split_grant=grant)
+                if outcome=='delivered': issue()
+                elif outcome=='expired':
+                    with self.assertRaisesRegex(ValueError,'expired before send'): issue()
+                else:
+                    with self.assertRaises(OSError) as failed: issue()
+                    self.assertIs(failed.exception,clock_error if outcome=='clock failure' else send_error)
+                if outcome in ('clock failure','delivered'):
+                    self.assertEqual(supervisor._receive(receiver),['grant',2,18])
+                    self.assertEqual(record['split_write_grants'],[dict(sequence=2,label='capture',sent_ns=20,
+                        accepted_ns=None,send_return_ns=None if outcome=='clock failure' else 22)])
+                else:
+                    self.assertFalse(sent)
+                    self.assertEqual(record['split_write_grants'],[])
+
+    def test_sample_rolls_back_pending_pins_when_scan_pin_close_fails(self):
+        for census_fails in (False,True):
+            with self.subTest(census_fails=census_fails),supervisor.ExitStack() as stack:
+                a=supervisor.Accounting(10,500,8*supervisor.PAGESIZE,dict(interval_ns=100,max_scan_ns=100,
+                    max_gap_ns=100,cancelled=lambda:None))
+                a.receipt.update(samples=[dict(sequence=1,end_ns=10)],fork_begin_ns=5)
+                previous={9:(19,(1,9,False))}
+                a.previous=previous.copy()
+                census_error=ValueError('census refused')
+                first_close=OSError(5,'second scan pin close failed')
+                next_close=OSError(9,'first scan pin close failed')
+                def run(scan,obs,closing):
+                    members={1:(0,10,False),2:(1,11,False)}
+                    for pid,info in members.items(): scan.remember(pid,pid,info)
+                    if census_fails: raise census_error
+                    obs['members']=[supervisor._record(pid,info,1) for pid,info in members.items()]
+                    return members
+                def close(fd):
+                    if fd==102: raise first_close
+                    if fd==101: raise next_close
+                stack.enter_context(patch.object(supervisor.Measurement,'run',run))
+                stack.enter_context(patch.object(supervisor,'clock',return_value=20))
+                dup=stack.enter_context(patch.object(os,'dup',side_effect=[101,102,201,202]))
+                closed=stack.enter_context(patch.object(os,'close',side_effect=close))
+                with self.assertRaises((ValueError,OSError)) as failed: a.sample('periodic',2)
+                self.assertIs(failed.exception,census_error if census_fails else first_close)
+                r=a.latch(failed.exception).receipt
+                self.assertEqual(r['samples'],[dict(sequence=1,end_ns=10)])
+                self.assertEqual(a.previous,previous)
+                self.assertEqual([c.args[0] for c in closed.call_args_list],[102,101] if census_fails else [102,101,201,202])
+                self.assertEqual(dup.call_count,2 if census_fails else 4)
+                secondary=[(e['pid'],e['errno']) for e in r['incomplete_scan']['pin_cleanup_errors']]
+                self.assertEqual(secondary,[(2,5),(1,9)] if census_fails else [(1,9)])
+                with patch.object(supervisor,'_stat',side_effect=lambda fd,pid,**kw:(previous[pid][1],None)):
+                    a.check_previous(previous)
+
     def test_refusal_clock_failure_keeps_primary_and_releases_owned_descriptors(self):
         for route in ('read','scan directory','fresh directory','replacement','old pins','condition'):
             with self.subTest(route=route), supervisor.ExitStack() as stack:
@@ -3275,6 +3443,86 @@ class Boundaries(unittest.TestCase):
                 self.assertNotIn('headroom_admission',account.receipt)
 
 
+    def test_periodic_census_rebuilds_only_for_an_unprotected_initial_open_with_confirmed_absence(self):
+        import itertools
+        for case in ('absent','protected','stat missing','reappeared'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                account=supervisor.Accounting(10,50000,8*supervisor.PAGESIZE,dict(
+                    interval_ns=10000,max_scan_ns=10000,max_gap_ns=10000,cancelled=lambda:None))
+                account.receipt['fork_begin_ns']=10
+                root=Path(directory)
+                owner=account.owner
+                child,transient=owner+1,owner+2
+                for pid,parent in ((owner,0),(child,owner)):
+                    task=root/str(pid)/'task'/str(pid)
+                    task.mkdir(parents=True)
+                    (task/'children').write_text(str(child) if pid==owner else '')
+                    fields=['S']+['0']*21
+                    fields[1],fields[19],fields[21]=str(parent),'20','1'
+                    (root/str(pid)/'stat').write_text(f'{pid} (member) '+' '.join(fields))
+                subject=child if case=='protected' else transient
+                visiting=root/str(subject)
+                if subject==transient: visiting.mkdir()
+                scans=[]
+                probes=[]
+                real_open,real_scandir=os.open,os.scandir
+                def scandir(path):
+                    if path=='/proc':
+                        scans.append(len(account.receipt['samples']))
+                        return real_scandir(root)
+                    return real_scandir(path)
+                def open_proc(path,flags,*,dir_fd=None):
+                    if path==f'/proc/{subject}' and scans:
+                        probes.append(len(scans))
+                        if len(probes)==1:
+                            if case=='protected': raise FileNotFoundError(2,'protected directory disappeared')
+                            if case!='stat missing': visiting.rmdir()
+                        elif case=='reappeared':
+                            # Return the name only at the closing absence check.
+                            visiting.mkdir()
+                    target=root/path[6:] if path.startswith('/proc/') else path
+                    return real_open(target,flags,dir_fd=dir_fd)
+                with patch.object(os,'scandir',side_effect=scandir), patch.object(os,'open',side_effect=open_proc), \
+                     patch.object(supervisor,'clock',side_effect=itertools.count(20).__next__):
+                    try:
+                        def sample():
+                            return account.sample('periodic',child,
+                                _periodic_capability=supervisor._PERIODIC_REMEASUREMENT_CAPABILITY)
+                        if case=='absent':
+                            completed=sample()
+                            self.assertEqual(account.receipt['samples'],[completed])
+                            first,=completed['incomplete_measurements']
+                            proof=completed['periodic_remeasurement']
+                            self.assertEqual(proof['eligibility'],'supervisor_scheduled_periodic')
+                            absence=proof['numeric_name_absence']
+                            self.assertEqual((proof['unknown_pid'],absence['pid'],absence['identity']),
+                                             (subject,subject,'UNKNOWN'))
+                            self.assertIs(absence['numeric_name_absent'],True)
+                            self.assertLess(first['end_ns'],proof['replacement_start_ns'])
+                            self.assertLess(proof['replacement_start_ns'],absence['observed_ns'])
+                            self.assertEqual({row['pid'] for row in completed['members']},{owner,child})
+                        else:
+                            reason=('numeric name present at replacement endpoint' if case=='reappeared'
+                                    else 'unknown or non-leaf process departure')
+                            with self.assertRaisesRegex(ValueError,reason): sample()
+                            self.assertEqual(account.receipt['samples'],[])
+                            first=account.active_scan['attempts'][0]
+                        self.assertEqual(first['first_read_failure']['errno'],2)
+                        self.assertEqual(first['first_read_failure']['pid'],subject)
+                        retries=int(case in ('absent','reappeared'))
+                        self.assertEqual(account.receipt['periodic_remeasurements'],retries)
+                        self.assertEqual(scans,[0]*(1+retries))
+                        self.assertEqual(probes,[1,2] if retries else [1])
+                        if retries:
+                            unknown=first['unknown_census']
+                            self.assertEqual((unknown['pid'],unknown['identity'],unknown['stage']),
+                                             (subject,'UNKNOWN','initial_proc_directory_open'))
+                            self.assertIs(unknown['identity_observed'],False)
+                        else:
+                            self.assertNotIn('unknown_census',first)
+                    finally:
+                        supervisor._close_tree(account.previous)
+
     def check_cli_refusal(self,origin,storage):
         import io, pathlib, runpy
         from contextlib import redirect_stderr
@@ -3933,7 +4181,7 @@ class Boundaries(unittest.TestCase):
     def test_interrupted_publisher_is_killed_and_reaped_within_bound(self):
         for failures in ((),('kill',),('reap',),('kill','reap')):
             with self.subTest(failures=failures):
-                proc=unittest.mock.Mock()
+                proc=unittest.mock.Mock(returncode=None)
                 primary=KeyboardInterrupt()
                 events=[]
                 proc.communicate.side_effect=primary
@@ -3951,6 +4199,47 @@ class Boundaries(unittest.TestCase):
                 proc.wait.assert_called_once_with(timeout=.2)
                 self.assertEqual(getattr(primary,'__notes__',[]),
                                  ['publisher '+name+' failed: OSError' for name in failures])
+
+    def test_pair_owns_launch_interrupt_and_does_not_retire_a_waited_reader_again(self):
+        for when in ('launch','already waited'):
+            with self.subTest(when=when), self.isolated_pair_observer() as (out,_,approved,run):
+                proc=unittest.mock.Mock(pid=123,returncode=None)
+                primary=KeyboardInterrupt()
+                def interrupt(signum,frame):
+                    raise primary
+                def launch(*args,**kwargs):
+                    if when=='launch':
+                        signal.raise_signal(signal.SIGINT)
+                    return proc
+                def communicate(*,timeout):
+                    self.assertEqual(when,'already waited')
+                    proc.returncode=0
+                    signal.raise_signal(signal.SIGINT)
+                    self.fail('SIGINT was not delivered during capture')
+                proc.communicate.side_effect=communicate
+                previous=signal.signal(signal.SIGINT,interrupt)
+                mask=signal.pthread_sigmask(signal.SIG_UNBLOCK,{signal.SIGINT})
+                try:
+                    root=out/'pair-scratch-ns-1-2'
+                    with patch.object(pair.subprocess,'Popen',side_effect=launch) as start, \
+                         self.assertRaises(KeyboardInterrupt) as stopped:
+                        run(root,approved)
+                    self.assertIs(stopped.exception,primary)
+                    self.assertNotIn(signal.SIGINT,signal.pthread_sigmask(signal.SIG_BLOCK,()))
+                    start.assert_called_once()
+                    if when=='launch':
+                        proc.communicate.assert_not_called()
+                        proc.kill.assert_called_once_with()
+                        proc.wait.assert_called_once_with(timeout=1)
+                    else:
+                        proc.kill.assert_not_called()
+                        proc.wait.assert_not_called()
+                    proc.stdout.close.assert_called_once_with()
+                    proc.stderr.close.assert_called_once_with()
+                    self.assertFalse(list(root.glob('*-observation.json')))
+                finally:
+                    signal.pthread_sigmask(signal.SIG_SETMASK,mask)
+                    signal.signal(signal.SIGINT,previous)
 
     def test_publisher_wait_uses_original_cutoff_across_launch_and_communication(self):
         for launched_seconds,returns_at_cutoff,waits in ((0,False,[122]),(3,False,[119]),
@@ -4171,6 +4460,37 @@ class LedgerProof(unittest.TestCase):
                     for wrong in (dict(bytes=len(payload)-1),dict(bytes=float(len(payload))),dict(sha256='0'*64)):
                         with self.subTest(role=role,seq=seq,metadata=wrong), self.assertRaisesRegex(ValueError,'transport bytes'):
                             verifier.read_native(capture,producer,seq,dict(ref,**wrong))
+
+    def test_verifier_bounds_the_relocated_snapshot_read_before_hashing(self):
+        with self.paired_ledger() as (root,broker,store,check,_):
+            snapshot=root/'capture-after'/'QUALIFIED_SNAPSHOT.json'
+            full=root/'after-full.json'
+            observation=root/'after-observation.json'
+            report=json.loads(full.read_bytes())
+            obs=json.loads(observation.read_bytes())
+            declared=report['snapshot']['bytes']
+            requested=[]
+            original_open=Path.open
+            @contextmanager
+            def snapshot_stream():
+                def read(size=-1):
+                    requested.append(size)
+                    self.assertEqual(size,declared+1)
+                    return b'x'*size
+                yield types.SimpleNamespace(read=read)
+            def open_file(path,*args,**kwargs):
+                return snapshot_stream() if path==snapshot else original_open(path,*args,**kwargs)
+            self.assertEqual(check(broker)[0],[2,2])
+            with patch.object(Path,'open',open_file):
+                with self.assertRaisesRegex(ValueError,'snapshot not bound'):
+                    check(broker)
+                self.assertEqual(requested,[declared+1])
+                report['snapshot']['bytes']=(16<<20)+1
+                obs['sha256']=store(full,report)['sha256']
+                store(observation,obs)
+                with self.assertRaisesRegex(ValueError,'invalid snapshot size'):
+                    check(broker)
+                self.assertEqual(requested,[declared+1])
 
     def test_verifier_binds_snapshot_path_to_source_unit_and_phase(self):
         with self.paired_ledger() as (root,broker,store,check,_):

@@ -955,6 +955,8 @@ class Accounting:
         self.active_scan = dict(label=label,start_ns=start,complete=False,attempts=[])
         progress = self.progress if label == 'busy-admission' and self.progress is not None else None
         if progress is not None:
+            transfer=self.cfg['tick']+self.cfg['interval_ns']
+            require(start<transfer,'busy census reached transfer cutoff')
             h = self.receipt['headroom_attempt']
             h.update(scan_start_ns=start, first_read_ns=clock(), first_units=_units(progress),
                      first_chunk_ns=ctypes.c_uint64.from_buffer(progress,8).value)
@@ -965,12 +967,17 @@ class Accounting:
             now=self.check()
             require(now-start <= self.cfg['max_scan_ns'], 'scan duration exceeded')
             return now
+        def before_busy_probe():
+            now=bounded()
+            require(now<transfer,'busy census reached transfer cutoff')
+            return now
+        before=bounded if progress is None else before_busy_probe
         if child is None:
-            rows=self.solo(bounded)
-            self.check_previous({self.owner:(None,None)},before=bounded)
+            rows=self.solo(before)
+            self.check_previous({self.owner:(None,None)},before=before)
         else:
             try:
-                rows=self.combined(child,bounded,closing,launch,scheduled_periodic=scheduled_periodic,
+                rows=self.combined(child,before,closing,launch,scheduled_periodic=scheduled_periodic,
                                    validate_helper=helper_eligible,pending_pins=pending_pins)
             except ClosingBodyExit as observed:
                 # The monitor may accept this terminal observation only after clean release.
@@ -984,6 +991,7 @@ class Accounting:
         end=clock()
         if progress is not None:
             h['scan_end_ns']=end
+            require(end<=transfer,'busy census reached transfer cutoff')
         gap=end-self.last_start
         duration=end-start
         require(end<self.deadline and gap<=self.cfg['max_gap_ns'] and duration<=self.cfg['max_scan_ns'],
@@ -1318,9 +1326,10 @@ def _pidfd_name(fd,pid,before=None):
             not int(fields[b'flags'],8)&os.O_EXCL, 'pidfd identity, namespace or group mismatch')
 
 
-def _wait_row(pid,status,usage,returned):
+def _wait_row(pid,status,usage):
+    # Keep a consumed kernel observation even if its return timestamp fails.
     require(os.WIFEXITED(status) or os.WIFSIGNALED(status),'nonterminal targeted wait')
-    return dict(pid=pid,status=status,exitcode=os.waitstatus_to_exitcode(status),returned_ns=returned,
+    return dict(pid=pid,status=status,exitcode=os.waitstatus_to_exitcode(status),returned_ns=None,
                 ru_maxrss_bytes=usage.ru_maxrss*1024,user_seconds=usage.ru_utime,system_seconds=usage.ru_stime)
 
 
@@ -1575,7 +1584,7 @@ class Custody:
         pid,status,usage=os.wait4(self.pid,os.WNOHANG|WALL)
         if pid:
             require(pid==self.pid,'different original-body wait')
-            row=_wait_row(pid,status,usage,None)
+            row=_wait_row(pid,status,usage)
             self.waited=True; a.receipt['body_wait4']=row
         returned=clock()
         if pid: row['returned_ns']=returned
@@ -1783,10 +1792,12 @@ class Custody:
                     if pid in refused: continue
                     in_bound()
                     if proof['terminal']:
-                        time_left(); who,status,usage=os.wait4(pid,os.WNOHANG|WALL); returned=clock()
+                        time_left(); who,status,usage=os.wait4(pid,os.WNOHANG|WALL)
                         require(who==pid,'targeted reap returned no matching child')
-                        row['wait4']=_wait_row(who,status,usage,returned); in_bound()
+                        row['wait4']=_wait_row(who,status,usage)
                         del active[pid]
+                        row['wait4']['returned_ns']=clock()
+                        in_bound()
                         try: fds.close()
                         except OSError as error:
                             # The wait consumed this candidate. Do not reopen or retry its pins.
@@ -1864,11 +1875,11 @@ def _acknowledge_grant(sock, n, stamp, *, done, policy, record, split_grant=None
         require(sending<policy['cutoff_ns'],'split grant expired before send')
     _send(sock,['grant',n,stamp])
     if split_grant is not None:
-        sent=clock()
         # Delivery can precede send() returning. The child's timestamp decides
         # acceptance. Until its sequenced acknowledgement arrives, it may have acted.
-        split_grant.update(sent_ns=sending,send_return_ns=sent,accepted_ns=None)
+        split_grant.update(sent_ns=sending,send_return_ns=None,accepted_ns=None)
         record['split_write_grants'].append(split_grant)
+        split_grant['send_return_ns']=clock()
 
 
 def _prove_closing_exit(a,child):

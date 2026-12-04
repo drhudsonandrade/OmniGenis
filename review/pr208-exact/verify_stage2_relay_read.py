@@ -82,8 +82,12 @@ def verify(root,broker,*,run_id,worker_unit):
         snapshot_name='QUALIFIED_SNAPSHOT.json'
         expected_path=producer_capture/snapshot_name
         need(d['snapshot'].get('path')==str(expected_path),'invalid snapshot receipt path')
-        snapraw=(capture/snapshot_name).read_bytes()
-        need(d['snapshot']['sha256']==sha(snapraw) and d['snapshot']['bytes']==len(snapraw),'snapshot not bound')
+        limit=16<<20
+        ref=d['snapshot']
+        need(type(ref['bytes']) is int and 0<ref['bytes']<=limit,'invalid snapshot size')
+        with (capture/snapshot_name).open('rb') as stream:
+            snapraw=stream.read(ref['bytes']+1)
+        need(len(snapraw)==ref['bytes'] and sha(snapraw)==ref['sha256'],'snapshot not bound')
         snap=json.loads(snapraw)
         need(snap['pagination_complete'] is True and m.digest(m.native_identity(snap))==snap['evidence_sha256'],'invalid native snapshot')
         snapshots.append(snap['evidence_sha256'])
