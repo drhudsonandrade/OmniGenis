@@ -13,6 +13,188 @@ import supervisor_namespace_overlap_v2 as supervisor
 import verify_stage2_relay_read as verifier
 
 class Boundaries(unittest.TestCase):
+    def test_refusal_clock_failure_keeps_primary_and_releases_owned_descriptors(self):
+        for route in ('read','scan directory','fresh directory','replacement','old pins','condition'):
+            with self.subTest(route=route), supervisor.ExitStack() as stack:
+                a=supervisor.Accounting(10,500,8192,dict(interval_ns=100,grace_ns=10,reap_ns=20))
+                a.active_scan={'attempts':[]}
+                a.previous={1:(11,(0,1,False)),2:(12,(1,2,False))}
+                primary=OSError(5,'original refusal')
+                clock_error=OSError(5,'clock unavailable')
+                closed=[]
+                failed=False
+                def refuse(*args,**kwargs):
+                    nonlocal failed
+                    failed=True
+                    raise primary
+                def clock():
+                    if failed or route=='condition': raise clock_error
+                    return 20
+                def close(fd):
+                    closed.append(fd)
+                    if route=='old pins' and fd==11: refuse()
+                def dup(fd):
+                    if fd==12: refuse()
+                    return fd+100
+                stack.enter_context(patch.object(supervisor,'clock',side_effect=clock))
+                stack.enter_context(patch.multiple(os,open=lambda *args,**kw:51,read=refuse,
+                                                  close=close,fstat=refuse,dup=dup))
+                with self.assertRaises((ValueError,OSError)) as caught:
+                    if route=='read':
+                        supervisor._read(None,'stat',8192)
+                    elif route=='scan directory':
+                        with supervisor._scan_fd(a,1,51): refuse()
+                    elif route=='fresh directory':
+                        supervisor.Measurement(a,2,lambda:None,stack).open_info(1)
+                    elif route=='replacement':
+                        scan=types.SimpleNamespace(run=lambda *_:{p:i for p,(_,i) in a.previous.items()},known=a.previous)
+                        with patch.object(supervisor,'Measurement',return_value=scan): a.combined(2,lambda:None,False)
+                    elif route=='old pins':
+                        a.close_previous()
+                    else:
+                        supervisor.require(False,'original condition')
+                if route=='condition': self.assertEqual(str(caught.exception),'original condition')
+                else: self.assertIs(caught.exception,primary)
+                expected={'condition':[],'old pins':[11,12],'replacement':[111]}.get(route,[51])
+                self.assertEqual(closed,expected)
+                receipt=a.latch(caught.exception).receipt
+                self.assertIsNone(receipt['failure_ns'])
+                child=supervisor.Custody(a)
+                child.pid=2
+                with patch.object(os,'wait4') as wait, self.assertRaisesRegex(ValueError,'missing original refusal timestamp'):
+                    child.retire(None,None)
+                wait.assert_not_called()
+                ret=receipt['retirement']
+                self.assertEqual((ret['status'],ret['quarantine'],ret['cutoff_ns']),
+                                 ('RETIREMENT_UNCONFIRMED',True,None))
+
+    def test_parent_cancellation_during_worker_diagnostics_wins_after_recording(self):
+        for cancel in (False,True):
+            with self.subTest(cancel=cancel),supervisor.ExitStack() as stack:
+                pending=None
+                a=supervisor.Accounting(10,1000,8192,dict(interval_ns=100,max_scan_ns=150,max_gap_ns=300,
+                                                          reap_ns=100,cancelled=lambda:pending))
+                identity=(120,7,True)
+                a.previous={300:(41,identity)}
+                obs=dict(members=[],partial_rss_bytes=0)
+                a.active_scan=dict(label='periodic',start_ns=10,attempts=[obs])
+                scan=supervisor.Measurement(a,120,a.check,stack)
+                scan.obs=obs
+                observed=[dict(tid=301,result='unknown')]
+                def diagnose(*args):
+                    nonlocal pending
+                    if cancel: pending=signal.SIGTERM
+                    return observed
+                stack.enter_context(patch.multiple(supervisor,clock=lambda:20,_stat=lambda *args,**kw:(identity,0),
+                    _terminal_task_names=lambda *_:['300','301'],_diagnose_terminal_workers=diagnose))
+                stack.enter_context(patch.object(scan,'terminal_worker_recheck'))
+                reason='parent cancellation' if cancel else 'exited leader with possible living worker threads'
+                with self.assertRaisesRegex(ValueError,reason) as stopped:
+                    scan.read_rows({300:identity})
+                r=a.latch(stopped.exception).receipt
+                self.assertIn(reason,r['failure'])
+                self.assertEqual(r['incomplete_scan']['attempts'][0]['terminal_task_mismatch']['worker_states'],observed)
+
+    def test_consumed_original_wait_survives_timestamp_failure(self):
+        for outcome in ('timely','late','failed timestamp','empty then recovered'):
+            with self.subTest(outcome=outcome),supervisor.ExitStack() as stack:
+                a=supervisor.Accounting(10,90,8192,dict(interval_ns=20,grace_ns=10,reap_ns=30))
+                child=supervisor.Custody(a)
+                child.pid=305
+                usage=types.SimpleNamespace(ru_maxrss=2,ru_utime=.1,ru_stime=.2)
+                unavailable=False
+                now=30
+                clock_error=OSError(5,'wait timestamp unavailable')
+                def clock():
+                    nonlocal unavailable
+                    if unavailable:
+                        unavailable=False
+                        raise clock_error
+                    return now
+                def wait(pid,flags):
+                    nonlocal unavailable,now
+                    self.assertEqual((pid,flags),(305,os.WNOHANG|supervisor.WALL))
+                    if outcome=='late': now=41
+                    if outcome in ('failed timestamp','empty then recovered') and waited.call_count==1:
+                        unavailable=True
+                        if outcome=='empty then recovered': return 0,0,None
+                    return pid,0,usage
+                stack.enter_context(patch.multiple(supervisor,clock=clock,_root_view=lambda *args,**kw:[]))
+                waited=stack.enter_context(patch.object(os,'wait4',side_effect=wait))
+                if outcome=='timely':
+                    self.assertTrue(child.reap(40))
+                elif outcome=='late':
+                    with self.assertRaisesRegex(ValueError,'late original body wait4'): child.reap(40)
+                else:
+                    with self.assertRaises(OSError) as refused: child.reap(40)
+                    self.assertIs(refused.exception,clock_error)
+                    if outcome=='empty then recovered':
+                        self.assertFalse(child.waited)
+                        self.assertIsNone(a.receipt['body_wait4'])
+                        self.assertTrue(child.reap(40))
+                    else:
+                        a.latch(refused.exception)
+                        with self.assertRaisesRegex(ValueError,'missing timely original receipt'): child.reap(40)
+                        with self.assertRaisesRegex(ValueError,'missing timely original receipt'): child.retire(None,None)
+                        self.assertTrue(a.receipt['retirement']['quarantine'])
+                self.assertTrue(child.waited)
+                row=a.receipt['body_wait4']
+                self.assertEqual((row['pid'],row['status'],row['exitcode'],row['ru_maxrss_bytes']),(305,0,0,2048))
+                self.assertEqual(row['returned_ns'],None if outcome=='failed timestamp' else now)
+                self.assertEqual(waited.call_count,2 if outcome=='empty then recovered' else 1)
+
+    def test_sample_installs_pins_only_after_receipt_acceptance(self):
+        for case in ('timely','slow old close','failed old close','late evidence','capacity'):
+            with self.subTest(case=case),supervisor.ExitStack() as stack:
+                now=10
+                a=supervisor.Accounting(10,1000,8*supervisor.PAGESIZE,dict(interval_ns=100,max_scan_ns=20,
+                    max_gap_ns=300,cancelled=lambda:None))
+                a.receipt['fork_begin_ns']=5
+                previous={1:(11,(0,1,False)),2:(12,(1,2,False))}
+                proposed={1:(21,(0,1,False)),3:(23,(1,3,False))}
+                a.previous=previous.copy()
+                accepted=[dict(sequence=1,end_ns=10)]
+                a.receipt['samples']=accepted.copy()
+                def run(scan,obs,closing):
+                    scan.known.update(proposed)
+                    obs['members']=[supervisor._record(pid,info,1) for pid,(_,info) in proposed.items()]
+                    return {pid:info for pid,(_,info) in proposed.items()}
+                closed=[]
+                committed=[]
+                def close(fd):
+                    nonlocal now
+                    closed.append(fd)
+                    if fd in (11,12):
+                        committed.append((len(a.receipt['samples']),set(a.previous)))
+                        if case=='slow old close': now=31
+                        if fd==11 and case=='failed old close': raise OSError(5,'superseded descriptor close')
+                def cpu():
+                    nonlocal now
+                    if cpu_probe.call_count==2 and case=='late evidence': now=31
+                    return 10
+                stack.enter_context(patch.object(supervisor,'clock',side_effect=lambda:now))
+                stack.enter_context(patch.object(supervisor.Measurement,'run',run))
+                stack.enter_context(patch.multiple(os,dup=lambda fd:fd+100,close=close))
+                cpu_probe=stack.enter_context(patch.object(supervisor.time,'process_time_ns',side_effect=cpu))
+                if case=='capacity': stack.enter_context(patch.object(supervisor,'MAX_SAMPLES',1))
+                if case in ('late evidence','capacity'):
+                    with self.assertRaises(ValueError): a.sample('periodic',3)
+                    self.assertEqual(a.receipt['samples'],accepted)
+                    self.assertEqual(a.previous,previous)
+                    self.assertEqual((closed,committed),([121,123],[]))
+                    with patch.object(supervisor,'_stat',side_effect=lambda fd,pid,**kw:(previous[pid][1],None)):
+                        a.check_previous(previous)
+                else:
+                    if case=='failed old close':
+                        with self.assertRaisesRegex(OSError,'superseded descriptor close'): a.sample('periodic',3)
+                        self.assertTrue(a.receipt['prior_pin_check_unavailable'])
+                    else:
+                        sample=a.sample('periodic',3)
+                        self.assertEqual((sample['sequence'],sample['end_ns'],sample['complete']),(2,10,True))
+                    self.assertEqual(a.previous,{pid:(fd+100,info) for pid,(fd,info) in proposed.items()})
+                    self.assertEqual(committed,[(2,{1,3}),(2,{1,3})])
+                    self.assertEqual(closed,[11,12])
+
     def test_overlap_counts_only_progress_after_the_rooted_endpoint(self):
         for progress_in_window in (False, True):
             with self.subTest(progress_in_window=progress_in_window), supervisor.ExitStack() as stack:
@@ -2332,6 +2514,7 @@ class Boundaries(unittest.TestCase):
             with patch.object(pair,'HERE',inventory), patch.object(pair,'OUT',out), \
                  patch.object(pair.ns,'anchor',return_value=((1,2),'/'+unit)), \
                  patch.object(pair,'no_children',return_value=True), patch.object(pair.os,'listdir',return_value=['1']), \
+                 patch.object(pair.signal,'getsignal',return_value=signal.SIG_DFL), \
                  patch.object(pair.ctypes,'CDLL') as libc, patch.object(pair,'source_identity',return_value={}):
                 libc.return_value.prctl.return_value=0
                 yield out,manifest,pair.sha(manifest_bytes),run
@@ -3210,6 +3393,9 @@ class Boundaries(unittest.TestCase):
     def test_final_phase_refusals_checkpoint_before_success_files(self):
         self.check_phase_publication(('missing','hash','namespace','native','between phases','success'))
 
+    def test_after_preflight_records_source_or_custody_refusal_before_launch(self):
+        self.check_phase_publication(('source drift','custody drift'))
+
     def test_phase_success_waits_for_both_synced_files(self):
         self.check_phase_publication(('sync before-full','sync before-observation',
                                       'sync after-full','sync after-observation','success'))
@@ -3257,8 +3443,12 @@ class Boundaries(unittest.TestCase):
                             raise storage
                         return real_unlink(path,*args,**kwargs)
                     report=pair.jsonbytes({'record':{'entry_custody':{'pid_ns':[1,2]}}})
+                    def before_committed():
+                        return (root/'before-observation.json').is_file()
                     with patch.object(os,'fsync',side_effect=sync), patch.object(pair.subprocess,'Popen',side_effect=start), \
                          patch.object(os,'link',side_effect=link), patch.object(Path,'unlink',unlink), \
+                         patch.object(pair,'source_identity',side_effect=lambda:{'changed':True} if fault=='source drift' and before_committed() else {}), \
+                         patch.object(pair,'no_children',side_effect=lambda:not (fault=='custody drift' and before_committed())), \
                          patch.object(pair,'capture_publisher',return_value=(report,b'')), \
                          patch.object(pair,'verify',side_effect=verify), \
                          patch.object(pair.inv,'native_identity',side_effect=lambda snap:snap['fixture_state']), \
@@ -3277,6 +3467,17 @@ class Boundaries(unittest.TestCase):
                             self.assertTrue((root/'after-observation.json').is_file())
                             self.assertEqual([p.name for p in root.glob('*.pending')],
                                              ['after-observation.pending'] if fault=='cleanup after-observation' else [])
+                        elif fault in ('source drift','custody drift'):
+                            with self.assertRaisesRegex(RuntimeError,'phase preflight refused') as stopped:
+                                run(root,approved)
+                            reason='observer source drift' if fault=='source drift' else 'observer has unreconciled children'
+                            self.assertEqual(str(stopped.exception.__cause__),reason)
+                            self.assertEqual(json.loads((root/'refusal-after.json').read_bytes()),
+                                             dict(role='after',refusal=reason,admission=False))
+                            self.assertEqual(started,['before'])
+                            self.assertTrue(before_committed())
+                            self.assertFalse((root/'after-full.json').exists())
+                            self.assertFalse((root/'after-observation.json').exists())
                         elif fault.startswith(('sync ','link ')):
                             refused=fault.split()[1].split('-')[0]
                             with self.assertRaisesRegex(RuntimeError,'phase I/O failed') as stopped:
@@ -3781,6 +3982,50 @@ class Boundaries(unittest.TestCase):
                     start.assert_called_once()
                     self.assertIs(json.loads((root/'refusal-before.json').read_bytes())['admission'],False)
 
+    def test_pair_checks_the_recorded_return_after_closing_the_publisher_pipes(self):
+        for offset in (-1,0,1):
+            with self.subTest(offset=offset), self.isolated_pair_observer() as (out,_,approved,run):
+                root=out/'pair-scratch-ns-1-2'
+                cutoff=100+pair.READER_CUTOFF_NS
+                proc=unittest.mock.Mock(pid=123,returncode=0)
+                proc.communicate.return_value=(b'report',b'')
+                closed=False
+                def finish_close():
+                    nonlocal closed
+                    closed=True
+                proc.stderr.close.side_effect=finish_close
+                with patch.object(pair.time,'monotonic_ns',side_effect=lambda:cutoff+offset if closed else 100), \
+                     patch.object(pair.subprocess,'Popen',return_value=proc) as launch, \
+                     patch.object(pair,'verify',side_effect=ValueError('timely fixture reached verification')) as verify:
+                    with self.assertRaisesRegex(RuntimeError,'verification refused' if offset<0 else 'publisher timed out'):
+                        run(root,approved)
+                    if offset<0:
+                        verify.assert_called_once()
+                        _,obs,exp=verify.call_args.args
+                        self.assertEqual((obs['returned'],exp['cutoff']),(cutoff-1,cutoff))
+                    else:
+                        verify.assert_not_called()
+                        refusal=json.loads((root/'refusal-before.json').read_bytes())
+                        self.assertIs(refusal['admission'],False)
+                        self.assertIn('cutoff',refusal['refusal'])
+                    launch.assert_called_once()
+                    proc.kill.assert_not_called()
+                    self.assertFalse((root/'before-observation.json').exists())
+
+    def test_pair_refuses_ignored_sigchld_before_reader_launch(self):
+        with self.isolated_pair_observer() as (out,_,approved,run), \
+             patch.object(pair.signal,'getsignal',return_value=signal.SIG_IGN), \
+             patch.object(pair.subprocess,'Popen',side_effect=AssertionError('unexpected reader launch')) as launch:
+            root=out/'pair-scratch-ns-1-2'
+            with self.assertRaisesRegex(RuntimeError,'SIGCHLD'):
+                run(root,approved)
+            receipt=json.loads((root/'refusal-before.json').read_bytes())
+            self.assertIs(receipt['admission'],False)
+            self.assertEqual(receipt['role'],'before')
+            self.assertIn('SIGCHLD',receipt['refusal'])
+            self.assertFalse((root/'before-observation.json').exists())
+            launch.assert_not_called()
+
     def test_pair_refuses_noncanonical_scratch_before_creation_or_launch(self):
         with self.isolated_pair_observer() as (out,_,approved,run):
             with patch.object(pair.subprocess,'Popen',side_effect=AssertionError('unexpected reader launch')) as start:
@@ -4140,6 +4385,34 @@ class SecondPhaseWait(unittest.TestCase):
         self.assertEqual(len(checks),3)
         self.assertEqual(slices[:2],[.05,.05])
         self.assertAlmostEqual(slices[2],.02)
+
+    def test_client_rechecks_liveness_and_cutoff_after_response_decode(self):
+        for finished,cancelled in ((.99,False),(1.0,False),(1.01,False),(.99,True)):
+            with self.subTest(finished=finished,cancelled=cancelled):
+                now=0.0
+                cancel=RuntimeError('observation cancelled')
+                class Reply(bytes):
+                    def decode(self,encoding):
+                        nonlocal now
+                        now=finished
+                        return super().decode(encoding)
+                def check():
+                    if cancelled and now==finished: raise cancel
+                sock,peer_sock=channel.exchange_socket()
+                with sock,peer_sock, patch.object(channel,'_send'), \
+                     patch.object(channel,'_recv',return_value=Reply(b'hello')), \
+                     patch.object(channel.time,'monotonic',side_effect=lambda:now):
+                    client=channel.Client(sock)
+                    def query():
+                        return client.query([],1,check=check,admit=lambda _:None,deadline=1.0)
+                    if cancelled:
+                        with self.assertRaises(RuntimeError) as stopped: query()
+                        self.assertIs(stopped.exception,cancel)
+                    elif finished>=1.0:
+                        with self.assertRaisesRegex(TimeoutError,'relay deadline'): query()
+                    else:
+                        self.assertEqual(query(),'hello')
+                    self.assertEqual(sock.fileno()==-1,cancelled or finished>=1.0)
 
     def test_ready_socket_cannot_do_io_after_deadline(self):
         for receiving in (False,True):

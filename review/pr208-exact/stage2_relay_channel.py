@@ -73,7 +73,10 @@ class Client(Channel):
                 request['deadline_monotonic_s']=deadline
             data=json.dumps(request,allow_nan=False,separators=(",",":")).encode()
             _send(self.s,seq,data,MAX_REQUEST,deadline,check)
-            return _recv(self.s,seq,MAX_RESPONSE,deadline,check).decode("utf-8")
+            response=_recv(self.s,seq,MAX_RESPONSE,deadline,check).decode("utf-8")
+            check()
+            if time.monotonic()>=deadline: raise TimeoutError("relay deadline")
+            return response
         except BaseException:
             self.close()
             raise

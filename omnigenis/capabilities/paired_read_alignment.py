@@ -1139,22 +1139,24 @@ class _RuntimeTrace:
                 _require(start is not None, "native_execution_failed")
                 end = start + 5
             _require(type(end) in (int, float) and math.isfinite(end), "native_execution_failed")
-            confirm_empty_on_entry = False
+            allow_expired_wait = False
             if not require_time_on_entry and not self.tids and self.leader_exit is not None:
                 # A known expired entry still admits one nonblocking group wait.
                 entry = read_clock()
                 _require(entry is not None, "native_execution_failed")
-                confirm_empty_on_entry = entry >= end
+                allow_expired_wait = entry >= end
             for tid in tuple(self.tids):
                 self._stop_tracee(tid, time_left, remember)
-            allow_expired_wait = confirm_empty_on_entry
             while allow_expired_wait or time_left():
-                allow_expired_wait = False
                 try:
                     empty, progress = self._reap_ready(end, time_left=time_left, on_cancel=remember)
+                    if empty and allow_expired_wait:
+                        # The recorded leader exit and this ECHILD complete the proof.
+                        self.retirement_verified = True
+                        break
                     remaining = end - time.monotonic()
                     if empty:
-                        self.retirement_verified = self.leader_exit is not None and (remaining >= 0 or confirm_empty_on_entry)
+                        self.retirement_verified = self.leader_exit is not None and remaining >= 0
                         break
                     if remaining <= 0:
                         break
@@ -1164,6 +1166,7 @@ class _RuntimeTrace:
                     remember(error)
                     if not time_left():
                         break
+                allow_expired_wait = False
             _require(self.retirement_verified, "native_execution_failed")
         except (OSError, _Failure) as cleanup_error:
             if cancellation is None:

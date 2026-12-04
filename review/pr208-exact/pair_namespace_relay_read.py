@@ -274,6 +274,9 @@ def pair(unit,root,approved,host_namespace,host_pid,run_id):
                          'split_collector_native_candidate.py','split_transport_contract.py'))}
              and sha(p.read_bytes())==digest,'pair source changed')
     need(no_children() and len(os.listdir('/proc/self/task'))==1,'pair observer not solitary')
+    if signal.getsignal(signal.SIGCHLD)!=signal.SIG_DFL:
+        message='pair observer requires default SIGCHLD to collect reader status'
+        refuse(root/'refusal-before.json',message,jsonbytes(dict(role='before',refusal=message,admission=False)))
     libc=ctypes.CDLL(None,use_errno=True)
     need(libc.prctl(36,1,0,0,0)==0,'cannot observe adopted children')
     pins=source_identity()
@@ -287,7 +290,13 @@ def pair(unit,root,approved,host_namespace,host_pid,run_id):
         for role in PHASES:
             refusal_path=root/('refusal-'+role+'.json')
             try:
-                need(no_children() and lease.held() and pins==source_identity(),'observer custody or source drift')
+                try:
+                    need(no_children(),'observer has unreconciled children')
+                    need(lease.held(),'observer lost scratch custody')
+                    need(pins==source_identity(),'observer source drift')
+                except RuntimeError as exc:
+                    refuse_caused(refusal_path,'phase preflight refused; no next phase',
+                                  dict(role=role,refusal=str(exc),admission=False),exc)
                 started=time.monotonic_ns()
                 cutoff=started+READER_CUTOFF_NS
                 cmd=['/usr/bin/python3','-I','-B',str(Path(__file__).resolve()),'reader',unit,str(root),
@@ -296,10 +305,12 @@ def pair(unit,root,approved,host_namespace,host_pid,run_id):
                                    stdout=subprocess.PIPE,stderr=subprocess.PIPE)
                 try:
                     raw,err=capture_publisher(p,deadline_ns=cutoff)
+                    returned=time.monotonic_ns()
+                    if returned>=cutoff:
+                        raise TimeoutError('publisher observation reached cutoff after capture')
                 except TimeoutError as exc:
                     refuse_caused(refusal_path,'publisher timed out; no next phase',
                                   dict(refusal=str(exc),admission=False),exc)
-                returned=time.monotonic_ns()
                 pid=p.pid
                 code=p.returncode
                 observer_echild=no_children()

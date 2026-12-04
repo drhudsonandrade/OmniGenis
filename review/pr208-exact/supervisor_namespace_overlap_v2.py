@@ -45,10 +45,22 @@ class SupervisionError(RuntimeError):
         self.receipt = receipt
 
 
+def _observation_time():
+    # A secondary clock failure cannot replace a refusal or prevent cleanup.
+    try: return clock()
+    except BaseException: return None
+
+
+def _stamp_refusal(error):
+    if not hasattr(error,'refused_ns'):
+        error.refused_ns=_observation_time()
+    return error.refused_ns
+
+
 def require(condition, message):
     if not condition:
         refused=ValueError(message)
-        refused.refused_ns=clock()
+        _stamp_refusal(refused)
         raise refused
 
 
@@ -110,7 +122,7 @@ def _read(fd, path, cap, before=None):
         if before is not None: before()
         require(not os.read(src, 1), 'procfs field cap')
     except BaseException as primary:
-        if not hasattr(primary,'refused_ns'): primary.refused_ns=clock()
+        _stamp_refusal(primary)
         try: os.close(src)
         except BaseException as cleanup:
             primary.proc_read_cleanup = 'secondary: '+repr(cleanup)[:512]
@@ -191,7 +203,7 @@ def _scan_fd(account, pid, fd, *, retirement=False):
     try:
         yield fd
     except BaseException as primary:
-        if not hasattr(primary,'refused_ns'): primary.refused_ns=clock()
+        _stamp_refusal(primary)
         try: os.close(fd)
         except BaseException as cleanup:
             if retirement or account.active_scan is None:
@@ -286,7 +298,7 @@ class Measurement:
             self.identity(pid,info)
             return fd, info
         except BaseException as exc:
-            if not hasattr(exc,'refused_ns'): exc.refused_ns=clock()
+            _stamp_refusal(exc)
             try: os.close(fd)
             except BaseException as cleanup:
                 _note_pin_cleanup_error(self.a,pid,cleanup)
@@ -463,6 +475,7 @@ class Measurement:
                         self.terminal_worker_recheck(pid, fd, info, diagnostics_cutoff)
                         self.obs['terminal_task_mismatch']['worker_states'] = _diagnose_terminal_workers(
                             fd, pid, info[0], task_names, diagnostics_cutoff)
+                        self.check()
                 # Proven departure raises LeafTransition and rebuilds; only unproven mismatches reach this check.
                 require(task_names==[str(pid)],'exited leader with possible living worker threads')
             self.identity(pid,info)
@@ -725,7 +738,7 @@ def _close_tree(tree, *, on_error=None):
         except BaseException as error:
             if first_error is None:
                 first_error=error
-                if not hasattr(error,'refused_ns'): error.refused_ns=clock()
+                _stamp_refusal(error)
             if on_error is not None:
                 on_error(pid,error)
     if first_error is not None:
@@ -772,7 +785,7 @@ class Accounting:
 
     def latch(self, exc):
         if self.first_failure is None:
-            now=exc.refused_ns if hasattr(exc,'refused_ns') else clock()
+            now=_stamp_refusal(exc)
             self.first_failure = f'{type(exc).__name__}: {str(exc)[:1024]}'
             _record_proc_read_cleanup(self.receipt, exc)
             self.receipt.update(automatic_retry=False,attempt_reusable=False,publication_allowed=False,
@@ -783,7 +796,7 @@ class Accounting:
             self.receipt['custody_confirmation']['no_debt']=False
             self.receipt.update(quarantine=True)
             self.receipt.setdefault('retirement', dict(status='RETIREMENT_UNCONFIRMED',quarantine=True,
-                    body_waited=True,observation_ns=clock(),error='publisher handoff or tail refused'))
+                    body_waited=True,observation_ns=_observation_time(),error='publisher handoff or tail refused'))
         self.receipt['failure']=self.first_failure
         return SupervisionError(self.first_failure, self.receipt)
 
@@ -807,7 +820,8 @@ class Accounting:
             empty(); require(not identity[2], 'non-live controller')
             return obs['members']
 
-    def combined(self, child, time_check, closing, launch=None, *, scheduled_periodic=False, validate_helper=False):
+    def combined(self, child, time_check, closing, launch=None, *, scheduled_periodic=False, validate_helper=False,
+                 pending_pins=None):
         with ExitStack() as stack:
             require(not (scheduled_periodic and validate_helper), "Mixed scan authority")
             scan=Measurement(self,child,time_check,stack,scheduled_periodic=scheduled_periodic or validate_helper)
@@ -822,10 +836,10 @@ class Accounting:
                     else:
                         first=scan.closed_launch(obs,launch)
                 except BaseException as exc:
-                    if not hasattr(exc,'refused_ns'): exc.refused_ns=clock()
-                    obs.update(end_ns=clock(),error=type(exc).__name__+': '+str(exc)[:1024])
+                    _stamp_refusal(exc)
+                    obs.update(end_ns=_observation_time(),error=type(exc).__name__+': '+str(exc)[:1024])
                     if isinstance(exc,OSError) and 'pid' in obs: scan.note_read_failure(obs['pid'],exc)
-                    if assisted_replacement or self.active_scan.get('pin_cleanup_errors'):
+                    if exc.refused_ns is None or obs['end_ns'] is None or assisted_replacement or self.active_scan.get('pin_cleanup_errors'):
                         raise
                     special=obs.get('terminal_group_recheck',{})
                     if special.get('result')=='original_pinned_absence':
@@ -863,32 +877,32 @@ class Accounting:
                 if validate_helper and scan.unclassified_pid is not None:
                     require(set(first)=={self.owner,child} and set(scan.owed)<= {child},
                             'helper replacement could not reprove original pair')
-                current={}
+                current={} if pending_pins is None else pending_pins
                 try:
                     for pid,info in first.items():
                         time_check()
                         current[pid]=os.dup(scan.known[pid][0]),info
                     time_check()
-                    self.close_previous()
+                    if pending_pins is None: self.close_previous()
                 except BaseException as original:
-                    if not hasattr(original,'refused_ns'): original.refused_ns=clock()
+                    _stamp_refusal(original)
                     try:
                         _close_tree(current,on_error=lambda pid,err: _note_pin_cleanup_error(self,pid,err))
                     except BaseException as cleanup:
                         raise original from cleanup
                     raise
-                self.previous=current
+                if pending_pins is None: self.previous=current
                 if assisted_replacement and self.cfg.get('readonly_collector_group_recheck') is True:
                     obs['terminal_replacement_end_ns']=clock()
                 return obs['members']
 
-    def close_previous(self, checks_pending=True):
+    def close_previous(self, checks_pending=True, *, pins=None):
         def record_error(pid,error):
             if checks_pending:
                 self.receipt['prior_pin_check_unavailable'] = True
             self.receipt.setdefault('prior_pin_close_errors',[]).append(
                 dict(pid=pid,error=type(error).__name__,errno=getattr(error,'errno',None)))
-        _close_tree(self.previous,on_error=record_error)
+        _close_tree(self.previous if pins is None else pins,on_error=record_error)
 
     def check_previous(self, current, *, before=None):
         require(not self.receipt.get('prior_pin_check_unavailable'), 'prior pin identity checks unavailable')
@@ -907,6 +921,24 @@ class Accounting:
 
     def sample(self, label, child=None, closing=False, *, launch=None, _periodic_capability=None,
                _helper_capability=None, _helper_sequence=None):
+        pending={}
+        try:
+            sample=Accounting._measure_sample(self,label,child,closing,launch,_periodic_capability,
+                                              _helper_capability,_helper_sequence,pending)
+        except BaseException as primary:
+            if pending:
+                _stamp_refusal(primary)
+                try: _close_tree(pending,on_error=lambda pid,err:_note_pin_cleanup_error(self,pid,err))
+                except BaseException as cleanup: raise primary from cleanup
+            raise
+        # The completed receipt and its pins now describe the same census.
+        # Releasing superseded descriptors can take time or fail independently.
+        superseded,self.previous=self.previous,pending
+        if superseded: self.close_previous(pins=superseded)
+        return sample
+
+    def _measure_sample(self,label,child,closing,launch,_periodic_capability,_helper_capability,_helper_sequence,
+                        pending_pins):
         require(_periodic_capability is None or _periodic_capability is _PERIODIC_REMEASUREMENT_CAPABILITY,
                 'unknown scheduled-periodic capability')
         scheduled_periodic=_periodic_capability is _PERIODIC_REMEASUREMENT_CAPABILITY
@@ -936,12 +968,10 @@ class Accounting:
         if child is None:
             rows=self.solo(bounded)
             self.check_previous({self.owner:(None,None)},before=bounded)
-            bounded()
-            self.close_previous()
         else:
             try:
                 rows=self.combined(child,bounded,closing,launch,scheduled_periodic=scheduled_periodic,
-                                   validate_helper=helper_eligible)
+                                   validate_helper=helper_eligible,pending_pins=pending_pins)
             except ClosingBodyExit as observed:
                 # The monitor may accept this terminal observation only after clean release.
                 if self.active_scan.get('pin_cleanup_errors'):
@@ -992,6 +1022,8 @@ class Accounting:
                                   separators=(',',':'),allow_nan=False).encode()
             sample['terminal_group_replacement']=dict(start_ns=start2,end_ns=end2,
                                                      membership_sha256=hashlib.sha256(membership).hexdigest())
+        require(not _over(total,self.limit), 'sampled RSS exceeds limit')
+        bounded()
         r['samples'].append(sample)
         self.active_scan=None
         if child is not None:
@@ -1005,7 +1037,6 @@ class Accounting:
             extra=(end-self.next_tick)//self.cfg['interval_ns']
             r['missed_ticks']+=extra
             self.next_tick+=(extra+1)*self.cfg['interval_ns']
-        require(not _over(total,self.limit), 'sampled RSS exceeds limit')
         return sample
 
     def final(self):
@@ -1532,18 +1563,22 @@ class Custody:
         return dict(pid=self.pid,dev=proof['pidfd_dev'],ino=proof['pidfd_ino'],proof=proof)
 
     def reap(self,cutoff,*,start_before=None):
-        if self.waited: return True
+        if self.waited:
+            row=self.a.receipt['body_wait4']
+            require(row and type(row['returned_ns']) is int and row['returned_ns']<=cutoff,'missing timely original receipt')
+            return True
         def before(): require(clock()<cutoff,'original wait cutoff exhausted')
         a=self.a; before(); _root_view(a,before=before); before()
         if start_before is not None and clock()>=start_before: return False
         # The known result of our only fork, with auto-reap and other waiters
         # excluded. It stays valid even if post-fork pidfd acquisition failed.
         pid,status,usage=os.wait4(self.pid,os.WNOHANG|WALL)
-        returned=clock()
         if pid:
             require(pid==self.pid,'different original-body wait')
-            row=_wait_row(pid,status,usage,returned)
+            row=_wait_row(pid,status,usage,None)
             self.waited=True; a.receipt['body_wait4']=row
+        returned=clock()
+        if pid: row['returned_ns']=returned
         require(returned<=cutoff,'late original body wait4')
         return self.waited
 
@@ -1590,8 +1625,7 @@ class Custody:
         a=self.a; r=a.receipt
         t0=r['failure_ns']
         no_launch=self.pid is None and not self.set_here
-        if no_launch and t0 is None:
-            # Mount visibility failed before custody began. No retirement clock was started.
+        if t0 is None:
             grace=end=None
         else:
             grace=min(a.deadline,t0+a.cfg['grace_ns']); end=min(a.deadline,t0+a.cfg['reap_ns'])
@@ -1600,6 +1634,7 @@ class Custody:
         r['quarantine']=True
         if no_launch:
             ret['status']='NO_LAUNCH'; return
+        require(end is not None,'missing original refusal timestamp')
         def time_left(): require(clock()<end,'shared retirement cutoff exhausted')
         def in_bound(): require(clock()<=end,'late retirement evidence')
         retirement_error=None
@@ -1642,7 +1677,9 @@ class Custody:
                             except ProcessLookupError: pass
                             in_bound()
                 if not self.waited: require(self.wait_until(end,end),'missing original terminal wait4')
-            require(r['body_wait4'] and r['body_wait4']['returned_ns']<=end,'missing timely original receipt')
+            original=r['body_wait4']
+            require(original and type(original['returned_ns']) is int and original['returned_ns']<=end,
+                    'missing timely original receipt')
             retirement_error=self.drain_adoptees(ret,time_left,in_bound)
             for channel in ('wake','peer'):
                 with independent_check():
@@ -2078,12 +2115,11 @@ def supervise(body, *, entry_ns, deadline_ns, rss_limit, settings, validate_help
             r['cleanup'].append('secondary: '+repr(exc)[:512])
     def close_at_handoff(fn,*args):
         def close(exc_type,primary,traceback):
-            if primary is not None and not hasattr(primary,'refused_ns'):
-                primary.refused_ns=clock()
+            if primary is not None: _stamp_refusal(primary)
             try: fn(*args)
             except BaseException as exc:
                 if primary is None:
-                    if not hasattr(exc,'refused_ns'): exc.refused_ns=clock()
+                    _stamp_refusal(exc)
                     raise
                 r['cleanup'].append('secondary: '+repr(exc)[:512])
         return close
@@ -2155,7 +2191,7 @@ def supervise(body, *, entry_ns, deadline_ns, rss_limit, settings, validate_help
             try: child.retire(sock,wake)
             except BaseException as secondary:
                 ret=r['retirement']; ret.update(status='RETIREMENT_UNCONFIRMED',quarantine=True,
-                        error=str(secondary)[:512],errno=getattr(secondary,'errno',None),observation_ns=clock(),
+                        error=str(secondary)[:512],errno=getattr(secondary,'errno',None),observation_ns=_observation_time(),
                         body_waited=child.waited,wake_eof=child.wake_eof,peer_eof=child.peer_eof)
                 r['quarantine']=True; r['cleanup'].append('retirement: '+repr(secondary)[:512])
                 _record_proc_read_cleanup(r, secondary)
