@@ -26,6 +26,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zlib
 
@@ -48,6 +49,11 @@ MAX_READ_BASES = 1000
 MAX_SAM_BYTES = MAX_BAM_BYTES = 536870912
 MAX_BAI_BYTES = 67108864
 MAX_RESULT_BYTES = 65536
+_MAX_PRIVATE_JSON_BYTES = 65536
+_MAX_CLEANUP_ERRORS = 16
+# Linux UAPI pidfd_send_signal(2), also usable on Python versions that
+# forward flags but do not yet export the symbolic constant.
+_PIDFD_SIGNAL_PROCESS_GROUP = getattr(signal, "PIDFD_SIGNAL_PROCESS_GROUP", 1 << 2)
 MAX_HEADER_BYTES = 1048576
 MAX_RECORD_BYTES = 16777216
 MAX_DECODED_BYTES = 2147483648
@@ -463,7 +469,8 @@ class _InputSnapshot:
             try:
                 os.close(fd)
             except BaseException as error:
-                if failure is None:
+                if failure is None or (isinstance(error, (KeyboardInterrupt, SystemExit))
+                                       and not isinstance(failure, (KeyboardInterrupt, SystemExit))):
                     failure = error
                 if len(notes) < 8:
                     notes.append("_InputSnapshot.close: " + type(error).__name__[:64])
@@ -529,10 +536,13 @@ def _snapshot_inputs(r1: bytes, r2: bytes, input_profile: dict,
             if not intake.is_valid:
                 native_code = intake.to_dict()["canonical_payload"]["diagnostics"][0]["code"]
                 raise _Failure("invalid_input_profile" if native_code == "invalid_profile" else "input_intake_refused")
-            left.flush()
-            right.flush()
-            os.fsync(left.fileno())
-            os.fsync(right.fileno())
+            try:
+                left.flush()
+                right.flush()
+                os.fsync(left.fileno())
+                os.fsync(right.fileno())
+            except OSError:
+                raise _Failure("resource_unavailable") from None
         except BaseException:
             snapshot_failed = True
             raise
@@ -655,7 +665,7 @@ def _owned_size(root, *, index_view=None):
 
 def _private_json(path, value, *, replace=False):
     raw = _canonical(value) + b"\n"
-    _require(len(raw) <= 65536, "resource_limit_exceeded")
+    _require(len(raw) <= _MAX_PRIVATE_JSON_BYTES, "resource_limit_exceeded")
     target = path.with_name(path.name + ".replacement") if replace else path
     def opener(name, flags):
         return os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -1025,7 +1035,43 @@ class _RuntimeTrace:
             _require(observed == identity and actual_name == name, "executor_identity_mismatch")
         self.complete = True
 
-    def _cleanup_status(self, tid, status, usage):
+    @staticmethod
+    def _stop_tracee(tid, time_left, on_cancel):
+        # A retry can only address this tracee before a wait consumes its exit.
+        for _ in range(2):
+            _require(time_left(), "native_execution_failed")
+            try:
+                os.kill(tid, signal.SIGKILL)
+            except ProcessLookupError:
+                return
+            except (KeyboardInterrupt, SystemExit) as error:
+                if on_cancel is None:
+                    raise
+                on_cancel(error)
+            else:
+                return
+
+    def _retiring_event_child(self, tid, time_left, on_cancel):
+        # The wait consumed the event. Read the same stopped tracee's message
+        # before another wait or signal can invalidate it.
+        for _ in range(2):
+            _require(time_left(), "native_execution_failed")
+            child = self.ctypes.c_ulong()
+            try:
+                self._ptrace(0x4201, tid, 0, self.ctypes.byref(child))
+            except (KeyboardInterrupt, SystemExit) as error:
+                if on_cancel is None:
+                    raise
+                on_cancel(error)
+            except _Failure:
+                # SIGKILL can invalidate the message. Group waits also discover children.
+                break
+            else:
+                _require(child.value > 0, "native_execution_failed")
+                return child.value
+        return None
+
+    def _cleanup_status(self, tid, status, usage, time_left, on_cancel):
         if tid not in self.owned_tids:
             self.owned_tids.add(tid)
             self.created_tracees += 1
@@ -1038,71 +1084,115 @@ class _RuntimeTrace:
         _require(os.WIFSTOPPED(status), "native_execution_failed")
         self.tids.add(tid)
         if status >> 16 in (1, 2, 3):
-            child = self.ctypes.c_ulong()
-            try:
-                self._ptrace(0x4201, tid, 0, self.ctypes.byref(child))
-            except _Failure:
-                # SIGKILL can invalidate a queued creation event. The scoped
-                # group wait below still discovers and reaps its child.
-                pass
-            else:
-                _require(child.value > 0, "native_execution_failed")
-                if child.value not in self.owned_tids:
-                    self.owned_tids.add(child.value)
+            child = self._retiring_event_child(tid, time_left, on_cancel)
+            if child is not None:
+                if child not in self.owned_tids:
+                    self.owned_tids.add(child)
                     self.created_tracees += 1
-                self.tids.add(child.value)
-                self.new_tids.add(child.value)
-                try:
-                    os.kill(child.value, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-        try:
-            os.kill(tid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+                self.tids.add(child)
+                self.new_tids.add(child)
+                self._stop_tracee(child, time_left, on_cancel)
+        self._stop_tracee(tid, time_left, on_cancel)
 
-    def kill_and_reap(self, cleanup_deadline=None):
-        if self.leader is None:
-            return
-        end = time.monotonic() + 5 if cleanup_deadline is None else cleanup_deadline
-        _require(type(end) in (int, float) and math.isfinite(end), "native_execution_failed")
+    def _reap_ready(self, end, *, time_left=None, on_cancel=None):
+        # The bootstrap owns a fresh session/process group. Native setpgid/setsid
+        # and untraced clones are refused. A scoped wait also finds children
+        # whose creation events were lost when their parents received SIGKILL.
+        if time_left is None:
+            def time_left():
+                return time.monotonic() < end
+        progress = group_empty = False
+        try:
+            waited, status, usage = os.wait4(-self.leader, os.WNOHANG | self._WALL)
+        except ChildProcessError:
+            group_empty = True
+        else:
+            if waited:
+                self._cleanup_status(waited, status, usage, time_left, on_cancel)
+                progress = True
         for tid in tuple(self.tids):
-            try:
-                os.kill(tid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        group_empty = False
-        while True:
-            progress = False
-            # The bootstrap owns a fresh session/process group. Native
-            # setpgid/setsid and untraced clones are refused before execution.
-            # This wait also finds a child whose creation event was lost when
-            # its parent received SIGKILL. Never consume an unrelated child.
-            try:
-                waited, status, usage = os.wait4(-self.leader, os.WNOHANG | self._WALL)
-            except ChildProcessError:
-                group_empty = True
-            else:
-                group_empty = False
-                if waited:
-                    self._cleanup_status(waited, status, usage)
-                    progress = True
-            for tid in tuple(self.tids):
-                try:
-                    waited, status, usage = os.wait4(tid, os.WNOHANG | self._WALL)
-                except ChildProcessError:
-                    self.tids.discard(tid)
-                    continue
-                if waited:
-                    self._cleanup_status(waited, status, usage)
-                    progress = True
-            if group_empty and not self.tids:
-                return
             if time.monotonic() >= end:
                 break
-            if not progress:
-                time.sleep(0.001)
-        raise _Failure("native_execution_failed")
+            try:
+                waited, status, usage = os.wait4(tid, os.WNOHANG | self._WALL)
+            except ChildProcessError:
+                self.tids.discard(tid)
+                continue
+            if waited:
+                self._cleanup_status(waited, status, usage, time_left, on_cancel)
+                progress = True
+        return group_empty and not self.tids, progress
+
+    def kill_and_reap(self, cleanup_deadline=None, *, require_time_on_entry=False):
+        self.retirement_verified = False
+        if self.leader is None:
+            return
+        cancellation = None
+
+        def remember(error):
+            nonlocal cancellation
+            if cancellation is None:
+                cancellation = error
+
+        def read_clock():
+            # Retry an interrupted clock read once. Without a timestamp we
+            # cannot admit another wait within the original budget.
+            for _ in range(2):
+                try:
+                    return time.monotonic()
+                except (KeyboardInterrupt, SystemExit) as error:
+                    remember(error)
+            return None
+
+        def time_left():
+            observed = read_clock()
+            return observed is not None and observed < end
+
+        try:
+            end = cleanup_deadline
+            if end is None:
+                start = read_clock()
+                _require(start is not None, "native_execution_failed")
+                end = start + 5
+            _require(type(end) in (int, float) and math.isfinite(end), "native_execution_failed")
+            allow_expired_wait = False
+            if not require_time_on_entry and not self.tids and self.leader_exit is not None:
+                # A known expired entry still admits one nonblocking group wait.
+                entry = read_clock()
+                _require(entry is not None, "native_execution_failed")
+                allow_expired_wait = entry >= end
+            for tid in tuple(self.tids):
+                self._stop_tracee(tid, time_left, remember)
+            while allow_expired_wait or time_left():
+                try:
+                    empty, progress = self._reap_ready(end, time_left=time_left, on_cancel=remember)
+                    if empty and allow_expired_wait:
+                        # The recorded leader exit and this ECHILD complete the proof.
+                        self.retirement_verified = True
+                        break
+                    if empty:
+                        completed = read_clock()
+                        self.retirement_verified = (self.leader_exit is not None
+                                                    and completed is not None and completed <= end)
+                        break
+                    remaining = end - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    if not progress:
+                        time.sleep(min(0.001, remaining))
+                except (KeyboardInterrupt, SystemExit) as error:
+                    remember(error)
+                    if not time_left():
+                        break
+                allow_expired_wait = False
+            _require(self.retirement_verified, "native_execution_failed")
+        except (OSError, _Failure) as cleanup_error:
+            if cancellation is None:
+                raise
+            cancellation.add_note("trace retirement not verified: " + type(cleanup_error).__name__)
+            raise cancellation from cleanup_error
+        if cancellation is not None:
+            raise cancellation
 
     def receipt(self):
         return {"method": "ptrace-syscall-image-binding-v1",
@@ -1127,7 +1217,8 @@ class _RuntimeTrace:
             try:
                 os.close(fd)
             except BaseException as error:
-                if failure is None:
+                if failure is None or (isinstance(error, (KeyboardInterrupt, SystemExit))
+                                       and not isinstance(failure, (KeyboardInterrupt, SystemExit))):
                     failure = error
                 if len(notes) < 8:
                     notes.append("_RuntimeTrace.close: " + type(error).__name__[:64])
@@ -1254,17 +1345,41 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
     proc, usage, code, trace = None, None, None, None
     initiating_error = None
     reaped, killed_at, last_disk = False, None, started
+    leader_may_be_reaped = False
+    leader_pin = None
     last_usage, members = started - 0.025, []
     cleanup_errors, trace_reaping_verified = [], False
+    omitted_errors = 0
+    retirement_cancellation = None
     cleanup_deadline = None
     remaining_group_member_ids, group_exit_verified = None, False
 
     def note_cleanup_failure(stage, error):
+        nonlocal retirement_cancellation, omitted_errors
+        if retirement_cancellation is None and isinstance(error, (KeyboardInterrupt, SystemExit)):
+            retirement_cancellation = error
+        if len(cleanup_errors) >= _MAX_CLEANUP_ERRORS:
+            omitted_errors += 1
+            return
         cleanup_errors.append({
             "stage": stage, "exception_type": type(error).__name__,
             "diagnostic": error.code if isinstance(error, _Failure) else "native_execution_failed",
             "errno": error.errno if isinstance(error, OSError) else None,
         })
+
+    def cleanup_time(*, retry_before=None):
+        # One retry can recover a timestamp without replacing the first
+        # cancellation. Retrying an admission requires time still available.
+        for attempt in range(2):
+            try:
+                observed = time.monotonic()
+            except (KeyboardInterrupt, SystemExit) as clock_error:
+                note_cleanup_failure("cleanup_clock", clock_error)
+            else:
+                if attempt and retry_before is not None and observed >= retry_before:
+                    return None
+                return observed
+        return None
 
     bootstrap_argv = [sys.executable, "-I", "-S", "-B", "-c", _NATIVE_BOOTSTRAP,
                       str(cpu), str(limits.address_space_bytes), str(cpu_limit), str(limits.file_bytes),
@@ -1288,6 +1403,43 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                                     start_new_session=True, pass_fds=pass_fds)
             if trace is not None:
                 trace.start(proc.pid)
+            else:
+                # Pin before our first consuming wait. A later lookup by PID
+                # cannot recover this identity after an interrupted wait4.
+                # Python runs SIGINT handlers on the main thread even if a
+                # different thread receives the OS signal. Defer its handler
+                # through the store so the finalizer always owns a returned fd.
+                previous = signal.getsignal(signal.SIGINT)
+                defer = threading.current_thread() is threading.main_thread() and callable(previous)
+                pending = None
+
+                def defer_interrupt(signum, frame):
+                    nonlocal pending
+                    try:
+                        previous(signum, frame)
+                    except BaseException as interrupt:
+                        if pending is None:
+                            pending = interrupt
+                        else:
+                            note_cleanup_failure("leader_pidfd_handoff", interrupt)
+
+                try:
+                    if defer:
+                        signal.signal(signal.SIGINT, defer_interrupt)
+                    try:
+                        leader_pin = os.pidfd_open(proc.pid)
+                    except OSError:
+                        pass  # Without the pin, ambiguous retirement still refuses a retry.
+                finally:
+                    if defer:
+                        try:
+                            signal.signal(signal.SIGINT, previous)
+                        except BaseException as restore_error:
+                            if pending is None:
+                                raise
+                            note_cleanup_failure("leader_pidfd_restore", restore_error)
+                        if pending is not None:
+                            raise pending
             for stream, target, name, maximum in (
                 (proc.stdout, out, "stdout_bytes", limits.stdout_bytes),
                 (proc.stderr, err, "stderr_bytes", limits.stderr_bytes),
@@ -1295,7 +1447,11 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                 os.set_blocking(stream.fileno(), False)
                 selector.register(stream, selectors.EVENT_READ, (target, name, maximum))
             while True:
-                events = trace.drain() if trace is not None else 0
+                events = 0
+                if trace is not None:
+                    leader_may_be_reaped = True
+                    events = trace.drain()
+                    leader_may_be_reaped = trace.leader_exit is not None
                 pause = (0 if events else 0.001) if trace is not None else 0.025
                 for key, _ in selector.select(timeout=pause):
                     part = os.read(key.fileobj.fileno(), 65536)
@@ -1318,7 +1474,9 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                             proc.returncode = trace.leader_exit
                             receipt["exit_code"] = proc.returncode
                     else:
+                        leader_may_be_reaped = True
                         pid, wait_status, child_usage = os.wait4(proc.pid, os.WNOHANG)
+                        leader_may_be_reaped = bool(pid)
                         if pid:
                             reaped, just_reaped, usage = True, True, child_usage
                             proc.returncode = os.waitstatus_to_exitcode(wait_status)
@@ -1377,25 +1535,111 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
         receipt["diagnostic"] = diagnostic
         if proc is not None:
             if cleanup_deadline is None:
-                cleanup_deadline = time.monotonic() + 5
-            try:
-                _signal_group(proc.pid, signal.SIGKILL)
-            except (OSError, _Failure) as cleanup_error:
-                note_cleanup_failure("signal_group", cleanup_error)
+                start_cleanup = killed_at if killed_at is not None else cleanup_time()
+                if start_cleanup is not None:
+                    cleanup_deadline = start_cleanup + 5
+            require_retirement_time = False
+            allow_cutoff_wait = False
+            ambiguous_direct_wait = trace is None and leader_may_be_reaped and not reaped
+
+            def can_signal_pin():
+                if cleanup_deadline is None:
+                    return False
+                now = cleanup_time(retry_before=cleanup_deadline)
+                return now is not None and now < cleanup_deadline
+
+            for attempt in range(2):
+                if ambiguous_direct_wait:
+                    # No consuming wait has completed in Python. Only a live
+                    # waitable child on the original pin can authorize a stop.
+                    if leader_pin is None:
+                        break
+                    if not can_signal_pin():
+                        require_retirement_time = True
+                        break
+                    try:
+                        status = os.waitid(os.P_PIDFD, leader_pin, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                    except (OSError, KeyboardInterrupt, SystemExit) as pin_error:
+                        note_cleanup_failure("leader_pidfd_proof", pin_error)
+                        break
+                    if status is not None:
+                        break
+                    if not can_signal_pin():
+                        require_retirement_time = True
+                        break
+                    try:
+                        # start_new_session made this child its session and group
+                        # leader. The kernel signals that pinned group directly.
+                        signal.pidfd_send_signal(leader_pin, signal.SIGKILL, None, _PIDFD_SIGNAL_PROCESS_GROUP)
+                    except (KeyboardInterrupt, SystemExit) as pin_error:
+                        note_cleanup_failure("signal_group", pin_error)
+                        require_retirement_time = True
+                        continue
+                    except (OSError, _Failure) as pin_error:
+                        note_cleanup_failure("signal_group", pin_error)
+                        if isinstance(pin_error, OSError) and pin_error.errno == errno.EINVAL and can_signal_pin():
+                            # Older kernels support only the exact leader.
+                            try:
+                                signal.pidfd_send_signal(leader_pin, signal.SIGKILL)
+                            except (OSError, KeyboardInterrupt, SystemExit) as leader_error:
+                                note_cleanup_failure("leader_pidfd_retry", leader_error)
+                    break
+                try:
+                    _signal_group(proc.pid, signal.SIGKILL)
+                except (KeyboardInterrupt, SystemExit) as cleanup_error:
+                    note_cleanup_failure("signal_group", cleanup_error)
+                    # A second attempt is safe while this unreaped direct child
+                    # still owns the group ID and the original cleanup budget lasts.
+                    if attempt == 0 and not leader_may_be_reaped and cleanup_deadline is not None:
+                        retry_at = cleanup_time(retry_before=cleanup_deadline)
+                        if retry_at is not None and retry_at < cleanup_deadline:
+                            continue
+                        # The existing untraced contract allows one nonblocking
+                        # observation exactly at the cutoff after a single
+                        # interrupted signal and an uninterrupted clock read.
+                        allow_cutoff_wait = trace is None and not reaped and retry_at == cleanup_deadline
+                    require_retirement_time = True
+                except (OSError, _Failure) as cleanup_error:
+                    note_cleanup_failure("signal_group", cleanup_error)
+                break
             if trace is not None:
                 try:
-                    trace.kill_and_reap(cleanup_deadline)
-                except (OSError, _Failure) as cleanup_error:
+                    _require(cleanup_deadline is not None, "native_execution_failed")
+                    if require_retirement_time:
+                        trace.kill_and_reap(cleanup_deadline, require_time_on_entry=True)
+                    else:
+                        trace.kill_and_reap(cleanup_deadline)
+                except (OSError, _Failure, KeyboardInterrupt, SystemExit) as cleanup_error:
                     note_cleanup_failure("kill_and_reap", cleanup_error)
+                    trace_reaping_verified = getattr(trace, "retirement_verified", False)
                 else:
-                    trace_reaping_verified = trace.leader is not None
+                    trace_reaping_verified = trace.leader is not None and trace.leader_exit is not None
                 usage = trace.leader_usage
                 proc.returncode = trace.leader_exit
                 reaped = proc.returncode is not None
                 receipt["exit_code"] = proc.returncode
             else:
                 wait_leader, wait_children, observe_group = not reaped, True, True
-                while True:
+                # The signal retry and retirement have separate admissions.
+                # Skipping a retry without a timestamp keeps the cutoff but
+                # disallows the exceptional observation at or after it.
+                first_observation = not require_retirement_time
+                while cleanup_deadline is not None:
+                    before_wait = cleanup_time(retry_before=cleanup_deadline)
+                    if before_wait is None:
+                        break
+                    # Normal shutdown can use all of its budget with the leader
+                    # reaped and one adopted child still awaiting its final wait.
+                    confirm_initial_group = first_observation and reaped and before_wait >= cleanup_deadline
+                    if before_wait > cleanup_deadline and not confirm_initial_group:
+                        break
+                    # A normal sleep may finish exactly at the cutoff. Keep
+                    # that nonblocking wait and the explicit signal-retry case.
+                    if (not first_observation and before_wait == cleanup_deadline
+                            and retirement_cancellation is not None and not allow_cutoff_wait):
+                        break
+                    first_observation = False
+                    wait_interrupted = False
                     if wait_children:
                         try:
                             waited, wait_status, child_usage = os.wait4(-proc.pid, os.WNOHANG)
@@ -1403,35 +1647,61 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                             if wait_leader:
                                 note_cleanup_failure("leader_wait", cleanup_error)
                                 wait_leader = False
+                        except (KeyboardInterrupt, SystemExit) as cleanup_error:
+                            # wait4 may already have consumed a child's status.
+                            remaining_group_member_ids = None
+                            note_cleanup_failure("group_child_wait", cleanup_error)
+                            wait_interrupted = True
                         except (OSError, _Failure) as cleanup_error:
                             note_cleanup_failure("group_child_wait", cleanup_error)
                             wait_children = wait_leader = False
                         else:
+                            if waited:
+                                # Only a fresh scan can describe group membership
+                                # after a child status has been consumed.
+                                remaining_group_member_ids = None
                             if waited == proc.pid:
                                 reaped, usage = True, child_usage
                                 proc.returncode = os.waitstatus_to_exitcode(wait_status)
                                 receipt["exit_code"] = proc.returncode
                                 wait_leader = False
+                    confirm_initial_group = confirm_initial_group and not wait_interrupted
                     if observe_group:
+                        if not confirm_initial_group:
+                            before_scan = cleanup_time(retry_before=cleanup_deadline)
+                            if before_scan is None or before_scan > cleanup_deadline or (
+                                    require_retirement_time and before_scan == cleanup_deadline and not allow_cutoff_wait):
+                                break
                         try:
                             _, _, remaining_group_member_ids = _group_usage(proc.pid)
+                        except (KeyboardInterrupt, SystemExit) as cleanup_error:
+                            remaining_group_member_ids = None
+                            note_cleanup_failure("group_observation", cleanup_error)
                         except (OSError, _Failure) as cleanup_error:
                             remaining_group_member_ids = None
                             note_cleanup_failure("group_observation", cleanup_error)
                             observe_group = False
                         else:
                             if not remaining_group_member_ids:
+                                if not confirm_initial_group:
+                                    after_scan = cleanup_time(retry_before=cleanup_deadline)
+                                    if after_scan is None or after_scan > cleanup_deadline:
+                                        break
                                 group_exit_verified = True
                                 observe_group = False
-                    if not wait_leader and not observe_group:
+                    if not wait_leader and not observe_group and not wait_interrupted:
                         break
-                    if time.monotonic() >= cleanup_deadline:
-                        if wait_leader:
-                            note_cleanup_failure("leader_wait", _Failure("native_execution_failed"))
-                        if observe_group:
-                            note_cleanup_failure("group_wait", _Failure("native_execution_failed"))
+                    before_sleep = cleanup_time()
+                    if before_sleep is None or before_sleep >= cleanup_deadline:
                         break
-                    time.sleep(0.01)
+                    try:
+                        time.sleep(min(0.01, cleanup_deadline - before_sleep))
+                    except (KeyboardInterrupt, SystemExit) as cleanup_error:
+                        note_cleanup_failure("group_wait", cleanup_error)
+                if wait_leader:
+                    note_cleanup_failure("leader_wait", _Failure("native_execution_failed"))
+                if observe_group:
+                    note_cleanup_failure("group_wait", _Failure("native_execution_failed"))
             if usage is not None:
                 receipt["final_maxrss_bytes"] = int(usage.ru_maxrss) * 1024
                 receipt["user_seconds"], receipt["system_seconds"] = usage.ru_utime, usage.ru_stime
@@ -1445,19 +1715,49 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
         raise initiating_error from None
     finally:
         active_error = initiating_error
+        # An interruption during group cleanup may already be unwinding this
+        # command. A successful command can run inside an unrelated caller's except.
+        escaping_error = sys.exc_info()[1] if active_error is not None else None
         finalization_error = None
-        receipt["wall_seconds"] = round(time.monotonic() - started, 6)
+        if retirement_cancellation is None and isinstance(escaping_error, (KeyboardInterrupt, SystemExit)):
+            retirement_cancellation = escaping_error
+        finished = cleanup_time()
+        receipt["wall_seconds"] = round(finished - started, 6) if finished is not None else None
+        cleanup_cancellation = retirement_cancellation
+        if cleanup_cancellation is not None:
+            receipt["status"] = "FAIL"
+            receipt.setdefault("diagnostic", "native_execution_failed")
+        if proc is not None:
+            closers = [(proc.stdout.close, "stdout_close"), (proc.stderr.close, "stderr_close")]
+            if leader_pin is not None:
+                closers.append((lambda: os.close(leader_pin), "leader_pidfd_close"))
+            for close, stage in closers:
+                try:
+                    close()
+                except BaseException as cleanup_error:
+                    note_cleanup_failure(stage, cleanup_error)
+                    receipt["status"] = "FAIL"
+                    receipt.setdefault("diagnostic", "native_execution_failed")
+                    if isinstance(cleanup_error, (KeyboardInterrupt, SystemExit)) and cleanup_cancellation is None:
+                        cleanup_cancellation = cleanup_error
+                    if active_error is None and finalization_error is None:
+                        finalization_error = cleanup_error
         if trace is not None:
-            receipt["runtime_binding"] = trace.receipt()
-            try:
-                trace.close()
-            except BaseException as cleanup_error:
-                note_cleanup_failure("trace_close", cleanup_error)
-                receipt["status"] = "FAIL"
-                receipt.setdefault("diagnostic", cleanup_error.code
-                                   if isinstance(cleanup_error, _Failure) else "native_execution_failed")
-                if active_error is None:
-                    finalization_error = cleanup_error
+            for stage in ("trace_receipt", "trace_close"):
+                try:
+                    if stage == "trace_receipt":
+                        receipt["runtime_binding"] = trace.receipt()
+                    else:
+                        trace.close()
+                except BaseException as cleanup_error:
+                    note_cleanup_failure(stage, cleanup_error)
+                    if isinstance(cleanup_error, (KeyboardInterrupt, SystemExit)) and cleanup_cancellation is None:
+                        cleanup_cancellation = cleanup_error
+                    receipt["status"] = "FAIL"
+                    receipt.setdefault("diagnostic", cleanup_error.code
+                                       if isinstance(cleanup_error, _Failure) else "native_execution_failed")
+                    if active_error is None and finalization_error is None:
+                        finalization_error = cleanup_error
         if cleanup_errors:
             receipt["cleanup_failure"] = {
                 "status": "FAIL", "errors": cleanup_errors,
@@ -1471,7 +1771,12 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                 "group_exit_verified": group_exit_verified if trace is None else None,
                 "unreaped_leader_pid": proc.pid if proc is not None and not reaped else None,
             }
-        preserved_error = active_error if active_error is not None else finalization_error
+            if omitted_errors:
+                receipt["cleanup_failure"]["omitted_errors"] = omitted_errors
+        first_cancellation = (active_error if isinstance(active_error, (KeyboardInterrupt, SystemExit))
+                              else cleanup_cancellation)
+        preserved_error = (first_cancellation if first_cancellation is not None else
+                           active_error if active_error is not None else finalization_error)
         if preserved_error is not None:
             try:
                 notes = getattr(preserved_error, "__notes__", [])
@@ -1482,9 +1787,16 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
             except BaseException:
                 pass
         try:
+            # Leave room for the command and its final retirement evidence. A
+            # bounded number of rows can still exceed the remaining byte budget.
+            while cleanup_errors and len(_canonical(receipt)) + 1 > _MAX_PRIVATE_JSON_BYTES:
+                cleanup_errors.pop()
+                omitted_errors += 1
+                receipt["cleanup_failure"]["omitted_errors"] = omitted_errors
             _private_json(stdout_path.with_name(stdout_path.name + ".receipt.json"), receipt)
         except BaseException as storage_error:
-            if preserved_error is None:
+            if preserved_error is None or (
+                    isinstance(storage_error, (KeyboardInterrupt, SystemExit)) and first_cancellation is None):
                 raise
             try:
                 notes = getattr(preserved_error, "__notes__", [])
@@ -1492,6 +1804,8 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     preserved_error.add_note("_run_native.receipt: " + type(storage_error).__name__[:64])
             except BaseException:
                 pass
+        if first_cancellation is not None and first_cancellation is not escaping_error:
+            raise first_cancellation
         if finalization_error is not None:
             raise finalization_error
     return receipt
@@ -1765,7 +2079,8 @@ class _IndexView:
                 try:
                     os.close(fd)
                 except BaseException as error:
-                    if failure is None:
+                    if failure is None or (isinstance(error, (KeyboardInterrupt, SystemExit))
+                                           and not isinstance(failure, (KeyboardInterrupt, SystemExit))):
                         failure = error
                     if len(notes) < 8:
                         notes.append("_IndexView.close: " + type(error).__name__[:64])
@@ -1901,7 +2216,8 @@ class _ObservedResources:
             try:
                 os.close(fd)
             except BaseException as error:
-                if failure is None:
+                if failure is None or (isinstance(error, (KeyboardInterrupt, SystemExit))
+                                       and not isinstance(failure, (KeyboardInterrupt, SystemExit))):
                     failure = error
                 if len(notes) < 8:
                     notes.append("_ObservedResources.close: " + type(error).__name__[:64])
@@ -3418,6 +3734,9 @@ def align_paired_fastq(
             try:
                 observed.index_view.close()
             except BaseException as cleanup_error:
+                if (isinstance(cleanup_error, (KeyboardInterrupt, SystemExit))
+                        and not isinstance(error, (KeyboardInterrupt, SystemExit))):
+                    raise cleanup_error from error
                 try:
                     notes = getattr(error, "__notes__", [])
                     if type(notes) is list and len(notes) < 8:
@@ -3509,15 +3828,19 @@ def align_paired_fastq(
         _final_identity_readback(bindings, observed)
         _remaining(deadline)
         owners, snapshot, observed = (snapshot, observed), None, None
-        cleanup_error, notes = None, []
+        cleanup_error, cancellation, notes = None, None, []
         for owner in owners:
             try:
                 owner.close()
             except BaseException as error:
+                if isinstance(error, (KeyboardInterrupt, SystemExit)) and cancellation is None:
+                    cancellation = error
                 if cleanup_error is None:
                     cleanup_error = error
                 notes.append("align_paired_fastq.preseal_" + type(owner).__name__
                              + ": " + type(error).__name__[:64])
+        if cancellation is not None:
+            cleanup_error = cancellation
         if cleanup_error is not None:
             try:
                 retained = getattr(cleanup_error, "__notes__", [])
@@ -3549,6 +3872,9 @@ def align_paired_fastq(
                 try:
                     owner.close()
                 except BaseException as cleanup_error:
+                    if (isinstance(cleanup_error, (KeyboardInterrupt, SystemExit))
+                            and not isinstance(preserved_error, (KeyboardInterrupt, SystemExit))):
+                        preserved_error = cleanup_error
                     notes.append("align_paired_fastq.failure_" + type(owner).__name__
                                  + ": " + type(cleanup_error).__name__[:64])
         if preserved_error is not None:
@@ -3559,6 +3885,8 @@ def align_paired_fastq(
                         preserved_error.add_note(note)
             except BaseException:
                 pass
+        if preserved_error is not initiating_error:
+            raise preserved_error from initiating_error
     result = _refusal(refusal_code, initiating_error=initiating_error)
     if workspace is not None:
         try:
