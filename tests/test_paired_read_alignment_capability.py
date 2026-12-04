@@ -452,11 +452,12 @@ def _fixture_kill_exact(pid,end):
             except ProcessLookupError: pass
 
 def _fixture_retire_adopted(end):
-    with open(f'/proc/self/task/{os.getpid()}/children','rb') as f:
-        path=f.name
+    path=f'/proc/self/task/{os.getpid()}/children'
     retired=0
     signaled = set()
+    started = False
     while time.monotonic()<end:
+        started = True
         with open(path,'rb') as f: raw=f.read(8193)
         if len(raw)>8192: raise AssertionError('fixture descendant set too large')
         children=[int(x) for x in raw.split()]
@@ -497,6 +498,8 @@ def _fixture_retire_adopted(end):
         remaining = end - time.monotonic()
         if remaining > 0 and not progress:
             time.sleep(min(.005, remaining))
+    if not started:
+        raise AssertionError('fixture retirement unverified: deadline reached before first descendant census')
     raise AssertionError('fixture descendants did not retire')
 
 def _fixture_exit_failure(label, error):
@@ -1832,6 +1835,28 @@ fixtures['_fixture_own_terminal_probe'](probe)
         self.assertIs(caught.exception,cancelled)
         self.assertIn('fixture owner confirmed descendant retirement after escalation',cancelled.__notes__)
 
+    def test_owner_reports_retirement_unverified_when_first_census_has_no_budget(self):
+        stamp = struct.pack('!d', 100.0)
+        for delay in (4.75, 5.0):
+            with self.subTest(delay=delay):
+                def wait_for_notification(pid, end, *, cancelled):
+                    self.assertEqual(pid, 51001)
+                    self.assertTrue(cancelled())
+                    return None
+
+                with patch.dict(globals(), _fixture_wait=wait_for_notification,
+                                _fixture_adopt_orphans=lambda: None,
+                                _fixture_poll=lambda *_: {5: select.POLLIN}), \
+                     patch.object(os, 'fork', return_value=51001), patch.object(os, 'read', return_value=stamp), \
+                     patch.object(signal, 'pthread_sigmask'), patch.object(signal, 'signal'), \
+                     patch.object(time, 'monotonic', return_value=100.0 + delay), \
+                     patch('builtins.open') as census, patch(__name__+'._fixture_kill_exact') as stop, \
+                     patch.object(os, 'waitid') as prove, patch.object(os, 'waitpid') as reap, \
+                     self.assertRaisesRegex(AssertionError, 'retirement unverified: deadline reached before first descendant census'):
+                    _fixture_own_terminal_probe(self.fail, cancel_fd=5)
+                for operation in (census, stop, prove, reap):
+                    operation.assert_not_called()
+
     def test_direct_watchdog_owner_retires_stalled_tree_after_cancellation_eof(self):
         def drive():
             caller=os.getpid()
@@ -3083,6 +3108,93 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                                   [(row['stage'], row['exception_type']) for row in cleanup['errors']])
                 self.assertIsNone(cleanup['unreaped_leader_pid'])
                 self.assertEqual(cleanup['remaining_tracee_ids'], [])
+
+    def test_interrupted_direct_wait_retries_only_on_the_live_original_leader_pin(self):
+        pid, pin = 42001, 73
+        usage = SimpleNamespace(ru_maxrss=0, ru_utime=0, ru_stime=0)
+        for case in ("live", "consumed", "terminal", "probe failed", "probe interrupted",
+                     "cutoff before proof", "cutoff after proof", "pin unavailable"):
+            with self.subTest(case=case), ExitStack() as stack:
+                work = self.work / case
+                work.mkdir()
+                now, cutoff = 100, 105
+                first, second = KeyboardInterrupt("direct wait"), SystemExit("group signal")
+                terminal = case == "terminal"
+                consumed = False
+                events = []
+                stream = SimpleNamespace(fileno=lambda: 7, close=lambda: None)
+                proc = SimpleNamespace(pid=pid, stdout=stream, stderr=stream)
+
+                def wait(target, flags):
+                    nonlocal consumed
+                    if target == pid:
+                        consumed = case == "consumed"
+                        raise first
+                    self.assertEqual((target, flags), (-pid, os.WNOHANG))
+                    if consumed: raise ChildProcessError()
+                    if terminal:
+                        consumed = True
+                        return pid, 0 if case == "terminal" else signal.SIGKILL, usage
+                    return 0, 0, usage
+
+                def signal_group(group, sig):
+                    nonlocal now
+                    self.assertEqual((group, sig), (pid, signal.SIGKILL))
+                    events.append("group signal")
+                    if case == "cutoff before proof": now = cutoff
+                    raise second
+
+                def observe(kind, fd, flags):
+                    nonlocal now
+                    self.assertEqual((kind, fd, flags), (os.P_PIDFD, pin, os.WEXITED | os.WNOHANG | os.WNOWAIT))
+                    self.assertLess(now, cutoff)
+                    events.append("probe")
+                    if consumed: raise ChildProcessError()
+                    if case == "probe failed": raise OSError(5, "wait unavailable")
+                    if case == "probe interrupted": raise SystemExit("proof interrupted")
+                    if case == "cutoff after proof": now = cutoff
+                    return SimpleNamespace(si_pid=pid) if terminal else None
+
+                def signal_leader(fd, sig):
+                    nonlocal terminal
+                    self.assertEqual((fd, sig), (pin, signal.SIGKILL))
+                    self.assertLess(now, cutoff)
+                    events.append("pinned signal")
+                    terminal = True
+
+                def sleep(_delay):
+                    nonlocal now
+                    now = cutoff
+
+                stack.enter_context(patch.object(self.api.subprocess, "Popen", return_value=proc))
+                selector = stack.enter_context(patch.object(self.api.selectors, "DefaultSelector"))
+                selector.return_value.__enter__.return_value.select.return_value = []
+                stack.enter_context(patch.object(os, "set_blocking"))
+                opened = stack.enter_context(patch.object(os, "pidfd_open", return_value=pin,
+                    side_effect=OSError(24, "pin unavailable") if case == "pin unavailable" else None))
+                closed = stack.enter_context(patch.object(os, "close"))
+                stack.enter_context(patch.object(os, "wait4", side_effect=wait))
+                stack.enter_context(patch.object(os, "waitid", side_effect=observe))
+                stack.enter_context(patch.object(signal, "pidfd_send_signal", side_effect=signal_leader))
+                stack.enter_context(patch.object(self.api, "_signal_group", side_effect=signal_group))
+                stack.enter_context(patch.object(self.api, "_group_usage",
+                    side_effect=lambda _: (0, 0, [] if consumed else [pid])))
+                stack.enter_context(patch.object(self.api, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep)))
+                with self.assertRaises(KeyboardInterrupt) as caught:
+                    self.api._run_native([sys.executable, "-c", "pass"], cwd=work, deadline=cutoff,
+                        limits=self.small_limits(), stdout_path=work/"out", stderr_path=work/"err")
+                self.assertIs(caught.exception, first)
+                expected = ["group signal"]
+                if case not in ("cutoff before proof", "pin unavailable"): expected.append("probe")
+                if case == "live": expected.append("pinned signal")
+                self.assertEqual(events, expected)
+                opened.assert_called_once_with(pid)
+                if case == "pin unavailable": closed.assert_not_called()
+                else: closed.assert_called_once_with(pin)
+                receipt = json.loads((work/"out.receipt.json").read_bytes())
+                self.assertEqual(receipt["status"], "FAIL")
+                self.assertEqual(receipt["exit_code"], -signal.SIGKILL if case == "live" else
+                                 0 if case == "terminal" else None)
 
     def test_interrupted_child_wait_requires_fresh_membership_evidence(self):
         leader, adopted = 42001, 42002
@@ -7914,7 +8026,6 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
         # unit controls, not execution of the published reference/executor.
         calls, control_workspaces = [], []
         observed_cpu = 7
-        affinity = {observed_cpu}
         native_streams = {key: path.read_bytes() for key, path in paths.items()}
         native_sam_bytes = header(coordinate=False) + b"".join(sam_record(row) for row in records)
 
@@ -7934,7 +8045,6 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 CONTIGS, copy.deepcopy(accepted["reference_binding"]),
                 copy.deepcopy(accepted["executor_binding"]), (), index_prefix, descriptors, index_view)
             observed.cpu = observed_cpu
-            affinity.add(3)
             return observed
 
         def materialize_controls(profiles, workspace, label, argv, deadline, kind="control",
@@ -8202,6 +8312,19 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
 
         # Isolate the retained replaced-output oracle from the owner-cleanup runs.
         calls.clear()
+        affinity = {observed_cpu}
+
+        def observe_before_affinity_change(*args):
+            captured = self.api.os.sched_getaffinity(0)
+            self.assertEqual(captured, {7})
+            observed = observed_controls(*args)
+            observed.cpu = min(captured)
+            affinity.add(3)
+            return observed
+
+        def dispatch_after_affinity_change(*args, **kwargs):
+            self.assertEqual(self.api.os.sched_getaffinity(0), {3, 7})
+            return materialize_controls(*args, **kwargs)
 
         def replace_after_validation(observed, deadline):
             promoted_path = observed.index_prefix.parent / "alignment.bam"
@@ -8210,8 +8333,8 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
 
         with ExitStack() as stack:
             stack.enter_context(patch.object(self.api.os, "sched_getaffinity", side_effect=lambda _: set(affinity)))
-            stack.enter_context(patch.object(self.api, "_observe_resources", side_effect=observed_controls))
-            stack.enter_context(patch.object(self.api, "_command", side_effect=materialize_controls))
+            stack.enter_context(patch.object(self.api, "_observe_resources", side_effect=observe_before_affinity_change))
+            stack.enter_context(patch.object(self.api, "_command", side_effect=dispatch_after_affinity_change))
             stack.enter_context(patch.object(self.api, "_capacity", return_value=None))
             stack.enter_context(patch.object(self.api, "_verify_resources", side_effect=replace_after_validation))
             stack.enter_context(patch.object(self.api, "_run_native",

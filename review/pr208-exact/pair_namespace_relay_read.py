@@ -14,6 +14,7 @@ import supervisor_namespace_overlap_v2 as s
 import namespace_boundary as ns
 from stage2_relay_contract import READER_CUTOFF_NS,paired_scratch_name
 from stage2_postgrant_relay_v2 import PostGrantRelay,connect_unix
+from stage2_relay_channel import close_guard
 import headroom_diagnostic
 import busy_overlap_trial
 from reader_evidence_binding import verify
@@ -75,7 +76,7 @@ def reader(unit,root,role,tx,shared,owner,nsdev,nsino,cgroup):
             return connect_unix(endpoint,expected_uid=1000,listener_uid=0,**kw)
         relay=PostGrantRelay(connect,gh=inv.GH,admit=limit,check=limit.check_alive,
                             deadline=(deadline-s.TIMING['reap_ns'])/1e9,shared_deadline=True)
-        try:
+        with close_guard(relay.close, 'reader relay close'):
             raw_digests=[]
             def capture(*a,**kw):
                 received=relay(*a,**kw)
@@ -90,7 +91,6 @@ def reader(unit,root,role,tx,shared,owner,nsdev,nsino,cgroup):
             snap['raw_transport_sha256']=raw_digests
             limit.check_alive()
             return inv.save(path/'QUALIFIED_SNAPSHOT.json',snap)
-        finally: relay.close()
     original=s.Measurement.exit_transition
     def annotated(scan,pid,before,after):
         try: return original(scan,pid,before,after)
@@ -133,9 +133,20 @@ def reader(unit,root,role,tx,shared,owner,nsdev,nsino,cgroup):
         os.close(shared)
 
 def checkpoint(p,raw):
-    with p.open('xb') as f:
-        if f.write(raw)!=len(raw): raise OSError('incomplete checkpoint write')
-        f.flush();os.fsync(f.fileno())
+    primary=None
+    try:
+        with p.open('xb') as f:
+            try:
+                if f.write(raw)!=len(raw): raise OSError('incomplete checkpoint write')
+                f.flush();os.fsync(f.fileno())
+            except BaseException as exc:
+                primary=exc
+                raise
+    except BaseException as exc:
+        if primary is None or exc is primary: raise
+        primary.add_note('checkpoint stream close failed: '+type(exc).__name__)
+    if primary is not None:
+        raise primary
 
 def publish_phase(root,role,raw,observation):
     report=root/(role+'-full.json')
@@ -165,6 +176,8 @@ def refuse(path,message,raw,*,cause=None,cleanup=()):
         os.link(pending,path)
     except OSError as storage:
         refusal.add_note('refusal checkpoint failed: '+type(storage).__name__)
+        for note in getattr(storage,'__notes__',()):
+            refusal.add_note(note)
     else:
         try: pending.unlink()
         except OSError as storage:
@@ -202,17 +215,8 @@ def no_children():
         return True
     return False
 
-@contextmanager
 def publisher_pipe(stream,name):
-    try:
-        yield
-    except BaseException as primary:
-        try: stream.close()
-        except BaseException as cleanup:
-            primary.add_note('publisher '+name+' close failed: '+type(cleanup).__name__)
-        raise
-    else:
-        stream.close()
+    return close_guard(stream.close,'publisher '+name+' close')
 
 @contextmanager
 def defer_launch_sigint():

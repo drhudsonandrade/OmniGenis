@@ -1667,29 +1667,45 @@ class Custody:
                 else:
                     secondary(error)
         if self.pid is not None:
-            if not self.waited and clock()<grace:
-                self.wait_until(grace,end)
-            if not self.waited:
-                time_left()
-                if not self.reap(end) and self.pin is not None:
-                    try:
-                        _root_view(a,before=time_left); proof=self.pin.retirement_proof(a,time_left)
-                    except (ValueError,OSError) as exc:
-                        _record_proc_read_cleanup(r, exc)
-                        time_left()
-                        r['cleanup'].append('no proven original pidfd stop: '+str(exc)[:256])
-                    else:
-                        if not proof['terminal']:
-                            time_left(); ret['body_stop_ns']=clock()
-                            require(grace<=ret['body_stop_ns']<end,'body stop outside shared window')
-                            try: signal.pidfd_send_signal(self.pin.handle,signal.SIGKILL)
-                            except ProcessLookupError: pass
-                            in_bound()
-                if not self.waited: require(self.wait_until(end,end),'missing original terminal wait4')
-            original=r['body_wait4']
-            require(original and type(original['returned_ns']) is int and original['returned_ns']<=end,
-                    'missing timely original receipt')
-            retirement_error=self.drain_adoptees(ret,time_left,in_bound)
+            try:
+                if not self.waited and clock()<grace:
+                    self.wait_until(grace,end)
+                if not self.waited:
+                    time_left()
+                    if not self.reap(end) and self.pin is not None:
+                        try:
+                            _root_view(a,before=time_left); proof=self.pin.retirement_proof(a,time_left)
+                        except (ValueError,OSError) as exc:
+                            _record_proc_read_cleanup(r, exc)
+                            time_left()
+                            r['cleanup'].append('no proven original pidfd stop: '+str(exc)[:256])
+                        else:
+                            if not proof['terminal']:
+                                time_left(); ret['body_stop_ns']=clock()
+                                require(grace<=ret['body_stop_ns']<end,'body stop outside shared window')
+                                try: signal.pidfd_send_signal(self.pin.handle,signal.SIGKILL)
+                                except ProcessLookupError: pass
+                                in_bound()
+                    if not self.waited: require(self.wait_until(end,end),'missing original terminal wait4')
+                original=r['body_wait4']
+                require(original and type(original['returned_ns']) is int and original['returned_ns']<=end,
+                        'missing timely original receipt')
+            except (ValueError,OSError) as error:
+                original=r['body_wait4']
+                if not self.waited or not original or original['returned_ns'] is not None:
+                    raise
+                # The terminal wait was consumed. Never retry or backdate it.
+                # A fresh clock can still admit work on other proven children.
+                retirement_error=error
+            try:
+                if retirement_error is not None: time_left()
+                candidate_error=self.drain_adoptees(ret,time_left,in_bound)
+            except (ValueError,OSError) as error:
+                if retirement_error is None: raise
+                secondary(error)
+                raise retirement_error from error
+            if retirement_error is None: retirement_error=candidate_error
+            elif candidate_error is not None: secondary(candidate_error)
             for channel in ('wake','peer'):
                 with independent_check():
                     self._drain_stream(channel,sock,wake,end,refusal=True)
@@ -1796,8 +1812,12 @@ class Custody:
                         require(who==pid,'targeted reap returned no matching child')
                         row['wait4']=_wait_row(who,status,usage)
                         del active[pid]
-                        row['wait4']['returned_ns']=clock()
-                        in_bound()
+                        try: row['wait4']['returned_ns']=clock()
+                        except (ValueError,OSError) as error:
+                            # Preserve the consumed wait and close its pins. Every
+                            # subsequent candidate starts with a fresh time check.
+                            remember(error)
+                        else: in_bound()
                         try: fds.close()
                         except OSError as error:
                             # The wait consumed this candidate. Do not reopen or retry its pins.

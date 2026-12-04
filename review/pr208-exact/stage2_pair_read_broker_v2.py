@@ -5,7 +5,7 @@ from pathlib import Path
 here=Path(__file__).resolve().parent
 sys.path[:0]=[str(here),str(here.parent/'source')]
 from stage2_fixture_peer import accept_one,guard_alive
-from stage2_relay_channel import Server,MAX_SEQ
+from stage2_relay_channel import Server,MAX_SEQ,close_guard
 from stage2_relay_contract import dispatch,require
 from split_collector_native_candidate import restricted_gh
 import inventory_projection as m
@@ -53,7 +53,7 @@ def ledger_entry(argv,result):
     return dict(argv_sha256=m.digest(argv[2:]),response_sha256=m.digest(j),
                 raw_sha256=hashlib.sha256(result.encode()).hexdigest())
 
-def phase(stream,pin,*,end,invoke=invoke_gh,shared_deadline=False):
+def phase(stream,pin,*,end,invoke=invoke_gh,shared_deadline=False,caller_owns_stream=False):
     server=Server(stream); rows=[]
     request_end=end
     def check(): guard_alive(pin,request_end)
@@ -78,7 +78,7 @@ def phase(stream,pin,*,end,invoke=invoke_gh,shared_deadline=False):
         require(len(rows)<MAX_SEQ,'too many phase requests')
         server.handle_one(lambda raw:dispatch(raw,projection=m,restrict=restricted_gh,invoke=run,
                          remaining=lambda:min(120,max(0,end-time.monotonic())),shared_deadline=shared_deadline),
-                         check=check,deadline=end,response_deadline=lambda:request_end)
+                         check=check,deadline=end,response_deadline=lambda:request_end,caller_owns_stream=caller_owns_stream)
     require(rows,'live relay received no requests')
     return rows
 
@@ -94,7 +94,8 @@ def publish_ledger(ledger,raw):
     tmp=ledger.with_suffix('.tmp')
     fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
     try:
-        with os.fdopen(fd,'wb') as f:
+        f=os.fdopen(fd,'wb')
+        with close_guard(f.close, 'ledger stream close'):
             if f.write(raw)!=len(raw): raise OSError('incomplete ledger write')
             f.flush()
             os.fsync(f.fileno())
@@ -119,10 +120,9 @@ def serve(listener,worker,scope,run_id):
             stream,pin=accept_one(listener,worker,end)
         else:
             stream,pin=accept_one(listener,worker,min(end,time.monotonic()+8),alive=lambda:expect_worker(worker))
-        try:
-            with stream: rows=phase(stream,pin,end=min(end,time.monotonic()+120),shared_deadline=True)
-            phases.append(dict(role=role,requests=rows))
-        finally: os.close(pin)
+        with close_guard(lambda:os.close(pin), 'broker peer pin close'), close_guard(stream.close, 'broker stream close'):
+            rows=phase(stream,pin,end=min(end,time.monotonic()+120),shared_deadline=True,caller_owns_stream=True)
+        phases.append(dict(role=role,requests=rows))
     ledger=Path('/run/ogn-stage2-ledger')/('broker-'+worker+'.json')
     stat=ledger.parent.stat()
     require(stat.st_uid==1000 and stat.st_mode&0o077==0,'ledger mount not private')
@@ -135,4 +135,5 @@ def serve(listener,worker,scope,run_id):
 if __name__=='__main__':
     require(len(sys.argv)==4 and sys.argv[2]=='ogn-stage2-reader-'+sys.argv[1].removeprefix('omnigenis-ns-offline-'),
             'wrong broker binding')
-    with socket.socket(fileno=os.dup(0)) as listener: serve(listener,*sys.argv[1:])
+    listener=socket.socket(fileno=os.dup(0))
+    with close_guard(listener.close, 'broker listener close'): serve(listener,*sys.argv[1:])

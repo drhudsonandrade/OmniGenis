@@ -5,7 +5,7 @@ import socket
 import stat
 import struct
 import time
-from stage2_relay_channel import Client
+from stage2_relay_channel import Client,close_guard
 from stage2_relay_contract import require
 
 def connect_unix(path, *, expected_uid, listener_uid, cutoff, check):
@@ -21,7 +21,7 @@ def connect_unix(path, *, expected_uid, listener_uid, cutoff, check):
     remaining=cutoff-time.monotonic()
     if remaining<=0: raise TimeoutError('relay connect budget')
     s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
-    try:
+    with close_guard(s.close, 'relay connection close', on_success=False):
         s.settimeout(min(.1,remaining))
         s.connect(path)
         _,uid,_=struct.unpack('3i',s.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,struct.calcsize('3i')))
@@ -30,9 +30,6 @@ def connect_unix(path, *, expected_uid, listener_uid, cutoff, check):
         check()
         if time.monotonic()>=cutoff: raise TimeoutError('relay connect budget')
         return s
-    except BaseException:
-        s.close()
-        raise
 
 class PostGrantRelay:
     def __init__(self, connector, *, gh, admit, check, deadline,shared_deadline=False):
@@ -41,7 +38,7 @@ class PostGrantRelay:
         self.shared_deadline=shared_deadline
     def __call__(self,argv,*,cwd,timeout,env):
         started=time.monotonic()
-        try:
+        with close_guard(self.close, 'post-grant relay close', on_success=False):
             require(not self.ended and cwd is None and type(argv) is list and argv[:2]==[self.gh,'api'],
                     'invalid relay invocation')
             require(type(timeout) in (float,int) and 0<timeout<=60,'invalid read time')
@@ -53,10 +50,8 @@ class PostGrantRelay:
             if time.monotonic()>=cutoff: raise TimeoutError('read budget after grant')
             if self.client is None:
                 stream=self.connector(cutoff=cutoff,check=self.check)
-                try: self.client=Client(stream)
-                except BaseException:
-                    stream.close()
-                    raise
+                with close_guard(stream.close, 'unclaimed relay stream close', on_success=False):
+                    self.client=Client(stream)
             # The exact same operation obtained its helper grant above,
             # including before the first connection could be opened.
             self.check()
@@ -64,12 +59,10 @@ class PostGrantRelay:
             if remaining<=0: raise TimeoutError('read budget before relay request')
             return self.client.query(argv[2:],min(timeout,remaining),check=self.check,admit=_already_granted,deadline=cutoff,
                                      shared_deadline=self.shared_deadline)
-        except BaseException:
-            self.close()
-            raise
     def close(self):
         self.ended=True
-        if self.client is not None: self.client.close()
+        client,self.client=self.client,None
+        if client is not None: client.close()
 
 def _already_granted(label):
     require(label=='helper','wrong relay grant class')

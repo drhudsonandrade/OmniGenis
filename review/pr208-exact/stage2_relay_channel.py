@@ -4,11 +4,24 @@ import select
 import socket
 import struct
 import time
+from contextlib import contextmanager, nullcontext
 from stage2_relay_contract import MAX_REQUEST, MAX_RESPONSE, require
 
 HEADER=struct.Struct("!II")
 MAX_SEQ=256
 SLICE=.02
+
+@contextmanager
+def close_guard(close, label, *, on_success=True):
+    try:
+        yield
+    except BaseException as primary:
+        try: close()
+        except BaseException as cleanup:
+            primary.add_note(label+' failed: '+type(cleanup).__name__)
+        raise
+    else:
+        if on_success: close()
 
 def exchange_socket():
     return socket.socketpair(socket.AF_UNIX,socket.SOCK_STREAM)
@@ -54,8 +67,11 @@ class Channel:
         s.setblocking(False)
         self.s=s
         self.seq=0
+        self._closed=False
     def close(self):
-        self.s.close()
+        if not self._closed:
+            self._closed=True
+            self.s.close()
     def _next(self):
         self.seq+=1
         require(self.seq<=MAX_SEQ,"relay request count exceeded")
@@ -63,7 +79,7 @@ class Channel:
 
 class Client(Channel):
     def query(self,args,duration,*,check,admit,deadline,shared_deadline=False):
-        try:
+        with close_guard(self.close, 'relay client close', on_success=False):
             check()
             admit("helper")
             check()
@@ -77,13 +93,11 @@ class Client(Channel):
             check()
             if time.monotonic()>=deadline: raise TimeoutError("relay deadline")
             return response
-        except BaseException:
-            self.close()
-            raise
 
 class Server(Channel):
-    def handle_one(self,dispatch,*,check,deadline,response_deadline=None):
-        try:
+    def handle_one(self,dispatch,*,check,deadline,response_deadline=None,caller_owns_stream=False):
+        guard = nullcontext() if caller_owns_stream else close_guard(self.close, 'relay server close', on_success=False)
+        with guard:
             seq=self._next()
             data=_recv(self.s,seq,MAX_REQUEST,deadline,check)
             check()
@@ -91,6 +105,3 @@ class Server(Channel):
             check()
             if response_deadline is not None: deadline=min(deadline,response_deadline())
             _send(self.s,seq,out.encode("utf-8"),MAX_RESPONSE,deadline,check)
-        except BaseException:
-            self.close()
-            raise

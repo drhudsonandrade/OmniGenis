@@ -1342,6 +1342,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
     initiating_error = None
     reaped, killed_at, last_disk = False, None, started
     leader_may_be_reaped = False
+    leader_pin = None
     last_usage, members = started - 0.025, []
     cleanup_errors, trace_reaping_verified = [], False
     omitted_errors = 0
@@ -1398,6 +1399,13 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                                     start_new_session=True, pass_fds=pass_fds)
             if trace is not None:
                 trace.start(proc.pid)
+            else:
+                # Pin before our first consuming wait. A later lookup by PID
+                # cannot recover this identity after an interrupted wait4.
+                try:
+                    leader_pin = os.pidfd_open(proc.pid)
+                except OSError:
+                    pass  # Without the pin, ambiguous retirement still refuses a retry.
             for stream, target, name, maximum in (
                 (proc.stdout, out, "stdout_bytes", limits.stdout_bytes),
                 (proc.stderr, err, "stderr_bytes", limits.stderr_bytes),
@@ -1513,6 +1521,20 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                         # observation exactly at the cutoff after a single
                         # interrupted signal and an uninterrupted clock read.
                         allow_cutoff_wait = trace is None and not reaped and retry_at == cleanup_deadline
+                    elif attempt == 0 and not reaped and leader_pin is not None and cleanup_deadline is not None:
+                        # The direct wait may or may not have consumed a status.
+                        # Prove a live waitable child on the original pin and use
+                        # that same pin for the signal, even if the group ID changes.
+                        try:
+                            now = cleanup_time(retry_before=cleanup_deadline)
+                            if now is not None and now < cleanup_deadline:
+                                status = os.waitid(os.P_PIDFD, leader_pin, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                                if status is None:
+                                    now = cleanup_time(retry_before=cleanup_deadline)
+                                    if now is not None and now < cleanup_deadline:
+                                        signal.pidfd_send_signal(leader_pin, signal.SIGKILL)
+                        except (OSError, KeyboardInterrupt, SystemExit) as pin_error:
+                            note_cleanup_failure("leader_pidfd_retry", pin_error)
                     require_retirement_time = True
                 except (OSError, _Failure) as cleanup_error:
                     note_cleanup_failure("signal_group", cleanup_error)
@@ -1643,9 +1665,12 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
             receipt["status"] = "FAIL"
             receipt.setdefault("diagnostic", "native_execution_failed")
         if proc is not None:
-            for stream, stage in ((proc.stdout, "stdout_close"), (proc.stderr, "stderr_close")):
+            closers = [(proc.stdout.close, "stdout_close"), (proc.stderr.close, "stderr_close")]
+            if leader_pin is not None:
+                closers.append((lambda: os.close(leader_pin), "leader_pidfd_close"))
+            for close, stage in closers:
                 try:
-                    stream.close()
+                    close()
                 except BaseException as cleanup_error:
                     note_cleanup_failure(stage, cleanup_error)
                     receipt["status"] = "FAIL"

@@ -263,6 +263,119 @@ class Boundaries(unittest.TestCase):
                 self.assertIn(reason,r['failure'])
                 self.assertEqual(r['incomplete_scan']['attempts'][0]['terminal_task_mismatch']['worker_states'],observed)
 
+    def check_retirement_after_untimestamped_wait(self, origin, recovery):
+        cfg=dict(tick=80,interval_ns=40,max_gap_ns=100,grace_ns=10,reap_ns=40,
+                 cancelled=lambda:None,lib=None)
+        account=supervisor.Accounting(10,100,8192,cfg)
+        child=supervisor.Custody(account)
+        body,first,second=(account.owner+i for i in (1,2,3))
+        child.pid,child.handle,child.set_here=body,40,True
+        adoptees=[first,second] if origin=='adoptee' else [first]
+        missing_pid=first if origin=='adoptee' else body
+        if origin=='adoptee':
+            child.waited=True
+            account.receipt['body_wait4']=dict(pid=body,exitcode=0,returned_ns=15)
+        handles={first:62,second:64}
+        waited,acquired,proven,closed=[],[],[],[]
+        now=20
+        retiring=pending=missed=False
+        no_timestamp=OSError(5,'consumed wait timestamp unavailable')
+        unavailable=OSError(5,'retirement clock still unavailable')
+        close_error=OSError(5,'last adoptee pin close')
+        def clock():
+            nonlocal pending,missed
+            if pending:
+                pending=False
+                missed=True
+                raise no_timestamp
+            if retiring and missed:
+                if recovery=='unavailable': raise unavailable
+                if recovery=='at cutoff': return 60
+            return now
+        def remaining():
+            return [pid for pid in adoptees if pid not in waited]
+        def census(*args,before):
+            before()
+            return remaining() if child.waited else [body]
+        def wait(pid,options):
+            nonlocal pending
+            self.assertEqual(options,os.WNOHANG|supervisor.WALL)
+            self.assertNotIn(pid,waited)
+            self.assertTrue(pid==body or proven.count(pid)==2)
+            waited.append(pid)
+            pending=pid==missing_pid
+            return pid,0,types.SimpleNamespace(ru_maxrss=2,ru_utime=.1,ru_stime=.2)
+        def pin(pid,proc,handle,before):
+            before()
+            self.assertEqual((proc,handle),(handles[pid]-1,handles[pid]))
+            acquired.append(pid)
+            def prove(account,before):
+                before()
+                proven.append(pid)
+                return dict(pid=pid,terminal=True)
+            return types.SimpleNamespace(birth=11,proc_id=(1,proc),handle=handle,retirement_proof=prove)
+        def close(fd):
+            closed.append(fd)
+            if recovery=='close failure' and fd==handles[adoptees[-1]]: raise close_error
+        peer=types.SimpleNamespace(recv=unittest.mock.Mock(return_value=b''))
+        poll=types.SimpleNamespace(register=lambda *args:None,poll=lambda _: [(72,supervisor.select.POLLHUP)])
+        with supervisor.ExitStack() as stack:
+            stack.enter_context(patch.multiple(supervisor,clock=clock,DirectPin=pin,_root_view=census,
+                _empty_wait=lambda:not remaining()))
+            stack.enter_context(patch.multiple(os,wait4=wait,close=close,
+                open=lambda path,flags:handles[int(path.rsplit('/',1)[1])]-1,pidfd_open=lambda pid,flags:handles[pid]))
+            wake=stack.enter_context(patch.object(os,'read',return_value=b''))
+            stack.enter_context(patch.object(supervisor.select,'poll',return_value=poll))
+            signaled=stack.enter_context(patch.object(signal,'pidfd_send_signal'))
+            restore=stack.enter_context(patch.object(supervisor,'_prctl'))
+            primary=ValueError('phase refused')
+            if origin=='monitor':
+                with patch.object(supervisor.select,'select',return_value=([child.handle],[],[])), \
+                     self.assertRaises(OSError) as monitor:
+                    supervisor._monitor(account,child,peer,71)
+                self.assertIs(monitor.exception,no_timestamp)
+                primary=no_timestamp
+            receipt=account.latch(primary).receipt
+            now,retiring=30,True
+            with self.assertRaises((ValueError,OSError)) as stopped:
+                child.retire(peer,71)
+            if origin=='monitor':
+                self.assertRegex(str(stopped.exception),'missing timely original receipt')
+            else:
+                self.assertIs(stopped.exception,no_timestamp)
+            ret=receipt['retirement']
+            progressed=recovery in ('recovered','close failure')
+            expected=adoptees if progressed else ([first] if origin=='adoptee' else [])
+            self.assertEqual(acquired,expected)
+            self.assertEqual(proven,[pid for pid in expected for _ in range(2)])
+            self.assertEqual(waited,([] if origin=='adoptee' else [body])+expected)
+            self.assertEqual(closed,[fd for pid in expected for fd in (handles[pid],handles[pid]-1)])
+            waits=[row['wait4'] for row in ret['adoptees']]
+            self.assertEqual([(row['pid'],row['returned_ns']) for row in waits],
+                             [(pid,None if pid==missing_pid else 30) for pid in expected])
+            self.assertEqual(receipt['body_wait4']['returned_ns'],15 if origin=='adoptee' else None)
+            self.assertEqual((ret['status'],ret['quarantine'],receipt['quarantine'],child.set_here),
+                             ('RETIREMENT_UNCONFIRMED',True,True,True))
+            self.assertEqual(ret['cutoff_ns'],60)
+            self.assertEqual((ret['all_eligible_echild'],ret['wake_eof'],ret['peer_eof'],
+                              ret.get('prior_pins_checked',False)),(progressed,)*4)
+            self.assertEqual((wake.call_count,peer.recv.call_count),(int(progressed),)*2)
+            self.assertEqual(receipt['failure'],f'{type(primary).__name__}: {primary}')
+            if recovery=='close failure': self.assertIn('secondary: '+repr(close_error),receipt['cleanup'])
+            signaled.assert_not_called()
+            restore.assert_not_called()
+
+    def test_original_wait_timestamp_failure_preserves_bounded_adoptee_cleanup(self):
+        for origin in ('monitor','retire'):
+            for recovery in ('recovered','unavailable','at cutoff','close failure'):
+                with self.subTest(origin=origin,recovery=recovery):
+                    self.check_retirement_after_untimestamped_wait(origin,recovery)
+
+    def test_adoptee_wait_timestamp_failure_preserves_bounded_peer_cleanup(self):
+        for recovery in ('recovered','unavailable','at cutoff','close failure'):
+            with self.subTest(recovery=recovery):
+                self.check_retirement_after_untimestamped_wait('adoptee',recovery)
+
     def test_consumed_original_wait_survives_timestamp_failure(self):
         for outcome in ('timely','late','failed timestamp','empty then recovered'):
             with self.subTest(outcome=outcome),supervisor.ExitStack() as stack:
@@ -303,8 +416,16 @@ class Boundaries(unittest.TestCase):
                     else:
                         a.latch(refused.exception)
                         with self.assertRaisesRegex(ValueError,'missing timely original receipt'): child.reap(40)
-                        with self.assertRaisesRegex(ValueError,'missing timely original receipt'): child.retire(None,None)
+                        local,peer=socket.socketpair()
+                        stack.enter_context(local); stack.enter_context(peer)
+                        peer.shutdown(socket.SHUT_WR)
+                        wake,writer=os.pipe()
+                        os.close(writer); stack.callback(os.close,wake)
+                        with patch.object(supervisor,'_empty_wait',return_value=True), \
+                             self.assertRaisesRegex(ValueError,'missing timely original receipt'):
+                            child.retire(local,wake)
                         self.assertTrue(a.receipt['retirement']['quarantine'])
+                        self.assertTrue(child.wake_eof and child.peer_eof)
                 self.assertTrue(child.waited)
                 row=a.receipt['body_wait4']
                 self.assertEqual((row['pid'],row['status'],row['exitcode'],row['ru_maxrss_bytes']),(305,0,0,2048))
@@ -3816,6 +3937,90 @@ class Boundaries(unittest.TestCase):
                         self.assertEqual(invoke(),'{}')
                 self.assertEqual(events,(['kill'] if primary is not None else [])+['reap','stdout','stderr','pin'])
 
+    def test_checkpoint_close_keeps_the_first_storage_error(self):
+        real_open, real_sync = Path.open, os.fsync
+        for case in ('success', 'sync only', 'close only', 'sync and close'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as name:
+                root = Path(name)
+                pending = root/'before-observation.pending'
+                sync_error = OSError(5, 'sync failed')
+                close_error = PermissionError(13, 'close failed')
+                closed, active = [], []
+
+                def opened(path, *args, **kwargs):
+                    raw = real_open(path, *args, **kwargs)
+                    if path != pending: return raw
+                    active.append(raw.fileno())
+                    stream = unittest.mock.MagicMock(wraps=raw)
+                    stream.__enter__.return_value = stream
+                    def close():
+                        closed.append(path)
+                        raw.close()
+                        if 'close' in case: raise close_error
+                    stream.close.side_effect = close
+                    stream.__exit__.side_effect = lambda *_: stream.close()
+                    return stream
+
+                def sync(fd):
+                    if active and fd == active[0] and 'sync' in case: raise sync_error
+                    real_sync(fd)
+
+                with patch.object(Path, 'open', opened), patch.object(os, 'fsync', side_effect=sync):
+                    if case == 'success':
+                        pair.publish_phase(root, 'before', b'report', {'bound': True})
+                    else:
+                        with self.assertRaises(OSError) as failed:
+                            pair.publish_phase(root, 'before', b'report', {'bound': True})
+                self.assertEqual(closed, [pending])
+                self.assertEqual((root/'before-observation.json').exists(), case == 'success')
+                self.assertEqual((root/'before-full.json').exists(), case == 'success')
+                if case == 'success':
+                    self.assertEqual((root/'before-full.json').read_bytes(), b'report')
+                    continue
+                primary = failed.exception
+                self.assertIs(primary, sync_error if 'sync' in case else close_error)
+                refusal = root/'refusal-before.json'
+                with self.assertRaises(RuntimeError):
+                    pair.refuse_caused(refusal, 'phase I/O failed', dict(errno=primary.errno), primary)
+                detail = json.loads(refusal.read_bytes())
+                self.assertEqual(detail['errno'], primary.errno)
+                self.assertEqual(detail.get('cleanup', []),
+                                 ['checkpoint stream close failed: PermissionError'] if case == 'sync and close' else [])
+
+    def test_ledger_stream_close_preserves_prelink_failure(self):
+        real_fdopen = os.fdopen
+        for case in ('success', 'sync only', 'close only', 'sync and close'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as name:
+                ledger = Path(name)/'ledger.json'
+                sync_error = OSError(5, 'ledger sync failed')
+                close_error = PermissionError(13, 'ledger close failed')
+                closed = []
+                def fdopen(fd, mode):
+                    raw = real_fdopen(fd, mode)
+                    stream = unittest.mock.MagicMock(wraps=raw)
+                    stream.__enter__.return_value = stream
+                    def close():
+                        closed.append(fd)
+                        raw.close()
+                        if 'close' in case: raise close_error
+                    stream.close.side_effect = close
+                    stream.__exit__.side_effect = lambda *_: stream.close()
+                    return stream
+                with patch.object(os, 'fdopen', side_effect=fdopen), \
+                     patch.object(os, 'fsync', side_effect=sync_error if 'sync' in case else None):
+                    if case == 'success':
+                        read_broker.publish_ledger(ledger, b'ledger')
+                        self.assertEqual(ledger.read_bytes(), b'ledger')
+                    else:
+                        with self.assertRaises(OSError) as failed:
+                            read_broker.publish_ledger(ledger, b'ledger')
+                        self.assertIs(failed.exception, sync_error if 'sync' in case else close_error)
+                        self.assertEqual(getattr(failed.exception, '__notes__', []),
+                                         ['ledger stream close failed: PermissionError'] if case == 'sync and close' else [])
+                        self.assertFalse(ledger.exists())
+                    self.assertEqual(len(closed), 1)
+                    self.assertFalse(ledger.with_suffix('.tmp').exists())
+
     def test_ledger_sync_failure_survives_temporary_file_cleanup(self):
         import io
         from contextlib import redirect_stderr
@@ -3855,6 +4060,32 @@ class Boundaries(unittest.TestCase):
                         read_broker.serve(listener,unit,'fixture','a'*64)
                 self.assertEqual(ledger.exists(),not sync_fails)
                 self.assertEqual(pending.exists(),unlink_fails)
+
+    def test_broker_closes_the_executable_pin_when_acquisition_reaches_the_deadline(self):
+        from stage2_relay_contract import dispatch
+        args=['/repos/drhudsonandrade/OmniGenis/pulls/208','--method','GET']
+        request=json.dumps(dict(api_args=args,timeout_s=4,deadline_monotonic_s=104.0)).encode()
+        now=101.25
+        def acquire():
+            nonlocal now
+            self.assertLess(now,104.0)
+            now=104.0
+            return 29
+        check=unittest.mock.Mock()
+        def invoke(argv,*,cwd,timeout,env,deadline):
+            self.assertEqual((timeout,deadline),(2.75,104.0))
+            return read_broker.invoke_gh(argv,cwd=cwd,timeout=timeout,env=env,deadline=deadline,check=check)
+        with patch.object(read_broker.time,'monotonic',side_effect=lambda:now), \
+             patch.object(read_broker.tr,'get_pin',side_effect=acquire) as pin, \
+             patch.object(read_broker.os,'close') as close, \
+             patch.object(read_broker.subprocess,'Popen',side_effect=AssertionError('expired broker launch')) as start:
+            with self.assertRaisesRegex(ValueError,'broker command deadline'):
+                dispatch(request,projection=read_broker.m,restrict=read_broker.restricted_gh,
+                         invoke=invoke,remaining=lambda:20,shared_deadline=True)
+            pin.assert_called_once_with()
+            check.assert_called_once_with()
+            close.assert_called_once_with(29)
+            start.assert_not_called()
 
     def test_postgrant_relay_preserves_original_deadline_at_broker_command(self):
         import stage2_postgrant_relay_v2 as relay_module
@@ -4461,6 +4692,48 @@ class LedgerProof(unittest.TestCase):
                         with self.subTest(role=role,seq=seq,metadata=wrong), self.assertRaisesRegex(ValueError,'transport bytes'):
                             verifier.read_native(capture,producer,seq,dict(ref,**wrong))
 
+    def test_verifier_reads_relocated_snapshot_and_native_artifacts_with_receipt_bounds(self):
+        with self.paired_ledger() as (root,broker,store,check,_):
+            capture=root/'capture-after'
+            snapshot=capture/'QUALIFIED_SNAPSHOT.json'
+            native=capture/'NATIVE_001.json'
+            payloads={path:path.read_bytes() for path in (snapshot,native)}
+            calls={path:[] for path in payloads}
+            surplus=False
+            real_open=Path.open
+            @contextmanager
+            def observe(path):
+                def read(size=-1):
+                    calls[path].append(size)
+                    self.assertEqual(size,len(payloads[path])+1)
+                    return payloads[path]+(b' ' if path==native and surplus else b'')
+                yield types.SimpleNamespace(read=read)
+            def open_file(path,*args,**kwargs):
+                return observe(path) if path in payloads else real_open(path,*args,**kwargs)
+            with patch.object(Path,'open',open_file):
+                self.assertEqual(check(broker)[0],[2,2])
+                self.assertEqual(calls,{path:[len(raw)+1] for path,raw in payloads.items()})
+                surplus=True
+                with self.assertRaisesRegex(ValueError,'transport bytes differ'):
+                    check(broker)
+            record=json.loads(payloads[snapshot])
+            full=root/'after-full.json'
+            observed=root/'after-observation.json'
+            report=json.loads(full.read_bytes())
+            obs=json.loads(observed.read_bytes())
+            # Rebind the containing snapshot so verification reaches the native size check.
+            for invalid in (0,True,verifier.m.MAX_JSON+1):
+                with self.subTest(declared=invalid):
+                    record['native_transports'][0]['bytes']=invalid
+                    report['snapshot']=store(snapshot,record,producer_path=report['snapshot']['path'])
+                    obs['sha256']=store(full,report)['sha256']
+                    store(observed,obs)
+                    def reject_open(path,*args,**kwargs):
+                        self.assertNotEqual(path,native,'opened native artifact with an invalid declared size')
+                        return real_open(path,*args,**kwargs)
+                    with patch.object(Path,'open',reject_open), self.assertRaisesRegex(ValueError,'transport bytes'):
+                        check(broker)
+
     def test_verifier_bounds_the_relocated_snapshot_read_before_hashing(self):
         with self.paired_ledger() as (root,broker,store,check,_):
             snapshot=root/'capture-after'/'QUALIFIED_SNAPSHOT.json'
@@ -4666,6 +4939,180 @@ class SecondPhaseWait(unittest.TestCase):
         with patch.object(peer.time,'monotonic',return_value=100.0), self.assertRaisesRegex(ValueError,'worker retired'):
             peer.accept_one(listener,'omnigenis-ns-offline-1-2.service',101.0,alive=retired)
         retired.assert_called_once_with()
+
+    def test_accept_deadline_survives_both_handle_close_failures(self):
+        unit = 'omnigenis-ns-offline-1-2.service'
+        for expired, pin_error, stream_error in ((False, False, False), (True, False, False),
+                                                  (True, True, False), (True, False, True), (True, True, True)):
+            with self.subTest(expired=expired, pin=pin_error, stream=stream_error):
+                events = []
+                def close_pin(fd):
+                    self.assertEqual(fd, 51)
+                    events.append('pin')
+                    if pin_error: raise OSError('pin close')
+                def close_stream():
+                    events.append('stream')
+                    if stream_error: raise PermissionError('stream close')
+                stream = types.SimpleNamespace(close=close_stream)
+                listener = unittest.mock.Mock()
+                listener.accept.return_value = (stream, None)
+                clocks = [0., .1, 1. if expired else .9]
+                with patch.object(peer.time, 'monotonic', side_effect=clocks), \
+                     patch.object(peer, 'check_peer', return_value=51), patch.object(os, 'close', side_effect=close_pin):
+                    if not expired:
+                        self.assertEqual(peer.accept_one(listener, unit, 1.), (stream, 51))
+                        self.assertEqual(events, [])
+                        continue
+                    with self.assertRaisesRegex(ValueError, 'relay accept deadline after peer validation') as failed:
+                        peer.accept_one(listener, unit, 1.)
+                self.assertEqual(events, ['pin', 'stream'])
+                notes = (['accepted peer pin close failed: OSError'] if pin_error else [])
+                if stream_error: notes.append('accepted stream close failed: PermissionError')
+                self.assertEqual(getattr(failed.exception, '__notes__', []), notes)
+
+        for case in ('timely', 'close only', 'validation and close'):
+            with self.subTest(validation=case), supervisor.ExitStack() as mocks:
+                primary, close_error = OSError(5, 'peer cgroup read'), PermissionError('peer cgroup close')
+                closed = []
+                def close(fd):
+                    closed.append(fd)
+                    if fd == 62 and case != 'timely': raise close_error
+                stream = unittest.mock.Mock()
+                stream.getsockopt.side_effect = [peer.CREDS.pack(22,1000,1000),51]
+                listener = unittest.mock.Mock()
+                listener.accept.return_value = (stream, None)
+                mocks.enter_context(patch.object(socket, 'SO_PEERPIDFD', 77, create=True))
+                mocks.enter_context(patch.object(peer.select, 'select', return_value=([],[],[])))
+                mocks.enter_context(patch.object(peer.time, 'monotonic', return_value=.5))
+                mocks.enter_context(patch.object(os, 'open', side_effect=[61,62]))
+                mocks.enter_context(patch.object(os, 'close', side_effect=close))
+                mocks.enter_context(patch.object(os, 'read', side_effect=primary if case=='validation and close' else None,
+                                                 return_value=peer.verify_unit(unit).encode('ascii')))
+                if case == 'timely':
+                    self.assertEqual(peer.accept_one(listener,unit,1.), (stream,51))
+                    self.assertEqual(closed,[62,61])
+                    stream.close.assert_not_called()
+                else:
+                    expected = close_error if case == 'close only' else primary
+                    with self.assertRaises(type(expected)) as failed: peer.accept_one(listener,unit,1.)
+                    self.assertIs(failed.exception, expected)
+                    self.assertEqual(getattr(expected,'__notes__',[]),
+                                     ['peer cgroup file close failed: PermissionError'] if case=='validation and close' else [])
+                    self.assertEqual(closed,[62,61,51])
+                    stream.close.assert_called_once_with()
+
+    def test_connect_refusal_survives_preclient_stream_close(self):
+        import stat
+        import struct
+        import stage2_postgrant_relay_v2 as transport
+        path = '/run/ogn-stage2-relay-1-2/bridge.sock'
+        directory = types.SimpleNamespace(st_mode=stat.S_IFDIR|0o711, st_uid=0)
+        node = types.SimpleNamespace(st_mode=stat.S_IFSOCK|0o600, st_uid=1000, st_dev=1, st_ino=2)
+        for case in ('success', 'close only', 'timeout', 'timeout and close', 'setup and close'):
+            with self.subTest(case=case), supervisor.ExitStack() as mocks:
+                primary = KeyboardInterrupt('client setup') if case == 'setup and close' else TimeoutError('connect')
+                cleanup = PermissionError('stream close')
+                stream = unittest.mock.Mock(family=socket.AF_UNIX)
+                stream.getsockopt.side_effect = lambda _,op,*args: (struct.pack('3i', 22, 0, 0)
+                        if op == socket.SO_PEERCRED else socket.SOCK_STREAM)
+                if 'timeout' in case: stream.connect.side_effect = primary
+                if case == 'setup and close': stream.setblocking.side_effect = primary
+                if 'close' in case: stream.close.side_effect = cleanup
+                mocks.enter_context(patch.object(os, 'stat', side_effect=lambda p,**kw: node if p == path else directory))
+                mocks.enter_context(patch.object(socket, 'socket', return_value=stream))
+                query = mocks.enter_context(patch.object(channel.Client, 'query', return_value='reply'))
+                relay = transport.PostGrantRelay(
+                    lambda **kw: transport.connect_unix(path, expected_uid=1000, listener_uid=0, **kw),
+                    gh='gh', admit=lambda _:None, check=lambda:None, deadline=time.monotonic()+30)
+                def call(): return relay(['gh','api','test'], cwd=None, timeout=4, env={})
+                if case in ('success','close only'):
+                    self.assertEqual(call(), 'reply')
+                    query.assert_called_once()
+                    stream.close.assert_not_called()
+                    if case == 'close only':
+                        with self.assertRaises(PermissionError) as failed: relay.close()
+                        self.assertIs(failed.exception, cleanup)
+                    else: relay.close()
+                else:
+                    with self.assertRaises(type(primary)) as failed: call()
+                    self.assertIs(failed.exception, primary)
+                    query.assert_not_called()
+                    label = 'unclaimed relay stream' if case == 'setup and close' else 'relay connection'
+                    notes = [label+' close failed: PermissionError'] if 'close' in case else []
+                    self.assertEqual(getattr(primary, '__notes__', []), notes)
+                if case not in ('success','close only'): relay.close()
+                stream.close.assert_called_once_with()
+
+    def test_channel_close_keeps_frame_and_dispatch_refusals(self):
+        class Stream:
+            def __init__(self, raw, fail):
+                self.raw, self.fail, self.closes = raw, fail, 0
+            def __getattr__(self, name): return getattr(self.raw, name)
+            def __enter__(self): return self
+            def __exit__(self, *_): self.close()
+            def close(self):
+                self.closes += 1
+                self.raw.close()
+                if self.fail: raise PermissionError('channel close')
+
+        for role in ('client','server','broker'):
+            for case in ('success','close only','refusal','refusal and close'):
+                if role == 'broker' and 'refusal' not in case: continue
+                with self.subTest(role=role, case=case), supervisor.ExitStack() as mocks:
+                    local, remote = socket.socketpair()
+                    mocks.callback(local.close)
+                    mocks.callback(remote.close)
+                    stream = Stream(local, 'close' in case)
+                    primary = ValueError('dispatch refused')
+                    end = time.monotonic()+5
+                    frame = channel.HEADER.pack(1, 2)+b'{}'
+                    remote.sendall(frame[:3] if role=='client' and 'refusal' in case else frame)
+                    if role=='client' and 'refusal' in case: remote.shutdown(socket.SHUT_WR)
+                    if role == 'client':
+                        endpoint = channel.Client(stream)
+                        def operation():
+                            return endpoint.query(['fixture'], 1, check=lambda:None, admit=lambda _:None, deadline=end)
+                    elif role == 'server':
+                        endpoint = channel.Server(stream)
+                        def dispatch(_):
+                            if 'refusal' in case: raise primary
+                            return '{}'
+                        def operation(): return endpoint.handle_one(dispatch, check=lambda:None, deadline=end)
+                    else:
+                        unit = 'omnigenis-ns-offline-1-2.service'
+                        listener = unittest.mock.Mock(family=socket.AF_UNIX)
+                        listener.getsockopt.return_value = 1
+                        mocks.enter_context(patch.object(read_broker, 'scoped'))
+                        mocks.enter_context(patch.object(read_broker, 'accept_one', return_value=(stream,41)))
+                        mocks.enter_context(patch.object(read_broker, 'guard_alive'))
+                        mocks.enter_context(patch.object(read_broker, 'dispatch', side_effect=primary))
+                        pin = mocks.enter_context(patch.object(os,'close', side_effect=OSError('pin close')
+                                                               if 'close' in case else None))
+                        publish = mocks.enter_context(patch.object(read_broker,'publish_ledger'))
+                        def operation(): return read_broker.serve(listener,unit,'fixture','a'*64)
+                    if 'refusal' in case:
+                        with self.assertRaises(EOFError if role == 'client' else ValueError) as caught: operation()
+                        if role == 'client': self.assertEqual(str(caught.exception),'relay closed mid-frame')
+                        else: self.assertIs(caught.exception,primary)
+                        notes = []
+                        if 'close' in case:
+                            label = {'client':'relay client','server':'relay server','broker':'broker stream'}[role]
+                            notes.append(label+' close failed: PermissionError')
+                            if role == 'broker': notes.append('broker peer pin close failed: OSError')
+                        self.assertEqual(getattr(caught.exception,'__notes__',[]),notes)
+                        if role == 'broker':
+                            pin.assert_called_once_with(41)
+                            publish.assert_not_called()
+                    else:
+                        reply = operation()
+                        if role == 'client': self.assertEqual(reply,'{}')
+                        else: self.assertEqual(channel._recv(remote,1,2,end,lambda:None),b'{}')
+                        self.assertEqual(stream.closes,0)
+                        if case == 'close only':
+                            with self.assertRaises(PermissionError): endpoint.close()
+                        else: endpoint.close()
+                    if role != 'broker' and 'refusal' in case: endpoint.close()
+                    self.assertEqual(stream.closes,1)
 
     def test_cutoff_during_accept_or_identity_validation_closes_owned_handles(self):
         unit='omnigenis-ns-offline-1-2.service'

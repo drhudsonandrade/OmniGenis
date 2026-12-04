@@ -17,13 +17,18 @@ def paired_pid_namespace(entry_custody,previous):
     need(previous is None or identity==previous,'PID namespace differs between phases')
     return identity
 
+def read_bound_json(path, ref, *, size_error, content_error):
+    declared = ref.get('bytes')
+    need(type(declared) is int and 0 < declared <= m.MAX_JSON, size_error)
+    with path.open('rb') as stream:
+        payload = stream.read(declared + 1)
+    need(len(payload) == declared and sha(payload) == ref['sha256'], content_error)
+    return json.loads(payload)
+
 def read_native(capture,producer_capture,i,ref):
     name=f'NATIVE_{i:03d}.json'
     need(ref['path']==str(producer_capture/name),'invalid native receipt path')
-    payload=(capture/name).read_bytes()
-    need(type(ref['bytes']) is int and ref['bytes']==len(payload) and ref['sha256']==sha(payload),
-         'transport bytes differ')
-    return json.loads(payload)
+    return read_bound_json(capture/name,ref,size_error='invalid transport bytes',content_error='transport bytes differ')
 
 def api_args(row):
     if row['method']=='READ_GRAPHQL':
@@ -82,13 +87,8 @@ def verify(root,broker,*,run_id,worker_unit):
         snapshot_name='QUALIFIED_SNAPSHOT.json'
         expected_path=producer_capture/snapshot_name
         need(d['snapshot'].get('path')==str(expected_path),'invalid snapshot receipt path')
-        limit=16<<20
-        ref=d['snapshot']
-        need(type(ref['bytes']) is int and 0<ref['bytes']<=limit,'invalid snapshot size')
-        with (capture/snapshot_name).open('rb') as stream:
-            snapraw=stream.read(ref['bytes']+1)
-        need(len(snapraw)==ref['bytes'] and sha(snapraw)==ref['sha256'],'snapshot not bound')
-        snap=json.loads(snapraw)
+        snap=read_bound_json(capture/snapshot_name,d['snapshot'],size_error='invalid snapshot size',
+                             content_error='snapshot not bound')
         need(snap['pagination_complete'] is True and m.digest(m.native_identity(snap))==snap['evidence_sha256'],'invalid native snapshot')
         snapshots.append(snap['evidence_sha256'])
         refs=snap['native_transports']; rows=phase['requests']; raw_digests=snap['raw_transport_sha256']
