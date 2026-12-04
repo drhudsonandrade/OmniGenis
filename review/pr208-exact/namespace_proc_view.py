@@ -1,5 +1,7 @@
 """Validate the visible procfs mount, not a lower mount hidden by unshare."""
+from contextlib import contextmanager
 import os
+import time
 
 def need(ok,msg):
     if not ok: raise ValueError(msg)
@@ -45,10 +47,31 @@ def select_mount(data,active_id):
                 pending.append(child)
     need(numeric<=covered,'overmounted proc PID')
 
-def verify_visible_proc():
-    need(os.readlink('/proc/self')==str(os.getpid()),'PID namespace/procfs mismatch')
+@contextmanager
+def _proc_mount_fd():
     fd=os.open('/proc',os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
     try:
+        yield fd
+    except BaseException as primary:
+        if not hasattr(primary,'proc_mount_cleanup'):
+            primary.proc_mount_cleanup=[]
+        if not hasattr(primary,'refused_ns'):
+            try:
+                primary.refused_ns=time.monotonic_ns()
+            except BaseException as clock_error:
+                primary.refused_ns=None
+                primary.proc_mount_cleanup.append('secondary: procfs refusal timestamp unavailable: '+repr(clock_error)[:512])
+        try:
+            os.close(fd)
+        except BaseException as secondary:
+            primary.proc_mount_cleanup.append('secondary: '+repr(secondary)[:512])
+        raise
+    else:
+        os.close(fd)
+
+def verify_visible_proc():
+    need(os.readlink('/proc/self')==str(os.getpid()),'PID namespace/procfs mismatch')
+    with _proc_mount_fd() as fd:
         def mount_id():
             with open(f'/proc/self/fdinfo/{fd}','rb') as f:
                 raw=f.read(4097)
@@ -60,11 +83,8 @@ def verify_visible_proc():
         with open('/proc/self/mountinfo','rb') as f:
             data=f.read(2**20+1)
         select_mount(data,active)
-        again=os.open('/proc',os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
-        try:
+        with _proc_mount_fd() as again:
             with open(f'/proc/self/fdinfo/{again}','rb') as f:
                 row=[line.split()[1] for line in f.read(4097).splitlines() if line.startswith(b'mnt_id:')]
             need(mount_id()==active and row==[active] and os.path.samestat(os.fstat(fd),os.fstat(again)),
                  'visible procfs changed during verification')
-        finally: os.close(again)
-    finally: os.close(fd)

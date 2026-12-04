@@ -35,7 +35,7 @@ class Boundaries(unittest.TestCase):
                 stack.enter_context(patch.object(scan,'rooted',side_effect=rooted))
                 stack.enter_context(patch.object(scan,'read_rows'))
                 flat = stack.enter_context(patch.object(scan,'flat',return_value=first))
-                stack.enter_context(patch.object(supervisor,'_stat',side_effect=lambda fd,pid:(first[pid],None)))
+                stack.enter_context(patch.object(supervisor,'_stat',side_effect=lambda fd,pid,before=None:(first[pid],None)))
                 stack.enter_context(patch.object(supervisor,'_units',side_effect=lambda _:counter))
                 sleep = stack.enter_context(patch.object(supervisor.time,'sleep',side_effect=pause))
                 if progress_in_window:
@@ -49,6 +49,89 @@ class Boundaries(unittest.TestCase):
                 self.assertEqual(headroom['first_units'],10)
                 self.assertEqual(headroom['overlap_wait']['units_before_left'],12)
                 self.assertEqual(headroom['overlap_wait']['observed_units'],counter)
+
+    def test_endpoint_reads_and_absence_probes_obey_scan_cutoff(self):
+        membership={1:(0,10,False),2:(1,11,False),3:(2,12,False)}
+        for crossing in ('none','pinned stat','absence stat','numeric absence'):
+            with self.subTest(crossing=crossing), supervisor.ExitStack() as stack:
+                now=10
+                calls=[]
+                def check():
+                    supervisor.require(now<20,'scan cutoff')
+                def record(op,pid):
+                    nonlocal now
+                    calls.append((op,pid))
+                    self.assertLess(now,20,'started another probe beyond the scan cutoff')
+                    if op==crossing: now=20
+                account=types.SimpleNamespace(owner=1,progress=None,active_scan={},
+                    previous={pid:(100+pid,info) for pid,info in membership.items()})
+                scan=supervisor.Measurement(account,2,check,stack)
+                second=dict(membership)
+                if crossing in ('absence stat','numeric absence'): del second[3]
+                def pinned(fd,pid,before=None):
+                    if before is not None: before()
+                    self.assertEqual(fd,100+pid)
+                    if pid not in second:
+                        record('absence stat',pid)
+                        raise FileNotFoundError(2,'gone')
+                    record('pinned stat',pid)
+                    return membership[pid],None
+                def absent(path,*,follow_symlinks):
+                    self.assertEqual(path,'/proc/3')
+                    record('numeric absence',3)
+                    raise FileNotFoundError(2,'gone')
+                def inode(fd):
+                    record('pin inode',fd-100)
+                    return types.SimpleNamespace(st_dev=1,st_ino=fd)
+                stack.enter_context(patch.object(scan,'rooted',return_value=membership))
+                stack.enter_context(patch.object(scan,'flat',return_value=second))
+                stack.enter_context(patch.object(scan,'read_rows'))
+                stack.enter_context(patch.object(supervisor,'_stat',side_effect=pinned))
+                stack.enter_context(patch.object(os,'stat',side_effect=absent))
+                stack.enter_context(patch.object(os,'fstat',side_effect=inode))
+                if crossing=='none':
+                    self.assertEqual(scan.run({},False),membership)
+                    self.assertCountEqual(calls,[('pinned stat',pid) for pid in membership])
+                else:
+                    with self.assertRaisesRegex(ValueError,'scan cutoff'):
+                        scan.run({},False)
+                    self.assertEqual(calls[-1][0],crossing)
+
+    def test_worker_diagnostic_preserves_probe_and_descriptor_close_evidence(self):
+        for failed in ('read only','close only','both','gone and close'):
+            with self.subTest(failed=failed), supervisor.ExitStack() as stack:
+                account=supervisor.Accounting(10,1000,8192,dict(interval_ns=100,max_scan_ns=150,max_gap_ns=300,reap_ns=100))
+                leader,tid=300,301
+                identity=(120,7,True)
+                account.previous={leader:(41,identity)}
+                obs=dict(members=[],partial_rss_bytes=0)
+                account.active_scan=dict(label='periodic',start_ns=10,attempts=[obs])
+                scan=supervisor.Measurement(account,120,lambda:20,stack)
+                scan.obs=obs
+                read_error=FileNotFoundError(2,'task gone') if failed=='gone and close' else OSError(5,'task stat')
+                def stat(fd,pid,before=None,*,rss=False):
+                    if rss: return identity,0
+                    self.assertEqual((fd,pid),(51,tid))
+                    if failed!='close only': raise read_error
+                    return (120,8,True),None
+                stack.enter_context(patch.object(supervisor,'clock',return_value=20))
+                stack.enter_context(patch.object(scan,'terminal_worker_recheck'))
+                stack.enter_context(patch.object(supervisor,'_terminal_task_names',return_value=[str(leader),str(tid)]))
+                stack.enter_context(patch.object(supervisor,'_stat',side_effect=stat))
+                stack.enter_context(patch.object(supervisor,'_status',return_value={}))
+                stack.enter_context(patch.object(os,'open',return_value=51))
+                closed=stack.enter_context(patch.object(os,'close',side_effect=None if failed=='read only' else OSError(9,'task close')))
+                with self.assertRaisesRegex(ValueError,'exited leader with possible living worker threads') as caught:
+                    scan.read_rows({leader:identity})
+                receipt=account.latch(caught.exception).receipt
+                self.assertEqual(receipt['failure'],'ValueError: exited leader with possible living worker threads')
+                row,=receipt['incomplete_scan']['attempts'][0]['terminal_task_mismatch']['worker_states']
+                self.assertEqual((row['tid'],row['result']),(tid,'unknown'))
+                self.assertEqual(row['reason'],'gone_during_read' if failed=='gone and close' else 'unreadable_or_unstable')
+                self.assertEqual(row.get('probe_error'),None if failed=='close only' else
+                                 dict(error=type(read_error).__name__,errno=read_error.errno))
+                self.assertEqual(row.get('descriptor_close_error'),None if failed=='read only' else dict(error='OSError',errno=9))
+                closed.assert_called_once_with(51)
 
     def test_previous_pin_close_records_each_failure_and_keeps_first(self):
         account=supervisor.Accounting(10,200,8192,dict(interval_ns=100))
@@ -114,7 +197,7 @@ class Boundaries(unittest.TestCase):
                 ret=receipt['retirement']
                 self.assertTrue(ret['wake_eof'] and ret['peer_eof'])
                 self.assertEqual(ret['quarantine'],failure=='old close')
-                self.assertEqual(ret['all_eligible_echild'],failure=='duplicate')
+                self.assertTrue(ret['all_eligible_echild'])
                 self.assertEqual(ret['status'],'RETIREMENT_UNCONFIRMED' if failure=='old close' else 'REFUSED_RETIRED')
                 self.assertEqual(receipt['failure_errno'],primary.errno)
 
@@ -329,6 +412,70 @@ class Boundaries(unittest.TestCase):
                            'cutoff':ValueError('shared retirement cutoff exhausted')}.get(outcome)
                 self.assertEqual(receipt['cleanup'],['secondary: '+repr(secondary)] if secondary else [])
                 self.assertEqual(receipt['failure'],'ValueError: original refusal')
+
+    def test_stream_refusal_preserves_independent_retirement_checks(self):
+        for failure in ('none','wake cap','peer only','prior only','several','cutoff'):
+            with self.subTest(failure=failure), supervisor.ExitStack() as stack:
+                now=20
+                account=supervisor.Accounting(10,200,8192,dict(interval_ns=100,grace_ns=10,reap_ns=40,lib=None))
+                child=supervisor.Custody(account)
+                child.pid=account.owner+1
+                child.waited=child.set_here=True
+                account.receipt['body_wait4']={'returned_ns':20}
+                wake_reads,checks=[],[]
+                peer_error=BlockingIOError(11,'peer writer remains')
+                prior_error=ValueError('prior pin verification failed')
+                def wake(fd,size):
+                    nonlocal now
+                    self.assertEqual((fd,size),(71,4096))
+                    wake_reads.append(now)
+                    if failure=='cutoff' and len(wake_reads)==16: now=60
+                    return b'' if failure in ('none','peer only','prior only') else b'x'
+                def peer_recv(size):
+                    checks.append('peer')
+                    if failure in ('several','peer only'): raise peer_error
+                    return b''
+                def previous(current,*,before):
+                    before()
+                    checks.append('prior')
+                    if failure in ('several','prior only'): raise prior_error
+                socket_peer=types.SimpleNamespace(recv=peer_recv)
+                poller=types.SimpleNamespace(register=lambda *args:None,poll=lambda _: [(72,supervisor.select.POLLHUP)])
+                stack.enter_context(patch.object(supervisor,'clock',side_effect=lambda:now))
+                stack.enter_context(patch.object(supervisor,'_root_view',return_value=[]))
+                stack.enter_context(patch.object(supervisor,'_empty_wait',return_value=True))
+                stack.enter_context(patch.object(os,'read',side_effect=wake))
+                stack.enter_context(patch.object(supervisor.select,'poll',return_value=poller))
+                stack.enter_context(patch.object(account,'check_previous',side_effect=previous))
+                restore=stack.enter_context(patch.object(supervisor,'_prctl'))
+                stack.enter_context(patch.object(supervisor,'_flag',return_value=0))
+                receipt=account.latch(ValueError('original refusal')).receipt
+                if failure=='none':
+                    child.retire(socket_peer,71)
+                    restore.assert_called_once()
+                else:
+                    with self.assertRaises((OSError,ValueError)) as caught:
+                        child.retire(socket_peer,71)
+                    if failure=='peer only':
+                        self.assertIs(caught.exception,peer_error)
+                    elif failure=='prior only':
+                        self.assertIs(caught.exception,prior_error)
+                    else:
+                        self.assertEqual(str(caught.exception),'producer drain evidence cap')
+                    restore.assert_not_called()
+                self.assertEqual(len(wake_reads),1 if failure in ('none','peer only','prior only') else 16)
+                self.assertEqual(checks,[] if failure=='cutoff' else ['peer','prior'])
+                self.assertEqual(receipt['failure'],'ValueError: original refusal')
+                self.assertEqual(receipt['cleanup'],['secondary: '+repr(err) for err in (peer_error,prior_error)]
+                                 if failure=='several' else [])
+                ret=receipt['retirement']
+                self.assertEqual(ret['wake_eof'],failure in ('none','peer only','prior only'))
+                self.assertEqual(ret['peer_eof'],failure in ('none','wake cap','prior only'))
+                self.assertEqual(ret['all_eligible_echild'],failure!='cutoff')
+                if failure!='none':
+                    self.assertEqual(ret.get('prior_pins_checked',False),failure in ('wake cap','peer only'))
+                self.assertEqual(ret['status'],'REFUSED_RETIRED' if failure=='none' else 'RETIREMENT_UNCONFIRMED')
+                self.assertEqual(ret['quarantine'],failure!='none')
 
     def test_closing_scan_cutoff_guards_pin_proof_and_final_waitid(self):
         inode=os.stat_result((0,1,2,1,0,0,0,0,0,0))
@@ -982,9 +1129,10 @@ class Boundaries(unittest.TestCase):
                                              if secondary and route=='scan' else [])
 
     def test_publisher_setup_preserves_namespace_refusal_during_proc_close(self):
+        import namespace_boundary
         identity = (1,91,False)
         namespaces = {'pid':(3,4),'user':(3,5)}
-        reason = 'expected native host PID namespace and authentic procfs'
+        reason = 'no independent namespace binding'
         def fstatfs(_fd,out):
             supervisor.ctypes.cast(out,supervisor.ctypes.POINTER(supervisor.ctypes.c_long))[0] = 0x9fa0
             return 0
@@ -1006,8 +1154,9 @@ class Boundaries(unittest.TestCase):
                         _namespace=lambda _,name:namespaces[name],_root_view=lambda *a,**k:[],
                         _empty_wait=lambda:True,_flag=lambda _:0,_scheduler=lambda *_:None,
                         _open_fds=lambda:{0,1,2},_null=lambda _:True))
-                    namespace_check = stack.enter_context(patch.object(__import__('namespace_boundary'),
-                        'check',return_value=not invalid))
+                    stack.enter_context(patch.object(namespace_boundary,'_EXPECTED',None))
+                    namespace_check = stack.enter_context(patch.object(namespace_boundary,'check',
+                        side_effect=namespace_boundary.check if invalid else None,return_value=True))
                     stack.enter_context(patch.multiple(supervisor.resource,getrusage=lambda _:(0,),
                         getrlimit=lambda _:(1<<20,1<<20)))
                     stack.enter_context(patch.multiple(signal,pthread_sigmask=lambda *_:set(),
@@ -1015,7 +1164,7 @@ class Boundaries(unittest.TestCase):
                     stack.enter_context(patch.object(supervisor.fcntl,'fcntl',
                         side_effect=lambda fd,_:os.O_RDONLY if fd==0 else os.O_WRONLY))
                     if invalid or close_fails:
-                        with self.assertRaises((ValueError,OSError)) as stopped:
+                        with self.assertRaises(RuntimeError if invalid else OSError) as stopped:
                             supervisor._setup(account)
                         primary = stopped.exception
                         if invalid:
@@ -1094,6 +1243,77 @@ class Boundaries(unittest.TestCase):
                                      [(2,9),(1,5)] if census_error is not None else [(1,5)])
                     supervisor._close_tree(account.previous)
                     self.assertEqual(closed,[102,101] if census_error is not None else [102,101,201,202])
+
+    def test_visible_proc_receipt_preserves_validation_and_each_close_error(self):
+        from io import BytesIO
+        first,again=51,52
+        cases=(('restricted',(first,),False),('restricted',(),False),('changed',(again,first),False),
+               ('changed',(again,first),True),('changed',(),False),('valid',(again,first),False),
+               ('valid',(again,),False),('valid',(first,),False),('valid',(),False))
+        for view,failures,clock_fails in cases:
+            with self.subTest(view=view,failures=failures,clock_fails=clock_fails):
+                account=supervisor.Accounting(10,1000,8192,dict(interval_ns=100,grace_ns=10,reap_ns=50))
+                errors={fd:OSError(5,'mount fd '+str(fd)) for fd in failures}
+                now=47
+                clock_error=OSError(5,'refusal clock unavailable')
+                def timestamp():
+                    if clock_fails:
+                        raise clock_error
+                    return now
+                def contents(path,mode):
+                    if path=='/proc/self/mountinfo':
+                        option=b',subset=pid' if view=='restricted' else b''
+                        return BytesIO(b'42 1 0:1 / /proc rw - proc proc rw'+option+b'\n')
+                    self.assertIn(path,[f'/proc/self/fdinfo/{first}',f'/proc/self/fdinfo/{again}'])
+                    mount=b'43' if path==f'/proc/self/fdinfo/{again}' and view=='changed' else b'42'
+                    return BytesIO(b'mnt_id:\t'+mount+b'\n')
+                def close(fd):
+                    nonlocal now
+                    now+=1
+                    if fd in errors:
+                        raise errors[fd]
+                inode=types.SimpleNamespace(st_dev=1,st_ino=2)
+                with patch.object(os,'readlink',return_value=str(os.getpid())), \
+                     patch.object(os,'open',side_effect=[first,again]), patch('builtins.open',side_effect=contents), \
+                     patch.object(os,'fstat',return_value=inode), patch.object(os,'close',side_effect=close) as closed, \
+                     patch.object(time,'monotonic_ns',side_effect=timestamp) as mount_clock, \
+                     patch.object(supervisor,'clock',side_effect=timestamp) as latch_clock:
+                    if view=='valid' and not failures:
+                        supervisor._visibility()
+                        self.assertEqual(account.receipt['cleanup'],[])
+                    else:
+                        with self.assertRaises(OSError if view=='valid' else ValueError) as caught:
+                            supervisor._visibility()
+                        primary=caught.exception
+                        if view=='valid':
+                            self.assertIs(primary,errors[failures[0]])
+                            secondaries=failures[1:]
+                        else:
+                            reason=('restricted procfs visibility' if view=='restricted'
+                                    else 'visible procfs changed during verification')
+                            self.assertEqual(str(primary),reason)
+                            secondaries=failures
+                        receipt=account.latch(primary).receipt
+                        self.assertEqual(receipt['failure'],type(primary).__name__+': '+str(primary))
+                        self.assertEqual(receipt['failure_errno'],getattr(primary,'errno',None))
+                        cleanup=['secondary: '+repr(errors[fd]) for fd in secondaries]
+                        if clock_fails:
+                            self.assertIsNone(receipt['failure_ns'])
+                            self.assertIsNone(receipt['since_last_complete_end_ns'])
+                            supervisor.Custody(account).retire(None,None)
+                            self.assertEqual(receipt['retirement']['status'],'NO_LAUNCH')
+                            self.assertIsNone(receipt['retirement']['grace_ns'])
+                            self.assertIsNone(receipt['retirement']['cutoff_ns'])
+                            mount_clock.assert_called_once_with()
+                            latch_clock.assert_not_called()
+                            cleanup.insert(0,'secondary: procfs refusal timestamp unavailable: '+repr(clock_error))
+                        elif view!='valid':
+                            self.assertEqual(receipt['failure_ns'],47)
+                        else:
+                            self.assertEqual(receipt['failure_ns'],48 if again in failures else 49)
+                        self.assertEqual(receipt['cleanup'],cleanup)
+                self.assertEqual([call.args[0] for call in closed.call_args_list],
+                                 [first] if view=='restricted' else [again,first])
 
     def test_pid_mounts_follow_visible_layer(self):
         def row(mid,parent,path):

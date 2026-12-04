@@ -1187,8 +1187,22 @@ fixtures['_fixture_own_terminal_probe'](probe)
         r,w=os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
         parent=os.getpid()
         real_poll=_fixture_poll
+        real_wait=_fixture_wait
+        real_fork=os.fork
         cancelled=KeyboardInterrupt()
         observed=[]
+        owners=[]
+        owner_status=[]
+        def fork():
+            pid=real_fork()
+            if pid and os.getpid()==parent:
+                owners.append(pid)
+            return pid
+        def wait(pid,end,**kwargs):
+            status=real_wait(pid,end,**kwargs)
+            if os.getpid()==parent:
+                owner_status.append((pid,status))
+            return status
         def actor():
             os.write(w,str(os.getpid()).encode())
             time.sleep(15)
@@ -1200,17 +1214,36 @@ fixtures['_fixture_own_terminal_probe'](probe)
                 raise cancelled
             return real_poll(fds,timeout)
         try:
-            with patch.dict(globals(),_fixture_poll=interrupt):
+            with patch.object(os,'fork',new=fork), patch.dict(globals(),_fixture_poll=interrupt,_fixture_wait=wait):
                 with self.assertRaises(KeyboardInterrupt) as caught:
                     _run_fixture_watchdog(actor,budget=12)
             self.assertIs(caught.exception,cancelled)
             self.assertEqual(len(observed),1)
             with self.assertRaises(ProcessLookupError):
                 os.pidfd_open(observed[0])
-            with self.assertRaises(ChildProcessError):
-                os.waitpid(-1,os.WNOHANG)
+            self.assertEqual(len(owners),1)
+            self.assertEqual(owner_status,[(owners[0],0)],'caller must reap its own watchdog owner')
         finally:
             os.close(r); os.close(w)
+
+    def test_wrapper_cancellation_preserves_another_childs_wait_status(self):
+        def exercise():
+            other=os.fork()
+            if other==0:
+                os._exit(37)
+            try:
+                # Keep an exited sibling waitable throughout the cancellation test.
+                seen=os.waitid(os.P_PID,other,os.WEXITED|os.WNOWAIT)
+                self.assertEqual((seen.si_pid,seen.si_status),(other,37))
+                self.test_fixture_watchdog_reaps_on_wrapper_cancellation()
+            finally:
+                try:
+                    pid,status=os.waitpid(other,os.WNOHANG)
+                except ChildProcessError:
+                    pid,status=None,None
+            self.assertEqual(pid,other,'cancellation test consumed the sibling exit')
+            self.assertEqual(os.waitstatus_to_exitcode(status),37)
+        self.assertEqual(_run_fixture_watchdog(exercise,budget=16),('pass',0))
 
     def test_watchdog_owner_shares_caller_cleanup_deadline_after_delayed_notification(self):
         now=100.0
@@ -1873,6 +1906,133 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 self.assertEqual((len(waits), len(scans)), (expected_waits, expected_scans))
                 self.assertEqual(len(pauses), int(gate == "after_normal_sleep"))
                 self.assertFalse(failure["group_exit_verified"])
+
+    def test_traced_signal_and_first_wait_require_remaining_time(self):
+        class Guard:
+            executable_fd, loader_fd = 71, 72
+
+        leader, worker, cutoff = 42001, 42002, 105
+        usage = SimpleNamespace(ru_maxrss=0, ru_utime=0, ru_stime=0)
+        for transition, observed in (("group", 104), ("group", 105), ("group", 106),
+                                     ("first_tid", 105), ("last_tid", 106), ("cancel", 104)):
+            with self.subTest(transition=transition, observed=observed):
+                work = self.work / f"{transition}-{observed}"
+                work.mkdir()
+                now, faults = 100, []
+                signals, waits = [], []
+                initial = self.api._Failure("deadline_exceeded")
+                first, second = KeyboardInterrupt("TID signal"), SystemExit("clock")
+                trace = self.api._RuntimeTrace.__new__(self.api._RuntimeTrace)
+                trace.leader_exit, trace.leader_usage = None, None
+                trace.tids, trace.owned_tids = {worker}, {worker}
+
+                def refuse():
+                    raise initial
+
+                def stop_group(group, sig):
+                    nonlocal now
+                    self.assertEqual((group, sig), (leader, signal.SIGKILL))
+                    now = observed if transition == "group" else 104
+
+                def stop_tid(tid, sig):
+                    nonlocal now
+                    self.assertEqual(sig, signal.SIGKILL)
+                    signals.append(tid)
+                    if transition == "cancel":
+                        raise first
+                    if (transition == "first_tid" and len(signals) == 1
+                            or transition == "last_tid" and len(signals) == 2):
+                        now = observed
+
+                def clock():
+                    if transition == "cancel" and signals and len(faults) < 2:
+                        faults.append(second)
+                        raise second
+                    return now
+
+                def wait(target, flags):
+                    self.assertEqual(flags, os.WNOHANG | trace._WALL)
+                    waits.append(target)
+                    if target == -leader and trace.leader_exit is None:
+                        return leader, signal.SIGKILL, usage
+                    if target == worker:
+                        return worker, signal.SIGKILL, usage
+                    raise ChildProcessError()
+
+                stream = SimpleNamespace(fileno=refuse, close=lambda: None)
+                child = SimpleNamespace(pid=leader, stdout=stream, stderr=stream)
+                with patch.object(self.api, "_RuntimeGuard", Guard), patch.object(self.api, "_RuntimeTrace", return_value=trace), \
+                     patch.object(trace, "receipt", return_value={}), patch.object(trace, "close"), \
+                     patch.object(self.api.fcntl, "fcntl", return_value=255), \
+                     patch.object(self.api.subprocess, "Popen", return_value=child), \
+                     patch.object(self.api, "_signal_group", side_effect=stop_group) as stop, \
+                     patch.object(self.api.os, "kill", side_effect=stop_tid), patch.object(self.api.os, "wait4", side_effect=wait), \
+                     patch.object(self.api, "time", SimpleNamespace(monotonic=clock, sleep=self.fail)), \
+                     self.assertRaises(KeyboardInterrupt if transition == "cancel" else self.api._Failure) as caught:
+                    self.api._run_native(["/proc/self/fd/71"], cwd=work, deadline=cutoff, limits=self.small_limits(),
+                        stdout_path=work/"out", stderr_path=work/"err", runtime_guard=Guard())
+                self.assertIs(caught.exception, first if transition == "cancel" else initial)
+                stop.assert_called_once_with(leader, signal.SIGKILL)
+                retired = transition == "group" and observed < cutoff
+                expected_signals = {"group": 2 if retired else 0, "first_tid": 1, "last_tid": 2, "cancel": 1}
+                self.assertEqual(len(signals), expected_signals[transition])
+                self.assertEqual(len(set(signals)), len(signals))
+                self.assertEqual(waits, [-leader, worker, -leader] if retired else [])
+                self.assertEqual(len(faults), 2 if transition == "cancel" else 0)
+                receipt = json.loads((work/"out.receipt.json").read_bytes())
+                self.assertEqual(receipt["exit_code"], -signal.SIGKILL if retired else None)
+                if retired:
+                    self.assertNotIn("cleanup_failure", receipt)
+                else:
+                    failure = receipt["cleanup_failure"]
+                    self.assertFalse(failure["reaping_verified"])
+                    self.assertEqual(failure["remaining_tracee_ids"], [leader, worker])
+
+    def test_untraced_first_wait_refuses_strictly_late_unreaped_leader(self):
+        leader, cutoff = 42001, 105
+        usage = SimpleNamespace(ru_maxrss=0, ru_utime=0, ru_stime=0)
+        for after_signal in (104, 105, 106):
+            with self.subTest(after_signal=after_signal):
+                work = self.work / str(after_signal)
+                work.mkdir()
+                now = 100
+                first = KeyboardInterrupt("command")
+
+                def refuse():
+                    raise first
+
+                def stop_group(group, sig):
+                    nonlocal now
+                    self.assertEqual((group, sig), (leader, signal.SIGKILL))
+                    now = after_signal
+
+                stream = SimpleNamespace(fileno=refuse, close=lambda: None)
+                child = SimpleNamespace(pid=leader, stdout=stream, stderr=stream)
+                with patch.object(self.api.subprocess, "Popen", return_value=child), \
+                     patch.object(self.api, "_signal_group", side_effect=stop_group) as stop, \
+                     patch.object(self.api.os, "wait4", return_value=(leader, signal.SIGKILL, usage)) as wait, \
+                     patch.object(self.api, "_group_usage", return_value=(0, 0, [])) as scan, \
+                     patch.object(self.api, "time", SimpleNamespace(monotonic=lambda: now, sleep=self.fail)), \
+                     self.assertRaises(KeyboardInterrupt) as caught:
+                    self.api._run_native([sys.executable, "-c", "pass"], cwd=work, deadline=cutoff,
+                        limits=self.small_limits(), stdout_path=work/"out", stderr_path=work/"err")
+                self.assertIs(caught.exception, first)
+                stop.assert_called_once_with(leader, signal.SIGKILL)
+                receipt = json.loads((work/"out.receipt.json").read_bytes())
+                self.assertEqual(receipt["status"], "FAIL")
+                if after_signal <= cutoff:
+                    wait.assert_called_once_with(-leader, os.WNOHANG)
+                    scan.assert_called_once_with(leader)
+                    self.assertEqual(receipt["exit_code"], -signal.SIGKILL)
+                    self.assertNotIn("cleanup_failure", receipt)
+                else:
+                    wait.assert_not_called()
+                    scan.assert_not_called()
+                    self.assertIsNone(receipt["exit_code"])
+                    failure = receipt["cleanup_failure"]
+                    self.assertEqual(failure["unreaped_leader_pid"], leader)
+                    self.assertFalse(failure["group_exit_verified"])
+                    self.assertIsNone(failure["remaining_group_member_ids"])
 
     def test_traced_retirement_retries_first_clock_for_reaped_leader(self):
         leader, adopted, cutoff = 42001, 42002, 105

@@ -152,6 +152,8 @@ def _require_clean_read(error):
 def _record_proc_read_cleanup(receipt, error):
     if hasattr(error, 'proc_read_cleanup'):
         receipt['cleanup'].append(error.proc_read_cleanup)
+    if hasattr(error, 'proc_mount_cleanup'):
+        receipt['cleanup'].extend(error.proc_mount_cleanup)
 
 
 def _absent(pid, pin, *, before=None):
@@ -246,7 +248,7 @@ class Measurement:
                     pin_stat_error=kind,numeric_path_absent=True)
 
     def departure(self, pid):
-        proof = self.departure_proof(pid)
+        proof = self.departure_proof(pid,before=self.check)
         self.departed.add(pid)
         return proof
 
@@ -667,7 +669,7 @@ class Measurement:
             changes.append((pid,proof,'new pinned leaf after first endpoint'))
         for pid in first.keys() & second.keys():
             obs.update(stage='pinned endpoint',pid=pid)
-            try: end,_=_stat(self.known[pid][0],pid)
+            try: end,_=_stat(self.known[pid][0],pid,before=self.check)
             except GONE as exc:
                 self.note_read_failure(pid,exc)
                 changes.append((pid,self.departure(pid),'leaf departed during endpoint verification'))
@@ -760,10 +762,12 @@ class Accounting:
 
     def latch(self, exc):
         if self.first_failure is None:
-            now=getattr(exc,'refused_ns',clock())
+            now=exc.refused_ns if hasattr(exc,'refused_ns') else clock()
             self.first_failure = f'{type(exc).__name__}: {str(exc)[:1024]}'
             _record_proc_read_cleanup(self.receipt, exc)
-            self.receipt.update(automatic_retry=False,attempt_reusable=False,publication_allowed=False,failure_ns=now, failure_errno=getattr(exc, 'errno', None), since_last_complete_end_ns=now-self.last_end,
+            self.receipt.update(automatic_retry=False,attempt_reusable=False,publication_allowed=False,
+                                failure_ns=now, failure_errno=getattr(exc, 'errno', None),
+                                since_last_complete_end_ns=None if now is None else now-self.last_end,
                                 incomplete_scan=self.active_scan)
         if 'custody_confirmation' in self.receipt:
             self.receipt['custody_confirmation']['no_debt']=False
@@ -1127,12 +1131,22 @@ def _diagnose_terminal_workers(fd, leader, expected_ppid, names, sample_cutoff):
         observations.append(row)
         try:
             tfd = _checked_probe(guard, os.open, 'task/'+name, DIR, dir_fd=fd)
+            probe_failed = False
             try:
                 before, _ = _stat(tfd, tid, guard)
                 fields = _status(tfd, guard)
                 after, _ = _stat(tfd, tid, guard)
+            except BaseException as error:
+                probe_failed = True
+                row['probe_error'] = dict(error=type(error).__name__,errno=getattr(error,'errno',None))
+                if hasattr(error,'proc_read_cleanup'):
+                    row['proc_read_cleanup'] = error.proc_read_cleanup
+                raise
             finally:
-                os.close(tfd)
+                try: os.close(tfd)
+                except OSError as error:
+                    row['descriptor_close_error'] = dict(error=type(error).__name__,errno=error.errno)
+                    if not probe_failed: raise
             state = fields[b'State'].split()[0].decode('ascii')
             if (clock() < end and before == after and before[0] == expected_ppid
                 and int(fields[b'Tgid']) == leader and int(fields[b'Pid']) == tid
@@ -1559,25 +1573,34 @@ class Custody:
 
     def retire(self,sock,wake):
         a=self.a; r=a.receipt
-        t0=r['failure_ns']; grace=min(a.deadline,t0+a.cfg['grace_ns']); end=min(a.deadline,t0+a.cfg['reap_ns'])
+        t0=r['failure_ns']
+        no_launch=self.pid is None and not self.set_here
+        if no_launch and t0 is None:
+            # Mount visibility failed before custody began. No retirement clock was started.
+            grace=end=None
+        else:
+            grace=min(a.deadline,t0+a.cfg['grace_ns']); end=min(a.deadline,t0+a.cfg['reap_ns'])
         ret=r['retirement']=dict(status='RETIREMENT_UNCONFIRMED',quarantine=True,grace_ns=grace,cutoff_ns=end,
                 adoptees=[],all_eligible_echild=False,wake_eof=False,peer_eof=False)
         r['quarantine']=True
-        if self.pid is None and not self.set_here:
+        if no_launch:
             ret['status']='NO_LAUNCH'; return
         def time_left(): require(clock()<end,'shared retirement cutoff exhausted')
         def in_bound(): require(clock()<=end,'late retirement evidence')
-        pin_error=None
+        retirement_error=None
         @contextmanager
         def independent_check():
-            if pin_error is not None and clock()>=end:
-                raise pin_error
+            nonlocal retirement_error
+            if retirement_error is not None and clock()>=end:
+                raise retirement_error
             try:
                 yield
             except (ValueError,OSError) as error:
-                if pin_error is None: raise
-                r['cleanup'].append('secondary: '+repr(error)[:512])
-                _record_proc_read_cleanup(r,error)
+                if retirement_error is None:
+                    retirement_error=error
+                else:
+                    r['cleanup'].append('secondary: '+repr(error)[:512])
+                    _record_proc_read_cleanup(r,error)
         if self.pid is not None:
             if not self.waited and clock()<grace:
                 self.wait_until(grace,end)
@@ -1599,21 +1622,20 @@ class Custody:
                             in_bound()
                 if not self.waited: require(self.wait_until(end,end),'missing original terminal wait4')
             require(r['body_wait4'] and r['body_wait4']['returned_ns']<=end,'missing timely original receipt')
-            pin_error=self.drain_adoptees(ret,time_left,in_bound)
+            retirement_error=self.drain_adoptees(ret,time_left,in_bound)
             for channel in ('wake','peer'):
                 with independent_check():
                     self._drain_stream(channel,sock,wake,end,refusal=True)
                 ret[channel+'_eof']=getattr(self,channel+'_eof')
             with independent_check():
                 a.check_previous({a.owner:(None,None)},before=time_left)
-                if pin_error is not None:
-                    in_bound(); ret['prior_pins_checked']=True
+                in_bound(); ret['prior_pins_checked']=True
         with independent_check():
             time_left(); require(not _root_view(a,before=time_left),'remaining direct child debt')
             time_left(); require(_empty_wait(),'remaining kernel child debt'); in_bound()
             ret['all_eligible_echild']=True
-        if pin_error is not None:
-            raise pin_error
+        if retirement_error is not None:
+            raise retirement_error
         time_left(); _prctl(a.cfg['lib'],36,0)
         require(_flag(a.cfg['lib'])==0,'could not restore invocation-local subreaper'); in_bound()
         self.set_here=False

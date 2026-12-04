@@ -1127,8 +1127,7 @@ class _RuntimeTrace:
                 _require(entry is not None, "native_execution_failed")
                 confirm_empty_on_entry = entry >= end
             for tid in tuple(self.tids):
-                if require_time_on_entry:
-                    _require(time_left(), "native_execution_failed")
+                _require(time_left(), "native_execution_failed")
                 try:
                     os.kill(tid, signal.SIGKILL)
                 except ProcessLookupError:
@@ -1136,9 +1135,9 @@ class _RuntimeTrace:
                 except (KeyboardInterrupt, SystemExit) as error:
                     if cancellation is None:
                         cancellation = error
-            first_observation = not require_time_on_entry
-            while first_observation or time_left():
-                first_observation = False
+            allow_expired_wait = confirm_empty_on_entry
+            while allow_expired_wait or time_left():
+                allow_expired_wait = False
                 try:
                     empty, progress = self._reap_ready(end)
                     remaining = end - time.monotonic()
@@ -1512,16 +1511,16 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     before_wait = cleanup_time(retry_before=cleanup_deadline)
                     if before_wait is None:
                         break
-                    if not first_observation:
-                        # A normal sleep may finish exactly at the cutoff. The
-                        # original loop admitted one nonblocking wait there.
-                        if before_wait > cleanup_deadline or (
-                                before_wait == cleanup_deadline and retirement_cancellation is not None
-                                and not allow_cutoff_wait):
-                            break
                     # Normal shutdown can use all of its budget with the leader
                     # reaped and one adopted child still awaiting its final wait.
                     confirm_initial_group = first_observation and reaped and before_wait >= cleanup_deadline
+                    if before_wait > cleanup_deadline and not confirm_initial_group:
+                        break
+                    # A normal sleep may finish exactly at the cutoff. Keep
+                    # that nonblocking wait and the explicit signal-retry case.
+                    if (not first_observation and before_wait == cleanup_deadline
+                            and retirement_cancellation is not None and not allow_cutoff_wait):
+                        break
                     first_observation = False
                     wait_interrupted = False
                     if wait_children:
