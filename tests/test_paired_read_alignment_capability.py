@@ -4330,6 +4330,105 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
                 observation.assert_not_called()
                 native.assert_not_called()
 
+        # Errors can also occur after valid intake when the buffered mates are finalized.
+        real_open = Path.open
+        real_fsync = os.fsync
+        for operation in ("flush", "fsync"):
+            for mate_name in ("input-r1.fastq", "input-r2.fastq"):
+                with self.subTest(snapshot_finalization=operation, target=mate_name):
+                    writers, active_fds, closed, faults = [], {}, [], []
+
+                    created_memfds, closed_memfds, owned_memfds = [], [], {}
+                    real_create, real_close = os.memfd_create, os.close
+
+                    def create_memfd(name, flags):
+                        fd = real_create(name, flags)
+                        if name in ("alignment-input-r1", "alignment-input-r2"):
+                            identity = os.fstat(fd)
+                            owned_memfds[fd] = (identity.st_dev, identity.st_ino)
+                            created_memfds.append((name, fd))
+                        return fd
+
+                    def close_memfd(fd):
+                        if fd in owned_memfds:
+                            identity = os.fstat(fd)
+                            self.assertEqual((identity.st_dev, identity.st_ino), owned_memfds[fd])
+                            del owned_memfds[fd]  # An ambiguous close must not be retried.
+                            closed_memfds.append(fd)
+                        return real_close(fd)
+
+                    class SnapshotWriter:
+                        def __init__(stream, path, underlying):
+                            stream.path = path
+                            stream.underlying = underlying
+                            active_fds[underlying.fileno()] = stream
+
+                        def __getattr__(stream, name):
+                            return getattr(stream.underlying, name)
+
+                        def flush(stream):
+                            if operation == "flush" and stream.path.name == mate_name:
+                                faults.append((operation, mate_name))
+                                raise OSError(28, "Constructed buffered snapshot failure")
+                            return stream.underlying.flush()
+
+                        def close(stream):
+                            closed.append(stream.path.name)
+                            active_fds.pop(stream.underlying.fileno())
+                            return stream.underlying.close()
+
+                    def open_snapshot(path, *args, **kwargs):
+                        underlying = real_open(path, *args, **kwargs)
+                        if args == ("xb",) and path.name in ("input-r1.fastq", "input-r2.fastq"):
+                            writers.append(underlying)
+                            return SnapshotWriter(path, underlying)
+                        return underlying
+
+                    def sync_snapshot(fd):
+                        stream = active_fds.get(fd)
+                        if operation == "fsync" and stream is not None and stream.path.name == mate_name:
+                            faults.append((operation, mate_name))
+                            raise OSError(28, "Constructed durable snapshot failure")
+                        return real_fsync(fd)
+
+                    try:
+                        with ExitStack() as stack:
+                            stack.enter_context(patch.object(Path, "open", new=open_snapshot))
+                            stack.enter_context(patch.object(self.api.os, "memfd_create", side_effect=create_memfd))
+                            stack.enter_context(patch.object(self.api.os, "close", side_effect=close_memfd))
+                            stack.enter_context(patch.object(self.api.os, "fsync", side_effect=sync_snapshot))
+                            observe = stack.enter_context(patch.object(
+                                self.api, "_observe_resources", side_effect=AssertionError("Invalid snapshot admission")))
+                            refused = self.api.align_paired_fastq(
+                                r1, r2, input_profile, execution_profile=execution_profile(),
+                                resources=self.unused_resources())
+                        self.assertFalse(refused.is_valid)
+                        self.assertEqual(refused.artifacts, ())
+                        self.assertEqual(faults, [(operation, mate_name)])
+                        self.assertCountEqual(closed, ["input-r1.fastq", "input-r2.fastq"])
+                        self.assertTrue(all(stream.closed for stream in writers))
+                        self.assertFalse(active_fds)
+                        self.assertEqual([name for name, _ in created_memfds],
+                                         ["alignment-input-r1", "alignment-input-r2"])
+                        self.assertCountEqual(closed_memfds, [fd for _, fd in created_memfds])
+                        self.assertFalse(owned_memfds, "A failed finalization retained its snapshot memfd")
+                        observe.assert_not_called()
+                        self.assertEqual(refused.to_dict()["canonical_payload"]["diagnostics"],
+                                         [{"code": "resource_unavailable"}])
+                    finally:
+                        for fd, expected_id in owned_memfds.items():
+                            try:
+                                current = os.fstat(fd)
+                            except OSError as error:
+                                if error.errno != 9:
+                                    raise
+                            else:
+                                if (current.st_dev, current.st_ino) == expected_id:
+                                    real_close(fd)
+                        for stream in writers:
+                            if not stream.closed:
+                                stream.close()
+
         # Source-read errors are distinct from snapshot storage errors.
         source_error = OSError(5, "Constructed source read failure")
         source_tee = original_tee(b"record", io.BytesIO(), -1, time.monotonic() + 10)
@@ -6249,7 +6348,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                                 cleanup_error=None, signal_error=None, close_error=None,
                                 empty_tracked=False, traced=True, wait_mode="timeout",
                                 wait_error=None, group_mode="empty", leader_already_reaped=False,
-                                shutdown_timeout=False, adopted_order=()):
+                                shutdown_timeout=False, adopted_order=(), pipe_close_error=None):
             self.counter += 1
             work = self.work / ("constructed-supervision-" + str(self.counter))
             work.mkdir()
@@ -6393,7 +6492,28 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                         read_fd, write_fd = os.pipe()
                         os.close(write_fd)
                         streams.append(os.fdopen(read_fd, "rb", buffering=0))
-                    proc = SimpleNamespace(pid=pid, stdout=streams[0], stderr=streams[1], returncode=None)
+                    state.reader_close_attempts = []
+
+                    class CheckedReader:
+                        def __init__(reader, stream, label):
+                            reader.stream, reader.label = stream, label
+
+                        def fileno(reader):
+                            return reader.stream.fileno()
+
+                        @property
+                        def closed(reader):
+                            return reader.stream.closed
+
+                        def close(reader):
+                            state.reader_close_attempts.append(reader.label)
+                            reader.stream.close()
+                            if reader.label == "stdout":
+                                raise pipe_close_error
+
+                    readers = streams if pipe_close_error is None else [
+                        CheckedReader(stream, label) for stream, label in zip(streams, ("stdout", "stderr"))]
+                    proc = SimpleNamespace(pid=pid, stdout=readers[0], stderr=readers[1], returncode=None)
                     with ExitStack() as stack:
                         launch = stack.enter_context(patch.object(self.api.subprocess, "Popen", return_value=proc))
                         stack.enter_context(patch.object(self.api, "_RuntimeTrace", return_value=trace))
@@ -6420,11 +6540,62 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                                 cpu=min(os.sched_getaffinity(0)))
                         finally:
                             state.launches = launch.call_count
+                            state.readers_closed_at_return = tuple(stream.closed for stream in streams)
                 finally:
                     for stream in streams:
                         stream.close()
 
             return invoke, work, state
+
+        # The ordinary EOF path must close both actual readers before any fixture fallback.
+        eof_command, _, eof_state = constructed_command()
+        self.assertEqual(eof_command()["status"], "PASS")
+        self.assertEqual(eof_state.readers_closed_at_return, (True, True))
+
+        # Inspect the real pipe readers before the fixture can close them itself.
+        for stop in ("second_registration", "before_first_drain"):
+            with self.subTest(interrupted_pipe_readers=stop):
+                primary = KeyboardInterrupt("Constructed supervisor interruption")
+                secondary = OSError(5, "Constructed pipe cleanup failure")
+                invoke, _, state = constructed_command(primary, pipe_close_error=secondary)
+                registrations = []
+                real_register = self.api.selectors.DefaultSelector.register
+
+                def register_or_interrupt(selector, fileobj, events, data=None):
+                    registrations.append(fileobj)
+                    if stop == "second_registration" and len(registrations) == 2:
+                        raise primary
+                    return real_register(selector, fileobj, events, data)
+
+                with patch.object(self.api.selectors.DefaultSelector, "register", new=register_or_interrupt):
+                    with self.assertRaises(KeyboardInterrupt) as caught:
+                        invoke()
+                self.assertIs(caught.exception, primary)
+                self.assertEqual(len(registrations), 2)
+                self.assertEqual(state.readers_closed_at_return, (True, True))
+                self.assertCountEqual(state.reader_close_attempts, ["stdout", "stderr"])
+                self.assertEqual(state.stages.count("kill_and_reap"), 1)
+
+        for new_cancellation in (KeyboardInterrupt("Constructed receipt cancellation"), SystemExit(19)):
+            for prior_failure in (self.api._Failure("deadline_exceeded"),
+                                  KeyboardInterrupt("Original interruption"), SystemExit(23)):
+                with self.subTest(command_error=type(prior_failure).__name__,
+                                  receipt_cancellation=type(new_cancellation).__name__):
+                    self.counter += 1
+                    work = self.work / ("receipt-cancellation-" + str(self.counter))
+                    work.mkdir()
+                    expected = (prior_failure if isinstance(prior_failure, (KeyboardInterrupt, SystemExit))
+                                else new_cancellation)
+                    receipt_fault[0] = new_cancellation
+                    with patch.object(self.api.subprocess, "Popen", side_effect=prior_failure), \
+                            patch.object(self.api, "_private_json", side_effect=fail_receipt) as store:
+                        with self.assertRaises(type(expected)) as caught:
+                            self.api._run_native(
+                                [sys.executable, "-I", "-B", "-c", "pass"], cwd=work,
+                                deadline=time.monotonic() + 10, limits=self.small_limits(),
+                                stdout_path=work / "command.stdout", stderr_path=work / "command.stderr")
+                    self.assertIs(caught.exception, expected)
+                    store.assert_called_once()
 
         # Normal shutdown and exception cleanup consume one absolute allowance.
         # These bounded clock steps exercise both traced and untraced entry paths.
@@ -8393,6 +8564,11 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
         real_close = self.api.os.close
         for owner_case, fault_role, initial_kind, caller_except in (
                 ("success", None, None, False),
+                ("preseal_keyboard", None, None, False),
+                ("preseal_exit", None, None, False),
+                ("preseal_first_cancel", None, None, False),
+                ("preseal_cancel_then_ordinary", None, None, False),
+                ("preseal_both_ordinary", None, None, False),
                 ("snapshot_close", "snapshot", None, False),
                 ("executor_close", "executor", None, False),
                 ("loader_close", "loader", None, False),
@@ -8423,9 +8599,15 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                               else KeyboardInterrupt("Constructed owner cancellation")
                               if initial_kind == "keyboard" else SystemExit(29)
                               if initial_kind == "system_exit" else None)
-                cancellation = (initiating if isinstance(initiating, (KeyboardInterrupt, SystemExit))
-                                else cleanup_error if isinstance(cleanup_error, (KeyboardInterrupt, SystemExit))
-                                else None)
+                preseal_errors = {
+                    "preseal_keyboard": (cleanup_error, KeyboardInterrupt("Observed owner interrupted")),
+                    "preseal_exit": (cleanup_error, SystemExit(37)),
+                    "preseal_first_cancel": (KeyboardInterrupt("Snapshot owner interrupted"), SystemExit(41)),
+                    "preseal_cancel_then_ordinary": (SystemExit(43), cleanup_error),
+                    "preseal_both_ordinary": (cleanup_error, OSError(5, "Later owner failure")),
+                }.get(owner_case)
+                cancellation = next((error for error in (initiating, cleanup_error, *(preseal_errors or ()))
+                                     if isinstance(error, (KeyboardInterrupt, SystemExit))), None)
 
                 def retain_fds(role, descriptors):
                     for fd in descriptors:
@@ -8471,12 +8653,18 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 def close_snapshot(owner):
                     if owner is owner_objects.get("snapshot"):
                         owner_attempts.append("snapshot")
-                    return real_snapshot_close(owner)
+                    result = real_snapshot_close(owner)
+                    if preseal_errors is not None and owner is owner_objects.get("snapshot"):
+                        raise preseal_errors[0]
+                    return result
 
                 def close_observed(owner):
                     if owner is owner_objects.get("observed"):
                         owner_attempts.append("observed")
-                    return real_observed_close(owner)
+                    result = real_observed_close(owner)
+                    if preseal_errors is not None and owner is owner_objects.get("observed"):
+                        raise preseal_errors[1]
+                    return result
 
                 def owner_command(*args, **kwargs):
                     if initiating is not None and owner_case != "bind_with_index_exit":
@@ -8551,6 +8739,9 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                         with self.assertRaises(OSError):
                             os.fstat(fd)
                     self.assertEqual(injected[0], fault_role is not None)
+                    if owner_case == "preseal_both_ordinary":
+                        self.assertTrue(any(error is preseal_errors[0] for error in refusal_errors))
+                        self.assertFalse(any(error is preseal_errors[1] for error in refusal_errors))
                     if initial_kind == "failure" and cancellation is None:
                         self.assertTrue(any(error is initiating for error in refusal_errors))
                     if initiating is not None and cancellation is not cleanup_error:
@@ -8629,6 +8820,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
         altered_paths, _ = self.vectors(altered_records)
         for alteration in ("rewrite", "replace"):
             with self.subTest(normalized_sam_change=alteration):
+                first_call = len(calls)
                 native_streams = {key: path.read_bytes() for key, path in altered_paths.items()}
                 normalized_before = []
 
@@ -8656,6 +8848,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                         changed = self.api.align_paired_fastq(
                             r1, r2, bound_profile(r1, r2), execution_profile=execution_profile(),
                             resources=self.unused_resources())
+                    self.assertEqual(calls[first_call:], ["alignment"])
                     self.assertEqual(normalized_before, [native_sam_bytes])
                     self.assertEqual((control_workspaces[-1] / "native.sam").read_bytes(), native_sam_bytes)
                     self.assertFalse(changed.is_valid)
