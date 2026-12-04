@@ -26,6 +26,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zlib
 
@@ -50,6 +51,9 @@ MAX_BAI_BYTES = 67108864
 MAX_RESULT_BYTES = 65536
 _MAX_PRIVATE_JSON_BYTES = 65536
 _MAX_CLEANUP_ERRORS = 16
+# Linux UAPI pidfd_send_signal(2), also usable on Python versions that
+# forward flags but do not yet export the symbolic constant.
+_PIDFD_SIGNAL_PROCESS_GROUP = getattr(signal, "PIDFD_SIGNAL_PROCESS_GROUP", 1 << 2)
 MAX_HEADER_BYTES = 1048576
 MAX_RECORD_BYTES = 16777216
 MAX_DECODED_BYTES = 2147483648
@@ -1402,10 +1406,40 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
             else:
                 # Pin before our first consuming wait. A later lookup by PID
                 # cannot recover this identity after an interrupted wait4.
+                # Python runs SIGINT handlers on the main thread even if a
+                # different thread receives the OS signal. Defer its handler
+                # through the store so the finalizer always owns a returned fd.
+                previous = signal.getsignal(signal.SIGINT)
+                defer = threading.current_thread() is threading.main_thread() and callable(previous)
+                pending = None
+
+                def defer_interrupt(signum, frame):
+                    nonlocal pending
+                    try:
+                        previous(signum, frame)
+                    except BaseException as interrupt:
+                        if pending is None:
+                            pending = interrupt
+                        else:
+                            note_cleanup_failure("leader_pidfd_handoff", interrupt)
+
                 try:
-                    leader_pin = os.pidfd_open(proc.pid)
-                except OSError:
-                    pass  # Without the pin, ambiguous retirement still refuses a retry.
+                    if defer:
+                        signal.signal(signal.SIGINT, defer_interrupt)
+                    try:
+                        leader_pin = os.pidfd_open(proc.pid)
+                    except OSError:
+                        pass  # Without the pin, ambiguous retirement still refuses a retry.
+                finally:
+                    if defer:
+                        try:
+                            signal.signal(signal.SIGINT, previous)
+                        except BaseException as restore_error:
+                            if pending is None:
+                                raise
+                            note_cleanup_failure("leader_pidfd_restore", restore_error)
+                        if pending is not None:
+                            raise pending
             for stream, target, name, maximum in (
                 (proc.stdout, out, "stdout_bytes", limits.stdout_bytes),
                 (proc.stderr, err, "stderr_bytes", limits.stderr_bytes),
@@ -1506,7 +1540,50 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     cleanup_deadline = start_cleanup + 5
             require_retirement_time = False
             allow_cutoff_wait = False
+            ambiguous_direct_wait = trace is None and leader_may_be_reaped and not reaped
+
+            def can_signal_pin():
+                if cleanup_deadline is None:
+                    return False
+                now = cleanup_time(retry_before=cleanup_deadline)
+                return now is not None and now < cleanup_deadline
+
             for attempt in range(2):
+                if ambiguous_direct_wait:
+                    # No consuming wait has completed in Python. Only a live
+                    # waitable child on the original pin can authorize a stop.
+                    if leader_pin is None:
+                        break
+                    if not can_signal_pin():
+                        require_retirement_time = True
+                        break
+                    try:
+                        status = os.waitid(os.P_PIDFD, leader_pin, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                    except (OSError, KeyboardInterrupt, SystemExit) as pin_error:
+                        note_cleanup_failure("leader_pidfd_proof", pin_error)
+                        break
+                    if status is not None:
+                        break
+                    if not can_signal_pin():
+                        require_retirement_time = True
+                        break
+                    try:
+                        # start_new_session made this child its session and group
+                        # leader. The kernel signals that pinned group directly.
+                        signal.pidfd_send_signal(leader_pin, signal.SIGKILL, None, _PIDFD_SIGNAL_PROCESS_GROUP)
+                    except (KeyboardInterrupt, SystemExit) as pin_error:
+                        note_cleanup_failure("signal_group", pin_error)
+                        require_retirement_time = True
+                        continue
+                    except (OSError, _Failure) as pin_error:
+                        note_cleanup_failure("signal_group", pin_error)
+                        if isinstance(pin_error, OSError) and pin_error.errno == errno.EINVAL and can_signal_pin():
+                            # Older kernels support only the exact leader.
+                            try:
+                                signal.pidfd_send_signal(leader_pin, signal.SIGKILL)
+                            except (OSError, KeyboardInterrupt, SystemExit) as leader_error:
+                                note_cleanup_failure("leader_pidfd_retry", leader_error)
+                    break
                 try:
                     _signal_group(proc.pid, signal.SIGKILL)
                 except (KeyboardInterrupt, SystemExit) as cleanup_error:
@@ -1521,20 +1598,6 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                         # observation exactly at the cutoff after a single
                         # interrupted signal and an uninterrupted clock read.
                         allow_cutoff_wait = trace is None and not reaped and retry_at == cleanup_deadline
-                    elif attempt == 0 and not reaped and leader_pin is not None and cleanup_deadline is not None:
-                        # The direct wait may or may not have consumed a status.
-                        # Prove a live waitable child on the original pin and use
-                        # that same pin for the signal, even if the group ID changes.
-                        try:
-                            now = cleanup_time(retry_before=cleanup_deadline)
-                            if now is not None and now < cleanup_deadline:
-                                status = os.waitid(os.P_PIDFD, leader_pin, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-                                if status is None:
-                                    now = cleanup_time(retry_before=cleanup_deadline)
-                                    if now is not None and now < cleanup_deadline:
-                                        signal.pidfd_send_signal(leader_pin, signal.SIGKILL)
-                        except (OSError, KeyboardInterrupt, SystemExit) as pin_error:
-                            note_cleanup_failure("leader_pidfd_retry", pin_error)
                     require_retirement_time = True
                 except (OSError, _Failure) as cleanup_error:
                     note_cleanup_failure("signal_group", cleanup_error)

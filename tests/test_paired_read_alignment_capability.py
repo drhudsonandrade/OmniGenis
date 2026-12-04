@@ -504,7 +504,8 @@ def _fixture_retire_adopted(end):
 
 def _fixture_exit_failure(label, error):
     try:
-        print(f'{label}: {type(error).__name__}: {error}', file=sys.stderr, flush=True)
+        print(f'{label}: {type(error).__name__}: {error}', *getattr(error,'__notes__',()),
+              sep='\n', file=sys.stderr, flush=True)
     except BaseException as log_error:
         error.add_note(f'fixture stderr failed: {type(log_error).__name__}')
     finally:
@@ -601,75 +602,98 @@ def _run_fixture_watchdog(action, *, budget=24, stop_fd=None, ready_fd=None, req
         raise
     observation_budget=budget+(4 if ready_fd is not None and not require_startup_exit else 0)
     if pid==0:
-        os.close(r); os.close(cancel_w)
+        exitcode=0
         try:
-            # The owner and the watchdog share the cancellation reader. Only
-            # the caller holds its writer, so caller exit requests cleanup too.
-            _fixture_own_terminal_probe(
-                lambda: _fixture_watch(action,budget,w,cancel_r,previous_mask,stop_fd,ready_fd,
-                                       require_startup_exit=require_startup_exit),
-                budget=observation_budget+4, cancel_fd=cancel_r)
-        except SystemExit as exit_status:
-            os._exit(_FIXTURE_ESCALATION_REAPED if exit_status.code==_FIXTURE_ESCALATION_REAPED else 1)
-        except BaseException as e:
-            _fixture_exit_failure('fixture watchdog refusal', e)
-        os._exit(0)
-    os.close(w); os.close(cancel_r)
-    owner_exit=[]
-    try:
-        # A pending SIGINT can be delivered here; this is already inside
-        # the cancellation path that closes the pipe and waits for cleanup.
-        signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
-        end=time.monotonic()+observation_budget+5
-        if not _fixture_poll([r],observation_budget+4):
-            raise AssertionError('fixture watchdog not responding')
-        raw=os.read(r,128)
-        status=_fixture_wait(pid,end,owner_exit=owner_exit)
-        if status!=0 or not raw: raise AssertionError('fixture watchdog failed')
-        label,count=raw.decode().split(':',1)
-        return label,int(count)
-    except BaseException as error:
-        # Announce the caller's clock before EOF so scheduling delays cannot
-        # give the owner a fresh five seconds. Abrupt caller exit still sends EOF.
-        cancel_start=None
-        try:
-            cancel_start=_fixture_cleanup_time()
-            if cancel_start is None:
-                error.add_note('fixture watchdog cleanup clock unavailable')
-            else:
-                os.write(cancel_w,struct.pack('!d',cancel_start))
-        except BaseException as notify_error:
-            error.add_note('fixture cancellation timestamp not sent: '+repr(notify_error))
-        writer,cancel_w=cancel_w,None
-        try:
-            os.close(writer)
-        except BaseException as close_error:
-            error.add_note('fixture cancellation writer close: '+repr(close_error))
-        status=None
-        if not owner_exit:
+            with ExitStack() as inherited:
+                _fixture_own_close(inherited,lambda:os.close(cancel_w),'fixture inherited cancellation writer close')
+                os.close(r)
+            # Only the caller holds the cancellation writer.
             try:
-                status=_fixture_finish_owner(pid,cancel_start+5,owner_exit) if cancel_start is not None else None
-                if status is None and owner_exit:
-                    error.add_note('fixture watchdog owner exit '+str(os.waitstatus_to_exitcode(owner_exit[0]))+
-                                   ' collected without timely retirement confirmation')
-                elif status is None:
-                    error.add_note('fixture watchdog retirement not verified')
-                elif os.waitstatus_to_exitcode(status)==_FIXTURE_ESCALATION_REAPED:
-                    error.add_note('fixture owner confirmed descendant retirement after escalation')
-                elif status!=0:
-                    error.add_note('fixture owner cleanup exited with status '+str(os.waitstatus_to_exitcode(status)))
-            except BaseException as cleanup_error:
-                error.add_note('fixture watchdog cleanup: '+type(cleanup_error).__name__)
-        elif isinstance(error,KeyboardInterrupt):
-            error.add_note('fixture watchdog owner exit '+str(os.waitstatus_to_exitcode(owner_exit[0]))+' already collected')
-            if cancel_start is not None and cancel_start<end:
-                status=owner_exit[0]
-        if isinstance(error,KeyboardInterrupt) and status is not None:
-            error.fixture_watchdog_owner_exitcode=os.waitstatus_to_exitcode(status)
-        raise
-    finally:
-        os.close(r)
-        if cancel_w is not None: os.close(cancel_w)
+                _fixture_own_terminal_probe(
+                    lambda: _fixture_watch(action,budget,w,cancel_r,previous_mask,stop_fd,ready_fd,
+                                           require_startup_exit=require_startup_exit),
+                    budget=observation_budget+4, cancel_fd=cancel_r)
+            except SystemExit as exit_status:
+                exitcode=_FIXTURE_ESCALATION_REAPED if exit_status.code==_FIXTURE_ESCALATION_REAPED else 1
+        except BaseException as error:
+            _fixture_exit_failure('fixture watchdog refusal', error)
+        os._exit(exitcode)
+
+    def close_writer():
+        nonlocal cancel_w
+        if cancel_w is not None:
+            writer,cancel_w=cancel_w,None
+            os.close(writer)
+
+    with ExitStack() as caller:
+        _fixture_own_close(caller,close_writer,'fixture cancellation writer close')
+        _fixture_own_close(caller,lambda:os.close(r),'fixture result reader close')
+        owner_exit=[]
+        inherited=[cancel_r,w]
+        mask_restored=False
+        end=None
+        try:
+            while inherited:
+                os.close(inherited.pop())
+            # A pending SIGINT can be delivered here; this is already inside
+            # the cancellation path that closes the pipe and waits for cleanup.
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+            mask_restored=True
+            end=time.monotonic()+observation_budget+5
+            if not _fixture_poll([r],observation_budget+4):
+                raise AssertionError('fixture watchdog not responding')
+            raw=os.read(r,128)
+            status=_fixture_wait(pid,end,owner_exit=owner_exit)
+            if status!=0 or not raw: raise AssertionError('fixture watchdog failed')
+            label,count=raw.decode().split(':',1)
+            return label,int(count)
+        except BaseException as error:
+            # Announce the caller's clock before EOF so scheduling delays cannot
+            # give the owner a fresh five seconds. Abrupt caller exit still sends EOF.
+            cancel_start=None
+            try:
+                cancel_start=_fixture_cleanup_time()
+                if cancel_start is None:
+                    error.add_note('fixture watchdog cleanup clock unavailable')
+                else:
+                    os.write(cancel_w,struct.pack('!d',cancel_start))
+            except BaseException as notify_error:
+                error.add_note('fixture cancellation timestamp not sent: '+repr(notify_error))
+            # The first refusal starts the cutoff before any remaining setup cleanup.
+            while inherited:
+                try: os.close(inherited.pop())
+                except BaseException as close_error:
+                    error.add_note('fixture inherited endpoint close: '+type(close_error).__name__)
+            if not mask_restored:
+                try: signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+                except BaseException as mask_error:
+                    error.add_note('fixture caller signal mask restoration unverified: '+type(mask_error).__name__)
+            try:
+                close_writer()
+            except BaseException as close_error:
+                error.add_note('fixture cancellation writer close: '+repr(close_error))
+            status=None
+            if not owner_exit:
+                try:
+                    status=_fixture_finish_owner(pid,cancel_start+5,owner_exit) if cancel_start is not None else None
+                    if status is None and owner_exit:
+                        error.add_note('fixture watchdog owner exit '+str(os.waitstatus_to_exitcode(owner_exit[0]))+
+                                       ' collected without timely retirement confirmation')
+                    elif status is None:
+                        error.add_note('fixture watchdog retirement not verified')
+                    elif os.waitstatus_to_exitcode(status)==_FIXTURE_ESCALATION_REAPED:
+                        error.add_note('fixture owner confirmed descendant retirement after escalation')
+                    elif status!=0:
+                        error.add_note('fixture owner cleanup exited with status '+str(os.waitstatus_to_exitcode(status)))
+                except BaseException as cleanup_error:
+                    error.add_note('fixture watchdog cleanup: '+type(cleanup_error).__name__)
+            elif isinstance(error,KeyboardInterrupt):
+                error.add_note('fixture watchdog owner exit '+str(os.waitstatus_to_exitcode(owner_exit[0]))+' already collected')
+                if end is not None and cancel_start is not None and cancel_start<end:
+                    status=owner_exit[0]
+            if isinstance(error,KeyboardInterrupt) and status is not None:
+                error.fixture_watchdog_owner_exitcode=os.waitstatus_to_exitcode(status)
+            raise
 
 
 def _fixture_own_terminal_probe(action, *, budget=20, cancel_fd=None):
@@ -808,6 +832,109 @@ def _retire_fixture_probe(run,request_stop,child_pin,error):
 
 
 class FixtureWatchdogContractTests(unittest.TestCase):
+    def test_watchdog_child_setup_refusal_exits_after_closing_owned_ends(self):
+        class ChildExit(BaseException):
+            pass
+
+        for faults, log_fails in (((),False), ((3,),False), ((6,),False), ((3,6),False), ((3,6),True)):
+            with self.subTest(faults=faults, log_fails=log_fails), ExitStack() as mocks:
+                errors={3:OSError('result reader close'),6:InterruptedError('writer close')}
+                closed=[]
+                def close(fd):
+                    closed.append(fd)
+                    if fd in faults: raise errors[fd]
+                stream=io.StringIO()
+                mocks.enter_context(patch.object(sys,'stderr',stream))
+                if log_fails:
+                    mocks.enter_context(patch.object(stream,'flush',side_effect=BrokenPipeError()))
+                mocks.enter_context(patch.object(signal,'getsignal',return_value=signal.SIG_DFL))
+                mocks.enter_context(patch.object(signal,'pthread_sigmask',return_value=set()))
+                mocks.enter_context(patch.object(os,'listdir',return_value=['one thread']))
+                mocks.enter_context(patch.object(os,'pipe2',side_effect=[(3,4),(5,6)]))
+                mocks.enter_context(patch.object(os,'fork',return_value=0))
+                mocks.enter_context(patch.object(os,'close',side_effect=close))
+                owner=mocks.enter_context(patch(__name__+'._fixture_own_terminal_probe'))
+                leave=mocks.enter_context(patch.object(os,'_exit',side_effect=ChildExit()))
+                with self.assertRaises(BaseException) as stopped:
+                    _run_fixture_watchdog(lambda:None)
+                self.assertIsInstance(stopped.exception,ChildExit)
+                leave.assert_called_once_with(1 if faults else 0)
+                self.assertEqual(closed,[3,6])
+                self.assertEqual(owner.call_count,int(not faults))
+                if faults:
+                    primary=errors[faults[0]]
+                    self.assertEqual(stream.getvalue().splitlines()[0],
+                                     f'fixture watchdog refusal: {type(primary).__name__}: {primary}')
+                    notes=['fixture inherited cancellation writer close: InterruptedError'] if len(faults)==2 else []
+                    self.assertEqual(stream.getvalue().splitlines()[1:],notes)
+                    if log_fails: notes.append('fixture stderr failed: BrokenPipeError')
+                    self.assertEqual(getattr(primary,'__notes__',[]),notes)
+
+    def test_watchdog_parent_setup_refusal_restores_mask_and_bounds_owner_wait(self):
+        owner=51001
+        for case in ('healthy','second close','both closes and cancellation','cutoff in cleanup'):
+            with self.subTest(case=case), ExitStack() as mocks:
+                first=OSError('parent setup close')
+                initial={signal.SIGTERM}
+                mask=set(initial)
+                now=100.0
+                closed,stamps,waits=[],[],[]
+                def setmask(how,signals):
+                    nonlocal mask
+                    previous=mask
+                    mask=mask|signals if how==signal.SIG_BLOCK else set(signals)
+                    if case=='both closes and cancellation' and closed==[4,5] and how==signal.SIG_SETMASK:
+                        raise KeyboardInterrupt('delivered on unmask')
+                    return previous
+                def close(fd):
+                    nonlocal now
+                    closed.append(fd)
+                    if case!='healthy' and fd==(5 if case=='second close' else 4): raise first
+                    if fd==5 and case=='both closes and cancellation': raise PermissionError('inherited close')
+                    if fd==5 and case=='cutoff in cleanup': now=105.
+                    if case=='both closes and cancellation' and fd in (3,6): raise OSError('endpoint close')
+                def write(fd,payload):
+                    self.assertEqual(fd,6)
+                    stamps.append(struct.unpack('!d',payload)[0])
+                    return len(payload)
+                def waitpid(pid,mode):
+                    self.assertEqual((pid,mode),(owner,os.WNOHANG))
+                    self.assertLess(now,105.)
+                    waits.append(pid)
+                    return pid,0
+                mocks.enter_context(patch.object(signal,'getsignal',return_value=signal.SIG_DFL))
+                mocks.enter_context(patch.object(signal,'pthread_sigmask',side_effect=setmask))
+                mocks.enter_context(patch.object(os,'listdir',return_value=['one thread']))
+                mocks.enter_context(patch.object(os,'pipe2',side_effect=[(3,4),(5,6)]))
+                mocks.enter_context(patch.object(os,'fork',return_value=owner))
+                mocks.enter_context(patch.object(os,'close',side_effect=close))
+                mocks.enter_context(patch.object(os,'write',side_effect=write))
+                mocks.enter_context(patch.object(os,'read',return_value=b'pass:0'))
+                mocks.enter_context(patch.object(os,'waitpid',side_effect=waitpid))
+                mocks.enter_context(patch.object(time,'monotonic',side_effect=lambda:now))
+                poll=mocks.enter_context(patch(__name__+'._fixture_poll',return_value={3:select.POLLIN}))
+                if case=='healthy':
+                    self.assertEqual(_run_fixture_watchdog(lambda:None),('pass',0))
+                else:
+                    with self.assertRaises(BaseException) as stopped:
+                        _run_fixture_watchdog(lambda:None)
+                    self.assertIs(stopped.exception,first)
+                self.assertEqual(mask,initial)
+                self.assertEqual(sorted(closed),[3,4,5,6])
+                self.assertEqual(stamps,[] if case=='healthy' else [100.])
+                self.assertEqual(waits,[] if case=='cutoff in cleanup' else [owner])
+                self.assertEqual(poll.call_count,int(case=='healthy'))
+                notes=getattr(first,'__notes__',[])
+                if case=='both closes and cancellation':
+                    self.assertEqual(notes,['fixture inherited endpoint close: PermissionError',
+                        'fixture caller signal mask restoration unverified: KeyboardInterrupt',
+                        "fixture cancellation writer close: OSError('endpoint close')",
+                        'fixture result reader close: OSError'])
+                elif case=='cutoff in cleanup':
+                    self.assertEqual(notes,['fixture watchdog retirement not verified'])
+                else:
+                    self.assertEqual(notes,[])
+
     def test_watchdog_readiness_requires_timely_observation(self):
         actor, cancel_fd, ready_fd = 51001, 4, 5
         for observed, cancelled in ((103, False), (104, False), (105, False), (105, True)):
@@ -3109,10 +3236,81 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 self.assertIsNone(cleanup['unreaped_leader_pid'])
                 self.assertEqual(cleanup['remaining_tracee_ids'], [])
 
+    def test_leader_pin_handoff_closes_acquired_fd_before_propagating_sigint(self):
+        pid = 42001
+        for interrupt_restore, fail_close in ((False, False), (True, True)):
+            with self.subTest(interrupt_restore=interrupt_restore, fail_close=fail_close):
+                work = self.work/str(fail_close)
+                work.mkdir()
+                first = KeyboardInterrupt("pin handoff")
+                second = SystemExit("SIGINT during restoration")
+                delivered = []
+                pin = None
+                pin_closed = False
+                real_close, install = os.close, signal.signal
+
+                def interrupt(signum, frame):
+                    delivered.append(signum)
+                    raise first if len(delivered) == 1 else second
+
+                def install_handler(signum, handler):
+                    previous = install(signum, handler)
+                    if interrupt_restore and handler is interrupt:
+                        signal.raise_signal(signal.SIGINT)
+                    return previous
+
+                def open_pin(target):
+                    nonlocal pin
+                    self.assertEqual(target, pid)
+                    pin = os.open(os.devnull, os.O_RDONLY)
+                    signal.raise_signal(signal.SIGINT)
+                    return pin
+
+                def close(fd):
+                    nonlocal pin_closed
+                    real_close(fd)
+                    if fd == pin:
+                        self.assertFalse(pin_closed)
+                        pin_closed = True
+                        if fail_close: raise OSError(5, "pin close")
+
+                stream = SimpleNamespace(close=lambda: None, fileno=self.fail)
+                child = SimpleNamespace(pid=pid, stdout=stream, stderr=stream)
+                usage = SimpleNamespace(ru_maxrss=0, ru_utime=0, ru_stime=0)
+                previous = install(signal.SIGINT, interrupt)
+                mask = signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
+                try:
+                    with patch.object(signal, "signal", side_effect=install_handler), \
+                         patch.object(self.api.subprocess, "Popen", return_value=child), \
+                         patch.object(os, "pidfd_open", side_effect=open_pin), patch.object(os, "close", side_effect=close), \
+                         patch.object(self.api, "_signal_group") as stop, \
+                         patch.object(os, "wait4", return_value=(pid, signal.SIGKILL, usage)), \
+                         patch.object(self.api, "_group_usage", return_value=(0, 0, [])), \
+                         self.assertRaises(KeyboardInterrupt) as caught:
+                        self.api._run_native([sys.executable, "-c", "pass"], cwd=work, deadline=time.monotonic()+5,
+                            limits=self.small_limits(), stdout_path=work/"out", stderr_path=work/"err")
+                    self.assertIs(caught.exception, first)
+                    self.assertIs(signal.getsignal(signal.SIGINT), interrupt)
+                    self.assertNotIn(signal.SIGINT, signal.pthread_sigmask(signal.SIG_BLOCK, ()))
+                    stop.assert_called_once_with(pid, signal.SIGKILL)
+                    self.assertTrue(pin_closed, "returned leader pin remained open after cancellation")
+                    self.assertEqual(delivered, [signal.SIGINT] * (2 if interrupt_restore else 1))
+                    receipt = json.loads((work/"out.receipt.json").read_bytes())
+                    self.assertEqual(receipt["status"], "FAIL")
+                    if fail_close:
+                        errors = receipt["cleanup_failure"]["errors"]
+                        self.assertEqual([(e["stage"], e["exception_type"]) for e in errors],
+                            [("leader_pidfd_restore", "SystemExit"), ("leader_pidfd_close", "OSError")])
+                finally:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+                    install(signal.SIGINT, previous)
+                    if pin is not None and not pin_closed:
+                        real_close(pin)
+
     def test_interrupted_direct_wait_retries_only_on_the_live_original_leader_pin(self):
         pid, pin = 42001, 73
         usage = SimpleNamespace(ru_maxrss=0, ru_utime=0, ru_stime=0)
-        for case in ("live", "consumed", "terminal", "probe failed", "probe interrupted",
+        for case in ("live", "legacy kernel", "legacy cutoff", "consumed", "terminal", "probe failed", "probe interrupted",
                      "cutoff before proof", "cutoff after proof", "pin unavailable"):
             with self.subTest(case=case), ExitStack() as stack:
                 work = self.work / case
@@ -3137,13 +3335,6 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                         return pid, 0 if case == "terminal" else signal.SIGKILL, usage
                     return 0, 0, usage
 
-                def signal_group(group, sig):
-                    nonlocal now
-                    self.assertEqual((group, sig), (pid, signal.SIGKILL))
-                    events.append("group signal")
-                    if case == "cutoff before proof": now = cutoff
-                    raise second
-
                 def observe(kind, fd, flags):
                     nonlocal now
                     self.assertEqual((kind, fd, flags), (os.P_PIDFD, pin, os.WEXITED | os.WNOHANG | os.WNOWAIT))
@@ -3155,11 +3346,19 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                     if case == "cutoff after proof": now = cutoff
                     return SimpleNamespace(si_pid=pid) if terminal else None
 
-                def signal_leader(fd, sig):
-                    nonlocal terminal
+                def signal_leader(fd, sig, info=None, flags=0):
+                    nonlocal now, terminal
                     self.assertEqual((fd, sig), (pin, signal.SIGKILL))
                     self.assertLess(now, cutoff)
-                    events.append("pinned signal")
+                    self.assertIsNone(info)
+                    self.assertIn(flags, (0, 1 << 2))
+                    events.append("pinned group" if flags else "pinned leader")
+                    if flags and events.count("pinned group") == 1:
+                        if case == "cutoff before proof": now = cutoff
+                        raise second
+                    if flags and case.startswith("legacy"):
+                        if case == "legacy cutoff": now = cutoff
+                        raise OSError(self.api.errno.EINVAL, "group scope unavailable")
                     terminal = True
 
                 def sleep(_delay):
@@ -3176,7 +3375,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 stack.enter_context(patch.object(os, "wait4", side_effect=wait))
                 stack.enter_context(patch.object(os, "waitid", side_effect=observe))
                 stack.enter_context(patch.object(signal, "pidfd_send_signal", side_effect=signal_leader))
-                stack.enter_context(patch.object(self.api, "_signal_group", side_effect=signal_group))
+                group = stack.enter_context(patch.object(self.api, "_signal_group"))
                 stack.enter_context(patch.object(self.api, "_group_usage",
                     side_effect=lambda _: (0, 0, [] if consumed else [pid])))
                 stack.enter_context(patch.object(self.api, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep)))
@@ -3184,17 +3383,81 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                     self.api._run_native([sys.executable, "-c", "pass"], cwd=work, deadline=cutoff,
                         limits=self.small_limits(), stdout_path=work/"out", stderr_path=work/"err")
                 self.assertIs(caught.exception, first)
-                expected = ["group signal"]
-                if case not in ("cutoff before proof", "pin unavailable"): expected.append("probe")
-                if case == "live": expected.append("pinned signal")
+                group.assert_not_called()
+                expected = [] if case == "pin unavailable" else ["probe"]
+                if case == "cutoff before proof": expected.append("pinned group")
+                if case in ("live", "legacy kernel", "legacy cutoff"):
+                    expected.extend(["pinned group", "probe", "pinned group"])
+                if case == "legacy kernel": expected.append("pinned leader")
                 self.assertEqual(events, expected)
                 opened.assert_called_once_with(pid)
                 if case == "pin unavailable": closed.assert_not_called()
                 else: closed.assert_called_once_with(pin)
                 receipt = json.loads((work/"out.receipt.json").read_bytes())
                 self.assertEqual(receipt["status"], "FAIL")
-                self.assertEqual(receipt["exit_code"], -signal.SIGKILL if case == "live" else
+                self.assertEqual(receipt["exit_code"], -signal.SIGKILL if case in ("live", "legacy kernel") else
                                  0 if case == "terminal" else None)
+
+    def test_interrupted_group_delivery_reaps_the_leader_and_its_live_descendant(self):
+        def exercise():
+            _fixture_adopt_orphans()
+            first = KeyboardInterrupt("direct wait before consumption")
+            second = SystemExit("first group stop before delivery")
+            real_wait, real_send = os.wait4, signal.pidfd_send_signal
+            statuses = {}
+            attempts = []
+            descendant = None
+            reader, writer = os.pipe()
+
+            def wait(target, flags):
+                nonlocal descendant
+                if target > 0 and descendant is None:
+                    self.assertTrue(_fixture_poll([reader], 3).get(reader, 0) & select.POLLIN)
+                    descendant = int(os.read(reader, 32))
+                    self.assertEqual(os.getpgid(descendant), target)
+                    raise first
+                pid, status, usage = real_wait(target, flags)
+                if pid:
+                    statuses[pid] = os.waitstatus_to_exitcode(status)
+                return pid, status, usage
+
+            def stop_group(pgid, sig):
+                # The published base reaches this first, before delivery.
+                attempts.append("numeric group")
+                raise second
+
+            def send(fd, sig, info=None, flags=0):
+                attempts.append("pinned group" if flags else "leader")
+                if len(attempts) == 1:
+                    raise second
+                return real_send(fd, sig, info, flags)
+
+            script = ("import os, sys, time\n"
+                      "child = os.fork()\n"
+                      "if child == 0: os.write(int(sys.argv[1]), str(os.getpid()).encode())\n"
+                      "time.sleep(30)\n")
+            try:
+                with patch.object(os, "wait4", side_effect=wait), \
+                     patch.object(self.api, "_signal_group", side_effect=stop_group), \
+                     patch.object(signal, "pidfd_send_signal", side_effect=send), \
+                     self.assertRaises(KeyboardInterrupt) as caught:
+                    self.api._run_native([sys.executable, "-I", "-c", script, str(writer)],
+                        cwd=self.work, deadline=time.monotonic()+10, limits=self.small_limits(wall=10),
+                        stdout_path=self.work/"out", stderr_path=self.work/"err", pass_fds=(writer,))
+                self.assertIs(caught.exception, first)
+                # Check actual consumed child status before any fixture cleanup.
+                self.assertEqual(statuses.get(descendant), -signal.SIGKILL, "descendant exit was not reaped")
+                self.assertEqual(attempts, ["pinned group", "pinned group"])
+                receipt = json.loads((self.work/"out.receipt.json").read_bytes())
+                self.assertEqual((receipt["status"], receipt["exit_code"]), ("FAIL", -signal.SIGKILL))
+                self.assertTrue(receipt["cleanup_failure"]["group_exit_verified"])
+            finally:
+                os.close(reader)
+                os.close(writer)
+
+        # The independent fixture owner recovers this actor's orphans on the base
+        # even if its command kills only the leader and the assertion fires.
+        self.assertEqual(_run_fixture_watchdog(exercise, budget=15), ("pass", 0))
 
     def test_interrupted_child_wait_requires_fresh_membership_evidence(self):
         leader, adopted = 42001, 42002
@@ -6138,6 +6401,12 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                         stack.enter_context(patch.object(self.api.os, "wait4", side_effect=wait))
                         stack.enter_context(patch.object(self.api.time, "monotonic", side_effect=lambda: clock[0]))
                         if not traced:
+                            # This synthetic child has the session and pin a real
+                            # Popen group leader would own through its first wait.
+                            stack.enter_context(patch.object(os, "pidfd_open", side_effect=lambda _: os.dup(streams[0].fileno())))
+                            stack.enter_context(patch.object(os, "waitid", return_value=None))
+                            stack.enter_context(patch.object(signal, "pidfd_send_signal",
+                                side_effect=lambda fd, sig, info=None, flags=0: signal_group(pid, sig)))
                             stack.enter_context(patch.object(self.api.time, "sleep", side_effect=cleanup_sleep))
                         stack.enter_context(patch.object(
                             self.api, "_group_usage", side_effect=group_usage))
