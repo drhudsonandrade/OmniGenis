@@ -378,12 +378,23 @@ class _FixtureLateExit(TimeoutError):
         self.status = status
 
 
-def _fixture_wait(pid,end,*,cancelled=None):
+def _fixture_wait(pid,end,*,cancelled=None,owner_exit=None):
     def active():
         return not (cancelled is not None and cancelled()) and time.monotonic() < end
 
     while active():
-        r,s=os.waitpid(pid,os.WNOHANG)
+        if owner_exit is None:
+            r,s=os.waitpid(pid,os.WNOHANG)
+        else:
+            # Record exact-owner consumption before delivering a pending terminal interrupt.
+            previous=signal.pthread_sigmask(signal.SIG_BLOCK,{signal.SIGINT})
+            try:
+                if not active(): return None
+                r,s=os.waitpid(pid,os.WNOHANG)
+                if r:
+                    owner_exit.append(s)
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK,previous)
         if r:
             if not active():
                 raise _FixtureLateExit(s)
@@ -392,6 +403,27 @@ def _fixture_wait(pid,end,*,cancelled=None):
         if remaining>0:
             time.sleep(min(.01,remaining))
     return None
+
+def _fixture_cleanup_time():
+    for _ in range(2):
+        try: return time.monotonic()
+        except (KeyboardInterrupt,InterruptedError): pass
+    return None
+
+def _fixture_finish_owner(pid,end,owner_exit):
+    while True:
+        now=_fixture_cleanup_time()
+        if now is None or now>=end:
+            return None
+        if owner_exit:
+            return owner_exit[0]
+        try:
+            return _fixture_wait(pid,end,owner_exit=owner_exit)
+        except _FixtureLateExit:
+            return None
+        except (KeyboardInterrupt,InterruptedError):
+            # The caller already has its primary cancellation and the cutoff is absolute.
+            continue
 
 def _fixture_poll(fds,timeout):
     watcher=select.poll()
@@ -423,8 +455,11 @@ def _fixture_retire_adopted(end):
         if len(raw)>8192: raise AssertionError('fixture descendant set too large')
         children=[int(x) for x in raw.split()]
         if not children:
+            if time.monotonic()>=end: break
             try: found=os.waitid(os.P_ALL,0,os.WEXITED|os.WNOHANG|os.WNOWAIT)
-            except ChildProcessError: return retired
+            except ChildProcessError:
+                if time.monotonic()>=end: break
+                return retired
             if found is not None:
                 children=[found.si_pid]
         for pid in children:
@@ -515,6 +550,8 @@ def _fixture_watch(action, budget, w, cancel_r, actor_mask, stop_fd, ready_fd=No
     os._exit(0)
 
 def _run_fixture_watchdog(action, *, budget=24, stop_fd=None, ready_fd=None):
+    if signal.getsignal(signal.SIGCHLD)==signal.SIG_IGN:
+        raise AssertionError('fixture watchdog cannot wait for its owner while the caller ignores SIGCHLD')
     if len(os.listdir('/proc/self/task'))!=1: raise AssertionError('fixture watchdog needs a single caller thread')
     r,w=os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
     try:
@@ -551,7 +588,7 @@ def _run_fixture_watchdog(action, *, budget=24, stop_fd=None, ready_fd=None):
             os._exit(1)
         os._exit(0)
     os.close(w); os.close(cancel_r)
-    reaped=False
+    owner_exit=[]
     try:
         # A pending SIGINT can be delivered here; this is already inside
         # the cancellation path that closes the pipe and waits for cleanup.
@@ -560,21 +597,20 @@ def _run_fixture_watchdog(action, *, budget=24, stop_fd=None, ready_fd=None):
         if not _fixture_poll([r],observation_budget+4):
             raise AssertionError('fixture watchdog not responding')
         raw=os.read(r,128)
-        try:
-            status=_fixture_wait(pid,end)
-        except _FixtureLateExit:
-            reaped=True
-            raise
-        reaped=status is not None
+        status=_fixture_wait(pid,end,owner_exit=owner_exit)
         if status!=0 or not raw: raise AssertionError('fixture watchdog failed')
         label,count=raw.decode().split(':',1)
         return label,int(count)
     except BaseException as error:
         # Announce the caller's clock before EOF so scheduling delays cannot
         # give the owner a fresh five seconds. Abrupt caller exit still sends EOF.
-        cancel_start=time.monotonic()
+        cancel_start=None
         try:
-            os.write(cancel_w,struct.pack('!d',cancel_start))
+            cancel_start=_fixture_cleanup_time()
+            if cancel_start is None:
+                error.add_note('fixture watchdog cleanup clock unavailable')
+            else:
+                os.write(cancel_w,struct.pack('!d',cancel_start))
         except BaseException as notify_error:
             error.add_note('fixture cancellation timestamp not sent: '+repr(notify_error))
         writer,cancel_w=cancel_w,None
@@ -582,10 +618,13 @@ def _run_fixture_watchdog(action, *, budget=24, stop_fd=None, ready_fd=None):
             os.close(writer)
         except BaseException as close_error:
             error.add_note('fixture cancellation writer close: '+repr(close_error))
-        if not reaped:
+        if not owner_exit:
             try:
-                status=_fixture_wait(pid,cancel_start+5)
-                if status is None:
+                status=_fixture_finish_owner(pid,cancel_start+5,owner_exit) if cancel_start is not None else None
+                if status is None and owner_exit:
+                    error.add_note('fixture watchdog owner exit '+str(os.waitstatus_to_exitcode(owner_exit[0]))+
+                                   ' collected without timely retirement confirmation')
+                elif status is None:
                     error.add_note('fixture watchdog retirement not verified')
                 elif os.waitstatus_to_exitcode(status)==_FIXTURE_ESCALATION_REAPED:
                     error.add_note('fixture owner confirmed descendant retirement after escalation')
@@ -593,6 +632,8 @@ def _run_fixture_watchdog(action, *, budget=24, stop_fd=None, ready_fd=None):
                     error.add_note('fixture owner cleanup exited with status '+str(os.waitstatus_to_exitcode(status)))
             except BaseException as cleanup_error:
                 error.add_note('fixture watchdog cleanup: '+type(cleanup_error).__name__)
+        elif isinstance(error,KeyboardInterrupt):
+            error.add_note('fixture watchdog owner exit '+str(os.waitstatus_to_exitcode(owner_exit[0]))+' already collected')
         raise
     finally:
         os.close(r)
@@ -807,6 +848,31 @@ class FixtureWatchdogContractTests(unittest.TestCase):
                 else:
                     self.assertEqual(polls,[(10.0,False)])
                 self.assertEqual(stopped,[actor] if case in ('sleep reaches cutoff','already cancelled') else [])
+
+    def test_empty_adoptee_census_requires_timely_echild_confirmation(self):
+        for census_end,wait_end,confirmed in ((.9,.99,True),(1.0,1.0,False),(.9,1.0,False),(.9,1.01,False)):
+            with self.subTest(census_end=census_end,wait_end=wait_end):
+                now=.8
+                class Census(io.BytesIO):
+                    name='fixture-children'
+                    def read(self,size):
+                        nonlocal now
+                        now=census_end
+                        return b''
+                def empty(kind,pid,flags):
+                    nonlocal now
+                    self.assertEqual((kind,pid,flags),(os.P_ALL,0,os.WEXITED|os.WNOHANG|os.WNOWAIT))
+                    now=wait_end
+                    raise ChildProcessError
+                with patch('builtins.open',side_effect=lambda *_:Census()), \
+                     patch.object(time,'monotonic',side_effect=lambda:now), \
+                     patch.object(os,'waitid',side_effect=empty) as wait:
+                    if confirmed:
+                        self.assertEqual(_fixture_retire_adopted(1.0),0)
+                    else:
+                        with self.assertRaisesRegex(AssertionError,'fixture descendants did not retire'):
+                            _fixture_retire_adopted(1.0)
+                self.assertEqual(wait.call_count,int(census_end<1.0))
 
     def test_last_adopted_reap_rechecks_empty_census_in_remaining_budget(self):
         child=51001
@@ -1224,6 +1290,163 @@ fixtures['_fixture_own_terminal_probe'](probe)
                     if primary is not None:
                         self.assertIn("detached fixture pidfd close: OSError",primary.__notes__)
 
+    def test_watchdog_rejects_ignored_sigchld_before_resources_or_fork(self):
+        owner=51001
+        for disposition in (signal.SIG_IGN,signal.SIG_DFL):
+            with self.subTest(disposition=disposition), ExitStack() as stack:
+                stack.enter_context(patch.object(signal,'getsignal',return_value=disposition))
+                stack.enter_context(patch.object(signal,'pthread_sigmask',return_value=set()))
+                stack.enter_context(patch.object(os,'listdir',return_value=['one-thread']))
+                pipes=stack.enter_context(patch.object(os,'pipe2',side_effect=[(3,4),(5,6)]))
+                fork=stack.enter_context(patch.object(os,'fork',return_value=owner))
+                stack.enter_context(patch.object(os,'close'))
+                stack.enter_context(patch.object(os,'read',return_value=b'pass:0'))
+                stack.enter_context(patch.dict(globals(),_fixture_poll=lambda *_:{3:select.POLLIN}))
+                wait=stack.enter_context(patch.object(os,'waitpid',return_value=(owner,0)))
+                if disposition==signal.SIG_IGN:
+                    with self.assertRaisesRegex(AssertionError,'caller ignores SIGCHLD'):
+                        _run_fixture_watchdog(lambda:None)
+                    pipes.assert_not_called()
+                    fork.assert_not_called()
+                    wait.assert_not_called()
+                else:
+                    self.assertEqual(_run_fixture_watchdog(lambda:None),('pass',0))
+                    fork.assert_called_once_with()
+                    wait.assert_called_once_with(owner,os.WNOHANG)
+
+    def test_watchdog_owner_wait_preserves_first_interrupt_and_consumed_status(self):
+        owner=51001
+        for case in ('uninterrupted cleanup','before consumption','after consumption','pending terminal interrupt',
+                     'cutoff before consumption','cutoff after consumption','ordinary wait already consumed'):
+            with self.subTest(case=case), ExitStack() as stack:
+                primary=KeyboardInterrupt('first cancellation')
+                secondary=KeyboardInterrupt('cleanup interrupted')
+                now=100.0
+                normal=case=='ordinary wait already consumed'
+                pending=None
+                blocked=False
+                queued=False
+                checks=[]
+                consumed=[]
+                interruptions=[]
+                def clock():
+                    nonlocal pending,now
+                    if pending is not None:
+                        error,pending=pending,None
+                        interruptions.append(error)
+                        if case=='cutoff after consumption': now=105.0
+                        raise error
+                    return now
+                def mask(how,signals):
+                    nonlocal blocked,queued
+                    previous={signal.SIGINT} if blocked else set()
+                    if how==signal.SIG_BLOCK:
+                        blocked=blocked or signal.SIGINT in signals
+                    elif how==signal.SIG_SETMASK:
+                        blocked=signal.SIGINT in signals
+                    if queued and not blocked:
+                        queued=False
+                        interruptions.append(secondary)
+                        raise secondary
+                    return previous
+                def waitpid(pid,flags):
+                    nonlocal now,pending,queued
+                    self.assertEqual((pid,flags),(owner,os.WNOHANG))
+                    checks.append(now)
+                    if len(checks)==1 and case in ('before consumption','cutoff before consumption'):
+                        now=105.0 if case.startswith('cutoff') else 104.0
+                        interruptions.append(secondary)
+                        raise secondary
+                    self.assertFalse(consumed,'owner exit consumed twice')
+                    consumed.append(pid)
+                    if case=='pending terminal interrupt':
+                        self.assertTrue(blocked,'SIGINT during consuming wait must be deferred until status is recorded')
+                        queued=True
+                    if normal or case in ('after consumption','cutoff after consumption'):
+                        pending=primary if normal else secondary
+                    return pid,0 if normal else _FIXTURE_ESCALATION_REAPED << 8
+                stack.enter_context(patch.object(signal,'getsignal',return_value=signal.SIG_DFL))
+                stack.enter_context(patch.object(signal,'pthread_sigmask',side_effect=mask))
+                stack.enter_context(patch.object(os,'listdir',return_value=['one-thread']))
+                stack.enter_context(patch.object(os,'pipe2',side_effect=[(3,4),(5,6)]))
+                stack.enter_context(patch.object(os,'fork',return_value=owner))
+                stack.enter_context(patch.object(os,'close'))
+                stack.enter_context(patch.object(os,'write'))
+                stack.enter_context(patch.object(os,'read',return_value=b'pass:0'))
+                stack.enter_context(patch.object(os,'waitpid',side_effect=waitpid))
+                stack.enter_context(patch.object(time,'monotonic',side_effect=clock))
+                stack.enter_context(patch(__name__+'._fixture_poll',return_value={3:select.POLLIN},
+                                          side_effect=None if normal else primary))
+                with self.assertRaises(KeyboardInterrupt) as caught:
+                    _run_fixture_watchdog(lambda:None)
+                self.assertIs(caught.exception,primary)
+                self.assertFalse(blocked)
+                if case!='uninterrupted cleanup':
+                    self.assertEqual(interruptions,[primary if normal else secondary])
+                self.assertEqual(checks,[100.0,104.0] if case=='before consumption' else [100.0])
+                self.assertEqual(consumed,[] if case=='cutoff before consumption' else [owner])
+                if normal: note='fixture watchdog owner exit 0 already collected'
+                elif case=='cutoff before consumption': note='fixture watchdog retirement not verified'
+                elif case=='cutoff after consumption':
+                    note=f'fixture watchdog owner exit {_FIXTURE_ESCALATION_REAPED} collected without timely retirement confirmation'
+                else: note='fixture owner confirmed descendant retirement after escalation'
+                self.assertIn(note,primary.__notes__)
+
+    def test_watchdog_owner_cleanup_clock_interruption_is_bounded(self):
+        owner=51001
+        for case,expected_misses in (('no initial time',2),('no wait time',2),('no time after exit',3),
+                                     ('clock recovers',1)):
+            with self.subTest(case=case), ExitStack() as stack:
+                first=KeyboardInterrupt('primary')
+                pending=False
+                misses=[]
+                def clock():
+                    nonlocal pending
+                    if pending:
+                        misses.append(1)
+                        self.assertLessEqual(len(misses),expected_misses,'unbounded clock retry')
+                        pending=case!='clock recovers'
+                        raise KeyboardInterrupt('cleanup clock interrupted')
+                    return 100.0
+                def cancel(*args):
+                    nonlocal pending
+                    pending=case=='no initial time'
+                    raise first
+                def notify(fd,payload):
+                    nonlocal pending
+                    self.assertEqual((fd,struct.unpack('!d',payload)),(6,(100.0,)))
+                    pending=case in ('no wait time','clock recovers')
+                    return len(payload)
+                def waitpid(pid,flags):
+                    nonlocal pending
+                    self.assertEqual((pid,flags),(owner,os.WNOHANG))
+                    pending=case=='no time after exit'
+                    return pid,_FIXTURE_ESCALATION_REAPED << 8
+                stack.enter_context(patch.object(signal,'getsignal',return_value=signal.SIG_DFL))
+                stack.enter_context(patch.object(signal,'pthread_sigmask',return_value=set()))
+                stack.enter_context(patch.object(os,'listdir',return_value=['one-thread']))
+                stack.enter_context(patch.object(os,'pipe2',side_effect=[(3,4),(5,6)]))
+                stack.enter_context(patch.object(os,'fork',return_value=owner))
+                closed=stack.enter_context(patch.object(os,'close'))
+                sent=stack.enter_context(patch.object(os,'write',side_effect=notify))
+                wait=stack.enter_context(patch.object(os,'waitpid',side_effect=waitpid))
+                stack.enter_context(patch.object(time,'monotonic',side_effect=clock))
+                stack.enter_context(patch(__name__+'._fixture_poll',side_effect=cancel))
+                with self.assertRaises(KeyboardInterrupt) as caught:
+                    _run_fixture_watchdog(lambda:None)
+                self.assertIs(caught.exception,first)
+                self.assertEqual(len(misses),expected_misses)
+                self.assertEqual(sent.call_count,int(case!='no initial time'))
+                self.assertEqual([call.args for call in closed.call_args_list].count((6,)),1)
+                self.assertEqual(wait.call_count,int(case in ('no time after exit','clock recovers')))
+                if case=='no time after exit':
+                    note=f'fixture watchdog owner exit {_FIXTURE_ESCALATION_REAPED} collected without timely retirement confirmation'
+                elif case=='clock recovers':
+                    note='fixture owner confirmed descendant retirement after escalation'
+                else:
+                    note='fixture watchdog retirement not verified'
+                self.assertIn(note,first.__notes__)
+
     def test_fixture_watchdog_reaps_on_wrapper_cancellation(self):
         r,w=os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
         parent=os.getpid()
@@ -1291,7 +1514,7 @@ fixtures['_fixture_own_terminal_probe'](probe)
         owner,watchdog=51001,51002
         cancelled=KeyboardInterrupt('caller cancelled')
         pipes=[(3,4),(5,6)]
-        def wait_owner(pid,end):
+        def wait_owner(pid,end,*,owner_exit):
             nonlocal now
             self.assertEqual((pid,end),(owner,105.0))
             send.assert_called_once()
@@ -1316,6 +1539,7 @@ fixtures['_fixture_own_terminal_probe'](probe)
                 _fixture_own_terminal_probe(lambda:self.fail('unexpected watchdog entry'),cancel_fd=5)
             retire.assert_called_once_with(104.75)
             self.assertEqual(stopped.exception.code,_FIXTURE_ESCALATION_REAPED)
+            owner_exit.append(stopped.exception.code << 8)
             return stopped.exception.code << 8
         with patch.object(os,'listdir',return_value=['task']), patch.object(os,'fork',side_effect=[owner,watchdog]), \
              patch.object(os,'pipe2',side_effect=pipes), patch.object(os,'write') as send, \
@@ -1733,7 +1957,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                             raise second
                     return now
 
-                def reap(end, *, time_left=None):
+                def reap(end, *, time_left=None, on_cancel=None):
                     self.assertEqual(end, cutoff)
                     self.assertLess(now, cutoff)
                     if pause.called:
@@ -1947,6 +2171,130 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 self.assertEqual((len(waits), len(scans)), (expected_waits, expected_scans))
                 self.assertEqual(len(pauses), int(gate == "after_normal_sleep"))
                 self.assertFalse(failure["group_exit_verified"])
+
+    def test_newly_observed_tracee_retries_interrupted_stop_before_reap(self):
+        leader, worker, cutoff = 42001, 42002, 105
+        for outcome in ("uninterrupted", "delivered", "twice_interrupted", "at_cutoff", "past_cutoff"):
+            with self.subTest(outcome=outcome):
+                trace = self.api._RuntimeTrace.__new__(self.api._RuntimeTrace)
+                trace.leader, trace.leader_exit = leader, 0
+                trace.tids, trace.owned_tids, trace.created_tracees = set(), {leader}, 1
+                first, second = KeyboardInterrupt("worker stop"), SystemExit("worker retry")
+                now, observed, delivered = 100, False, False
+                events = []
+
+                def wait(target, flags):
+                    nonlocal observed
+                    self.assertEqual(flags, os.WNOHANG | trace._WALL)
+                    events.append(("wait", target))
+                    if not observed:
+                        self.assertEqual(target, -leader)
+                        observed = True
+                        return worker, (signal.SIGSTOP << 8) | 0x7f, None
+                    if not delivered:
+                        return 0, 0, None
+                    if worker in trace.tids:
+                        return worker, signal.SIGKILL, None
+                    raise ChildProcessError()
+
+                def stop(tid, sig):
+                    nonlocal now, delivered
+                    self.assertEqual((tid, sig), (worker, signal.SIGKILL))
+                    self.assertIn(tid, trace.tids)
+                    self.assertIn(tid, trace.owned_tids)
+                    events.append(("signal", tid))
+                    if outcome != "uninterrupted" and events.count(("signal", tid)) == 1:
+                        now = {"at_cutoff": cutoff, "past_cutoff": cutoff + 1}.get(outcome, 101)
+                        raise first
+                    if outcome == "twice_interrupted":
+                        raise second
+                    delivered = True
+
+                def pause(delay):
+                    nonlocal now
+                    self.assertFalse(delivered)
+                    now = cutoff
+
+                with patch.object(self.api, "time", SimpleNamespace(monotonic=lambda: now, sleep=pause)), \
+                     patch.object(self.api.os, "wait4", side_effect=wait), patch.object(self.api.os, "kill", side_effect=stop):
+                    if outcome == "uninterrupted":
+                        trace.kill_and_reap(cutoff)
+                    else:
+                        with self.assertRaises(KeyboardInterrupt) as caught:
+                            trace.kill_and_reap(cutoff)
+                        self.assertIs(caught.exception, first)
+                attempts = 2 if outcome in ("delivered", "twice_interrupted") else 1
+                self.assertEqual(events[:1 + attempts], [("wait", -leader)] + [("signal", worker)] * attempts)
+                self.assertEqual(events.count(("signal", worker)), attempts)
+                if outcome in ("at_cutoff", "past_cutoff"):
+                    self.assertEqual(len(events), 2)
+                retired = outcome in ("uninterrupted", "delivered")
+                self.assertEqual(trace.retirement_verified, retired)
+                self.assertEqual(trace.tids, set() if retired else {worker})
+                self.assertEqual(trace.leader_exit, 0)
+
+    def test_cleanup_error_sample_fits_command_receipt_and_counts_omissions(self):
+        leader, total = 42001, 1000
+        usage = SimpleNamespace(ru_maxrss=0, ru_utime=0, ru_stime=0)
+        padding = 0
+        for label in ("base", "fits", "over"):
+            work = self.work / label
+            work.mkdir()
+            pauses = 0
+            first = KeyboardInterrupt("first cleanup pause")
+
+            def refuse():
+                raise self.api._Failure("deadline_exceeded")
+
+            def wait(target, flags):
+                self.assertEqual((target, flags), (-leader, os.WNOHANG))
+                return (leader, signal.SIGKILL, usage) if pauses == total else (0, 0, None)
+
+            def pause(delay):
+                nonlocal pauses
+                pauses += 1
+                self.assertLessEqual(pauses, total)
+                raise first if pauses == 1 else SystemExit(pauses)
+
+            stream = SimpleNamespace(fileno=refuse, close=lambda: None)
+            proc = SimpleNamespace(pid=leader, stdout=stream, stderr=stream)
+            argv = [sys.executable, "-c", "x" * (padding + int(label == "over"))]
+            with patch.object(self.api.subprocess, "Popen", return_value=proc), patch.object(self.api, "_signal_group"), \
+                 patch.object(self.api.os, "wait4", side_effect=wait), \
+                 patch.object(self.api, "_group_usage", side_effect=lambda _: (0, 0, [] if pauses == total else [leader])), \
+                 patch.object(self.api, "time", SimpleNamespace(monotonic=lambda: 100 + pauses / total, sleep=pause)), \
+                 self.assertRaises(KeyboardInterrupt) as caught:
+                self.api._run_native(argv, cwd=work, deadline=105, limits=self.small_limits(),
+                                     stdout_path=work/"out", stderr_path=work/"err")
+            self.assertIs(caught.exception, first)
+            self.assertEqual(pauses, total)
+            raw = (work/"out.receipt.json").read_bytes()
+            self.assertLessEqual(len(raw), 65536)
+            receipt = json.loads(raw)
+            self.assertEqual(receipt["argv"], argv)
+            self.assertEqual((receipt["status"], receipt["diagnostic"], receipt["exit_code"]),
+                             ("FAIL", "deadline_exceeded", -signal.SIGKILL))
+            failure = receipt["cleanup_failure"]
+            self.assertTrue(failure["group_exit_verified"])
+            self.assertEqual(failure["remaining_group_member_ids"], [])
+            self.assertIsNone(failure["unreaped_leader_pid"])
+            rows = failure["errors"]
+            self.assertGreater(failure["omitted_errors"], 0)
+            self.assertEqual(len(rows) + failure["omitted_errors"], total)
+            self.assertEqual([row["stage"] for row in rows], ["group_wait"] * len(rows))
+            self.assertEqual([row["exception_type"] for row in rows], ["KeyboardInterrupt"] + ["SystemExit"] * (len(rows) - 1))
+            if label == "base":
+                self.assertGreaterEqual(len(rows), 2)
+                self.assertLessEqual(len(rows), 16)
+                # Size the next argv so that two diagnostic rows fit exactly,
+                # including the newline written by the real private JSON writer.
+                failure["errors"] = rows[:2]
+                failure["omitted_errors"] = total - 2
+                padding = 65536 - len(canonical(receipt)) - 1
+            else:
+                self.assertEqual(len(rows), 2 if label == "fits" else 1)
+                if label == "fits":
+                    self.assertEqual(len(raw), 65536)
 
     def test_returned_trace_stops_check_cutoff_before_each_operation(self):
         leader, child, end = 42001, 42002, 105

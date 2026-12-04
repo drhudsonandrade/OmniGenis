@@ -302,7 +302,7 @@ class Boundaries(unittest.TestCase):
                 self.assertEqual(closed,[62,61])
 
     def test_adoptee_proof_refusal_only_drains_independently_proven_peers(self):
-        for case in ('initial proof','renewed proof','peer becomes terminal','local then cutoff',
+        for case in ('initial proof','renewed proof','peer becomes terminal','refused disappears','clock before EOF','local then cutoff',
                      'root census','kernel census','shared clock','proof cutoff','system resource'):
             with self.subTest(case=case), supervisor.ExitStack() as stack:
                 a=supervisor.Accounting(10,1000,8192,dict(interval_ns=20,grace_ns=10,reap_ns=40,lib=None))
@@ -326,6 +326,7 @@ class Boundaries(unittest.TestCase):
                     return now
                 def census(*args,**kwargs):
                     if case=='root census': raise global_error
+                    if case=='refused disappears' and second in waited: return []
                     return [pid for pid in (first,second) if pid not in waited]
                 def make_pin(pid,proc,handle,before):
                     self.assertEqual((proc,handle),(handles[pid]-1,handles[pid]))
@@ -353,24 +354,43 @@ class Boundaries(unittest.TestCase):
                     self.assertEqual(flags,os.WNOHANG|supervisor.WALL)
                     waited.append(pid)
                     return pid,0,types.SimpleNamespace(ru_maxrss=1,ru_utime=0,ru_stime=0)
+                observations=[]
+                def read_wake(fd,size):
+                    self.assertEqual((fd,size),(71,4096))
+                    observations.append('wake')
+                    return b''
+                def read_peer(size):
+                    self.assertEqual(size,supervisor.MAX_PACKET)
+                    observations.append('peer')
+                    return b''
+                def prior(current,*,before):
+                    before()
+                    observations.append('prior')
+                def empty_wait():
+                    nonlocal clock_refuses
+                    if case=='clock before EOF' and second in waited: clock_refuses=True
+                    return case=='kernel census' or (case=='refused disappears' and second in waited)
                 stack.enter_context(patch.multiple(supervisor,clock=clock,_root_view=census,DirectPin=make_pin,
-                    _empty_wait=lambda:case=='kernel census'))
+                    _empty_wait=empty_wait))
                 stack.enter_context(patch.multiple(os,open=lambda path,flags:handles[int(path.split('/')[-1])]-1,
-                    pidfd_open=lambda pid,flags:handles[pid],close=closed.append,wait4=reap))
+                    pidfd_open=lambda pid,flags:handles[pid],close=closed.append,wait4=reap,read=read_wake))
+                poll=types.SimpleNamespace(register=lambda *args:None,poll=lambda _: [(72,supervisor.select.POLLHUP)])
+                stack.enter_context(patch.object(supervisor.select,'poll',return_value=poll))
+                stack.enter_context(patch.object(a,'check_previous',side_effect=prior))
                 stack.enter_context(patch.object(signal,'pidfd_send_signal',side_effect=lambda fd,sig:signaled.append(fd)))
                 stack.enter_context(patch.object(supervisor.select,'select',side_effect=mark_terminal))
                 restore=stack.enter_context(patch.object(supervisor,'_prctl'))
                 receipt=a.latch(ValueError('original refusal')).receipt
                 now=30  # The grace period is over, while proof and targeted wait are still allowed.
                 with self.assertRaises((OSError,ValueError)) as caught:
-                    child.retire(None,None)
+                    child.retire(types.SimpleNamespace(recv=read_peer),71)
                 ret=receipt['retirement']
                 self.assertEqual(receipt['failure'],'ValueError: original refusal')
                 self.assertEqual((ret['status'],ret['quarantine'],receipt['quarantine']),
                                  ('RETIREMENT_UNCONFIRMED',True,True))
                 self.assertTrue(child.set_here)
                 restore.assert_not_called()
-                local_cases=('initial proof','renewed proof','peer becomes terminal','local then cutoff')
+                local_cases=('initial proof','renewed proof','peer becomes terminal','refused disappears','clock before EOF','local then cutoff')
                 if case in local_cases:
                     self.assertIs(caught.exception,local)
                     self.assertEqual(ret['unproven_candidates'],[dict(pid=first,error=repr(local),errno=local.errno)])
@@ -381,7 +401,11 @@ class Boundaries(unittest.TestCase):
                     self.assertIn(reason,str(caught.exception))
                 if case not in local_cases:
                     self.assertNotIn('unproven_candidates',ret)
-                drained=case in ('initial proof','renewed proof','peer becomes terminal')
+                checked=case in ('initial proof','renewed proof','peer becomes terminal','refused disappears')
+                drained=checked or case=='clock before EOF'
+                self.assertEqual(observations,['wake','peer','prior'] if checked else [])
+                self.assertEqual((ret['wake_eof'],ret['peer_eof'],ret.get('prior_pins_checked',False)),(checked,)*3)
+                self.assertEqual(ret['all_eligible_echild'],case=='refused disappears')
                 self.assertEqual(waited,[second] if drained else [])
                 self.assertEqual([row['wait4']['pid'] for row in ret['adoptees'] if 'wait4' in row],waited)
                 self.assertEqual(signaled,[handles[second]] if case=='peer becomes terminal' else [])
@@ -390,8 +414,11 @@ class Boundaries(unittest.TestCase):
                 self.assertEqual(acquired,expected)
                 self.assertEqual(closed,[fd for pid in expected for fd in (handles[pid],handles[pid]-1)])
                 self.assertEqual(proofs.count(first),2 if case=='renewed proof' else int(first in expected))
-                expected_cleanup=['secondary: '+repr(ValueError('shared retirement cutoff exhausted'))]
-                self.assertEqual(receipt['cleanup'],expected_cleanup if case=='local then cutoff' else [])
+                secondary=None
+                if case=='clock before EOF': secondary=global_error
+                elif case=='local then cutoff': secondary=ValueError('shared retirement cutoff exhausted')
+                elif checked and case!='refused disappears': secondary=ValueError('remaining direct child debt')
+                self.assertEqual(receipt['cleanup'],['secondary: '+repr(secondary)] if secondary else [])
 
     def test_adoptee_close_failure_keeps_other_original_pins_in_bounded_drain(self):
         for outcome in ('clean','first close','both closes','later proof','cutoff',
@@ -485,14 +512,14 @@ class Boundaries(unittest.TestCase):
                 expected=[first] if outcome in ('later proof','cutoff') else [first,second]
                 self.assertEqual(reaped,expected)
                 retirement=receipt['retirement']
-                checks_expected=outcome not in ('later proof','cutoff')
+                checks_expected=outcome!='cutoff'
                 self.assertEqual(observations,(['wake','peer'] if outcome=='peer late' else
                                                ['wake','peer','prior']) if checks_expected else [])
                 self.assertEqual(retirement['wake_eof'],checks_expected and outcome!='wake open')
                 self.assertEqual(retirement['peer_eof'],checks_expected and outcome!='peer late')
                 if checks_expected and outcome!='clean':
                     self.assertEqual(retirement.get('prior_pins_checked',False),outcome not in ('prior refusal','peer late'))
-                self.assertEqual(retirement['all_eligible_echild'],checks_expected and outcome!='peer late')
+                self.assertEqual(retirement['all_eligible_echild'],checks_expected and outcome not in ('peer late','later proof'))
                 self.assertEqual(child.set_here,outcome!='clean')
                 self.assertEqual([row['wait4']['pid'] for row in retirement['adoptees'] if 'wait4' in row],expected)
                 self.assertEqual(retirement['quarantine'],outcome!='clean')
@@ -502,7 +529,10 @@ class Boundaries(unittest.TestCase):
                 secondary={'both closes':second_close,'later proof':proof_error,'wake open':wake_open,
                            'peer late':ValueError('producer EOF observed late'),'prior refusal':prior_error,
                            'cutoff':ValueError('shared retirement cutoff exhausted')}.get(outcome)
-                self.assertEqual(receipt['cleanup'],['secondary: '+repr(secondary)] if secondary else [])
+                expected_secondary=['secondary: '+repr(secondary)] if secondary else []
+                if outcome=='later proof':
+                    expected_secondary.append('secondary: '+repr(ValueError('remaining direct child debt')))
+                self.assertEqual(receipt['cleanup'],expected_secondary)
                 self.assertEqual(receipt['failure'],'ValueError: original refusal')
 
     def test_stream_refusal_preserves_independent_retirement_checks(self):
@@ -956,6 +986,74 @@ class Boundaries(unittest.TestCase):
                                          if case in ('first read','second read','cap') else [])
                     close_fd.assert_called_once_with(51)
 
+    def test_launch_witness_observes_census_cutoff_between_probes(self):
+        import contextlib
+        infos={1:(0,10,False),2:(1,11,False)}
+        steps=['pin','waitid']+[f'{op} {pid}' for pid in (2,0) for op in ('scheduler','nice','cpu','limit')]
+        steps+=['fd list','fd 0','fd 1','fd 2','fd 7','fdinfo open','fdinfo read','fdinfo EOF']
+        for crossing in [None,*steps]:
+            with self.subTest(crossing=crossing), supervisor.ExitStack() as stack:
+                now=10
+                calls=[]
+                def check():
+                    supervisor.require(now<20,'launch census cutoff')
+                def probe(name,value):
+                    nonlocal now
+                    self.assertLess(now,20,'started another witness probe after cutoff')
+                    calls.append(name)
+                    if crossing==name: now=20
+                    return value
+                def proof(account,before=None):
+                    supervisor._checked_probe(before,probe,'pin',None)
+                    supervisor._checked_probe(before,probe,'waitid',None)
+                    return dict(terminal=False,pidfd_dev=1,pidfd_ino=33)
+                def fd_stat(path):
+                    fd=int(path.rsplit('/',1)[1])
+                    if fd in (0,1,2):
+                        result=types.SimpleNamespace(st_mode=supervisor.stat.S_IFCHR,st_rdev=os.makedev(1,3))
+                    else:
+                        result=types.SimpleNamespace(st_dev=7,st_ino=80,st_mode=supervisor.stat.S_IFREG)
+                    return probe(f'fd {fd}',result)
+                def open_fd(path,flags,*,dir_fd):
+                    if path=='task': return dir_fd+10
+                    if path in ('1','2'): return dir_fd+10
+                    self.assertEqual((path,dir_fd),('/proc/2/fdinfo/7',None))
+                    return probe('fdinfo open',50)
+                def read_fd(fd,size):
+                    self.assertEqual(fd,50)
+                    if size==1: return probe('fdinfo EOF',b'')
+                    return probe('fdinfo read',f'flags: {os.O_CLOEXEC:o}\n'.encode())
+                pinned_read=supervisor._read
+                def read(fd,path,cap,before=None):
+                    if path=='children': return {31:b'2',32:b''}[fd]
+                    return pinned_read(fd,path,cap,before)
+                cfg=dict(child_fds={7:[7,80,supervisor.stat.S_IFREG]},nice=0,cpu=[1],as_limit=(3,3))
+                a=types.SimpleNamespace(owner=1,cfg=cfg,previous={pid:(pid+10,info) for pid,info in infos.items()})
+                child=supervisor.Custody(a)
+                child.pid,child.handle,child.launch_state=2,33,'checking hello'
+                child.pin=types.SimpleNamespace(handle=33,proof=proof)
+                scan=supervisor.Measurement(a,2,check,stack)
+                scan.obs={}
+                stack.enter_context(patch.object(scan,'open_info',side_effect=lambda pid:a.previous[pid]))
+                stack.enter_context(patch.multiple(os,open=open_fd,close=lambda fd:None,read=read_fd,stat=fd_stat,
+                    fstat=lambda fd:types.SimpleNamespace(st_dev=3,st_ino=fd),
+                    scandir=lambda fd:contextlib.nullcontext([types.SimpleNamespace(name=str(fd-20))]),
+                    sched_getscheduler=lambda pid:probe(f'scheduler {pid}',os.SCHED_OTHER),
+                    getpriority=lambda kind,pid:probe(f'nice {pid}',0),sched_getaffinity=lambda pid:probe(f'cpu {pid}',{1}),
+                    listdir=lambda path:probe('fd list',['0','1','2','7'])))
+                stack.enter_context(patch.object(supervisor.resource,'prlimit',side_effect=lambda pid,kind:probe(f'limit {pid}',(3,3))))
+                stack.enter_context(patch.multiple(supervisor,_read=read,_stat=lambda fd,pid:(infos[pid],None)))
+                endpoints=[]
+                if crossing is None:
+                    self.assertEqual(scan.launch_endpoint(child,infos[1],endpoints),infos)
+                    self.assertEqual(endpoints[0]['pidfd']['proof']['private_fds'],[7])
+                    self.assertEqual(calls,steps)
+                else:
+                    with self.assertRaisesRegex(ValueError,'launch census cutoff'):
+                        scan.launch_endpoint(child,infos[1],endpoints)
+                    self.assertNotIn('pidfd',endpoints[0])
+                    self.assertEqual(calls,steps[:steps.index(crossing)+1])
+
     def test_closed_launch_keeps_first_refusal_when_closing_directories(self):
         from contextlib import nullcontext
         root_info, child_info = (0,10,False), (1,11,False)
@@ -986,7 +1084,7 @@ class Boundaries(unittest.TestCase):
                     stack.enter_context(patch.object(supervisor,'_stat',side_effect=[(root_info,None),(child_info,None)]))
                     stack.enter_context(patch.object(supervisor,'_read',side_effect=children))
                     stack.enter_context(patch.object(os,'close',side_effect=close))
-                    custody = types.SimpleNamespace(launch_witness=lambda:{'ino':1})
+                    custody = types.SimpleNamespace(launch_witness=lambda before=None:{'ino':1})
                     if case=='success':
                         self.assertEqual(scan.launch_endpoint(custody,root_info,[]),{1:root_info,2:child_info})
                         self.assertEqual(closed,[31,21,11,32,22,12])
@@ -3171,13 +3269,15 @@ class Boundaries(unittest.TestCase):
                 stack.enter_context(patch.object(channel,'_recv',side_effect=receive))
                 stack.enter_context(patch.object(read_broker.tr,'get_pin',side_effect=lambda:os.dup(pin.fileno())))
                 stack.enter_context(patch.object(read_broker.tr,'bounded',side_effect=bounded))
-                stack.enter_context(patch.object(read_broker.subprocess,'Popen',return_value=proc))
+                start=stack.enter_context(patch.object(read_broker.subprocess,'Popen',return_value=proc))
                 if arrival==104:
                     with self.assertRaisesRegex(ValueError,'client deadline'):
                         relay([str(read_broker.tr.GH),'api',*args],cwd=None,timeout=4,env={})
+                    start.assert_not_called()
                     self.assertEqual(commands,[])
                 else:
                     self.assertEqual(relay([str(read_broker.tr.GH),'api',*args],cwd=None,timeout=4,env={}),reply)
+                    start.assert_called_once()
                     self.assertEqual(commands,[104.0])
         from stage2_relay_contract import dispatch
         base=dict(api_args=args,timeout_s=4)
@@ -3381,6 +3481,8 @@ class Boundaries(unittest.TestCase):
                 reason=proof_error if rejected_proof else next(iter(close_errors.values()),None)
                 secondary=failed_closes if rejected_proof else failed_closes[1:]
                 expected_cleanup=['secondary: '+repr(close_errors[fd]) for fd in secondary]
+                if rejected_proof:
+                    expected_cleanup.append('secondary: '+repr(ValueError('remaining direct child debt')))
                 if reason is not None:
                     self.assertEqual((retirement['error'],retirement['errno']),(str(reason),reason.errno))
                     self.assertEqual(retirement['status'],'RETIREMENT_UNCONFIRMED')
@@ -3802,9 +3904,11 @@ class SecondPhaseWait(unittest.TestCase):
 
     def test_missing_worker_stops_before_accept(self):
         listener=types.SimpleNamespace(settimeout=lambda _ :self.fail('attempted accept'))
-        def retired():raise ValueError('worker retired')
-        with self.assertRaisesRegex(ValueError,'worker retired'):
-            peer.accept_one(listener,'omnigenis-ns-offline-1-2.service',time.monotonic()+1,alive=retired)
+        retired=unittest.mock.Mock(side_effect=ValueError('worker retired'))
+        with patch.object(peer.time,'monotonic',return_value=100.0), self.assertRaisesRegex(ValueError,'worker retired'):
+            peer.accept_one(listener,'omnigenis-ns-offline-1-2.service',101.0,alive=retired)
+        retired.assert_called_once_with()
+
     def test_cutoff_during_accept_or_identity_validation_closes_owned_handles(self):
         unit='omnigenis-ns-offline-1-2.service'
         for terminal_times,expected_validate,expired in (

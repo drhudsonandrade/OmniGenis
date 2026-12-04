@@ -597,7 +597,7 @@ class Measurement:
                 actor['children'] = [int(kid) for kid in raw]
                 require(actor['children'] == expected_children, 'unexpected closed launch child edge')
         self.obs.update(stage='closed launch child pidfd', pid=self.child)
-        endpoint['pidfd'] = custody.launch_witness()
+        endpoint['pidfd'] = custody.launch_witness(self.check)
         return tree
 
     def closed_launch(self, obs, custody):
@@ -1264,9 +1264,11 @@ def _setup(a):
             fds={str(fd):_fd_identity(fd) for fd in sorted(actual)})
 
 
-def _scheduler(pid,cfg):
-    require(os.sched_getscheduler(pid)==os.SCHED_OTHER and os.getpriority(os.PRIO_PROCESS,pid)==cfg['nice'] and
-            sorted(os.sched_getaffinity(pid))==cfg['cpu'] and resource.prlimit(pid,resource.RLIMIT_AS)==cfg['as_limit'],
+def _scheduler(pid,cfg,before=None):
+    require(_checked_probe(before,os.sched_getscheduler,pid)==os.SCHED_OTHER and
+            _checked_probe(before,os.getpriority,os.PRIO_PROCESS,pid)==cfg['nice'] and
+            sorted(_checked_probe(before,os.sched_getaffinity,pid))==cfg['cpu'] and
+            _checked_probe(before,resource.prlimit,pid,resource.RLIMIT_AS)==cfg['as_limit'],
             'scheduler, nice, CPU or AS changed')
 
 
@@ -1491,16 +1493,16 @@ def _child(body,sock,root,root_handle,wake_write,cfg,deadline,lib,setup_stage):
         return 1
 
 
-def _child_fds(child):
+def _child_fds(child,before=None):
     cfg=child.a.cfg; base='/proc/%d/fd/'%child.pid
     expected=cfg['child_fds']
-    require({int(s) for s in os.listdir(base)}=={0,1,2}|expected.keys(),'unexpected original-body FD')
+    require({int(s) for s in _checked_probe(before,os.listdir,base)}=={0,1,2}|expected.keys(),'unexpected original-body FD')
     for fd in range(3):
-        st=os.stat(base+str(fd))
+        st=_checked_probe(before,os.stat,base+str(fd))
         require(stat.S_ISCHR(st.st_mode) and st.st_rdev==os.makedev(1,3),'body inherited publisher stdio')
     for fd,identity in expected.items():
-        st=os.stat(base+str(fd))
-        flags=_read(None,'/proc/%d/fdinfo/%d'%(child.pid,fd),8192)
+        st=_checked_probe(before,os.stat,base+str(fd))
+        flags=_read(None,'/proc/%d/fdinfo/%d'%(child.pid,fd),8192,before)
         mode=int(next(line.split()[1] for line in flags.splitlines() if line.startswith(b'flags:')),8)
         require(identity==[st.st_dev,st.st_ino,st.st_mode] and mode&os.O_CLOEXEC,'unexpected transferable supervision FD')
     return sorted(expected)
@@ -1512,13 +1514,14 @@ class Custody:
         self.launch_state='awaiting hello'; self.set_here=False
         self.peer_eof=False; self.wake_eof=False
 
-    def launch_witness(self):
+    def launch_witness(self,before=None):
         require(self.launch_state=='checking hello' and not self.waited and self.pin is not None,
                 'launch barrier or original child custody lost')
-        proof=self.pin.proof(self.a)
+        proof=self.pin.proof(self.a,before)
         require(not proof['terminal'] and self.handle==self.pin.handle,'original body exited or pidfd changed')
-        _scheduler(self.pid,self.a.cfg); _scheduler(0,self.a.cfg)
-        proof['private_fds']=_child_fds(self)
+        _scheduler(self.pid,self.a.cfg,before); _scheduler(0,self.a.cfg,before)
+        proof['private_fds']=_child_fds(self,before)
+        if before is not None: before()
         return dict(pid=self.pid,dev=proof['pidfd_dev'],ino=proof['pidfd_ino'],proof=proof)
 
     def reap(self,cutoff,*,start_before=None):
@@ -1593,19 +1596,25 @@ class Custody:
         def time_left(): require(clock()<end,'shared retirement cutoff exhausted')
         def in_bound(): require(clock()<=end,'late retirement evidence')
         retirement_error=None
+        def secondary(error):
+            r['cleanup'].append('secondary: '+repr(error)[:512])
+            _record_proc_read_cleanup(r,error)
         @contextmanager
         def independent_check():
             nonlocal retirement_error
-            if retirement_error is not None and clock()>=end:
-                raise retirement_error
+            if retirement_error is not None:
+                try: now=clock()
+                except (OSError,ValueError) as error:
+                    secondary(error)
+                    raise retirement_error from error
+                if now>=end: raise retirement_error
             try:
                 yield
             except (ValueError,OSError) as error:
                 if retirement_error is None:
                     retirement_error=error
                 else:
-                    r['cleanup'].append('secondary: '+repr(error)[:512])
-                    _record_proc_read_cleanup(r,error)
+                    secondary(error)
         if self.pid is not None:
             if not self.waited and clock()<grace:
                 self.wait_until(grace,end)
@@ -1696,11 +1705,12 @@ class Custody:
                 if _empty_wait():
                     require(not candidates and not active,'ECHILD conflicts with outstanding direct debt')
                     in_bound()
-                    if refused: raise first_error
                     return first_error
                 require(candidates and active.keys()<=set(candidates),'direct enumeration disagrees with kernel wait')
                 if refused.issuperset(candidates):
-                    raise first_error
+                    # No remaining candidate is safe to target. Preserve the first
+                    # refusal while the caller checks independent EOF and identity evidence.
+                    return first_error
                 for pid in candidates:
                     time_left()
                     if pid in refused: continue

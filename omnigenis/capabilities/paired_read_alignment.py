@@ -48,6 +48,8 @@ MAX_READ_BASES = 1000
 MAX_SAM_BYTES = MAX_BAM_BYTES = 536870912
 MAX_BAI_BYTES = 67108864
 MAX_RESULT_BYTES = 65536
+_MAX_PRIVATE_JSON_BYTES = 65536
+_MAX_CLEANUP_ERRORS = 16
 MAX_HEADER_BYTES = 1048576
 MAX_RECORD_BYTES = 16777216
 MAX_DECODED_BYTES = 2147483648
@@ -659,7 +661,7 @@ def _owned_size(root, *, index_view=None):
 
 def _private_json(path, value, *, replace=False):
     raw = _canonical(value) + b"\n"
-    _require(len(raw) <= 65536, "resource_limit_exceeded")
+    _require(len(raw) <= _MAX_PRIVATE_JSON_BYTES, "resource_limit_exceeded")
     target = path.with_name(path.name + ".replacement") if replace else path
     def opener(name, flags):
         return os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -1029,7 +1031,23 @@ class _RuntimeTrace:
             _require(observed == identity and actual_name == name, "executor_identity_mismatch")
         self.complete = True
 
-    def _cleanup_status(self, tid, status, usage, time_left):
+    @staticmethod
+    def _stop_tracee(tid, time_left, on_cancel):
+        # A retry can only address this tracee before a wait consumes its exit.
+        for _ in range(2):
+            _require(time_left(), "native_execution_failed")
+            try:
+                os.kill(tid, signal.SIGKILL)
+            except ProcessLookupError:
+                return
+            except (KeyboardInterrupt, SystemExit) as error:
+                if on_cancel is None:
+                    raise
+                on_cancel(error)
+            else:
+                return
+
+    def _cleanup_status(self, tid, status, usage, time_left, on_cancel):
         if tid not in self.owned_tids:
             self.owned_tids.add(tid)
             self.created_tracees += 1
@@ -1057,18 +1075,10 @@ class _RuntimeTrace:
                     self.created_tracees += 1
                 self.tids.add(child.value)
                 self.new_tids.add(child.value)
-                _require(time_left(), "native_execution_failed")
-                try:
-                    os.kill(child.value, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-        _require(time_left(), "native_execution_failed")
-        try:
-            os.kill(tid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+                self._stop_tracee(child.value, time_left, on_cancel)
+        self._stop_tracee(tid, time_left, on_cancel)
 
-    def _reap_ready(self, end, *, time_left=None):
+    def _reap_ready(self, end, *, time_left=None, on_cancel=None):
         # The bootstrap owns a fresh session/process group. Native setpgid/setsid
         # and untraced clones are refused. A scoped wait also finds children
         # whose creation events were lost when their parents received SIGKILL.
@@ -1082,7 +1092,7 @@ class _RuntimeTrace:
             group_empty = True
         else:
             if waited:
-                self._cleanup_status(waited, status, usage, time_left)
+                self._cleanup_status(waited, status, usage, time_left, on_cancel)
                 progress = True
         for tid in tuple(self.tids):
             if time.monotonic() >= end:
@@ -1093,7 +1103,7 @@ class _RuntimeTrace:
                 self.tids.discard(tid)
                 continue
             if waited:
-                self._cleanup_status(waited, status, usage, time_left)
+                self._cleanup_status(waited, status, usage, time_left, on_cancel)
                 progress = True
         return group_empty and not self.tids, progress
 
@@ -1103,16 +1113,19 @@ class _RuntimeTrace:
             return
         cancellation = None
 
-        def read_clock():
+        def remember(error):
             nonlocal cancellation
+            if cancellation is None:
+                cancellation = error
+
+        def read_clock():
             # Retry an interrupted clock read once. Without a timestamp we
             # cannot admit another wait within the original budget.
             for _ in range(2):
                 try:
                     return time.monotonic()
                 except (KeyboardInterrupt, SystemExit) as error:
-                    if cancellation is None:
-                        cancellation = error
+                    remember(error)
             return None
 
         def time_left():
@@ -1133,25 +1146,12 @@ class _RuntimeTrace:
                 _require(entry is not None, "native_execution_failed")
                 confirm_empty_on_entry = entry >= end
             for tid in tuple(self.tids):
-                # Retry an ambiguous delivery only before any wait can reap
-                # this tracee and release its identity.
-                for attempt in range(2):
-                    _require(time_left(), "native_execution_failed")
-                    try:
-                        os.kill(tid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    except (KeyboardInterrupt, SystemExit) as error:
-                        if cancellation is None:
-                            cancellation = error
-                        if attempt == 0:
-                            continue
-                    break
+                self._stop_tracee(tid, time_left, remember)
             allow_expired_wait = confirm_empty_on_entry
             while allow_expired_wait or time_left():
                 allow_expired_wait = False
                 try:
-                    empty, progress = self._reap_ready(end, time_left=time_left)
+                    empty, progress = self._reap_ready(end, time_left=time_left, on_cancel=remember)
                     remaining = end - time.monotonic()
                     if empty:
                         self.retirement_verified = self.leader_exit is not None and (remaining >= 0 or confirm_empty_on_entry)
@@ -1161,8 +1161,7 @@ class _RuntimeTrace:
                     if not progress:
                         time.sleep(min(0.001, remaining))
                 except (KeyboardInterrupt, SystemExit) as error:
-                    if cancellation is None:
-                        cancellation = error
+                    remember(error)
                     if not time_left():
                         break
             _require(self.retirement_verified, "native_execution_failed")
@@ -1328,14 +1327,18 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
     leader_may_be_reaped = False
     last_usage, members = started - 0.025, []
     cleanup_errors, trace_reaping_verified = [], False
+    omitted_errors = 0
     retirement_cancellation = None
     cleanup_deadline = None
     remaining_group_member_ids, group_exit_verified = None, False
 
     def note_cleanup_failure(stage, error):
-        nonlocal retirement_cancellation
+        nonlocal retirement_cancellation, omitted_errors
         if retirement_cancellation is None and isinstance(error, (KeyboardInterrupt, SystemExit)):
             retirement_cancellation = error
+        if len(cleanup_errors) >= _MAX_CLEANUP_ERRORS:
+            omitted_errors += 1
+            return
         cleanup_errors.append({
             "stage": stage, "exception_type": type(error).__name__,
             "diagnostic": error.code if isinstance(error, _Failure) else "native_execution_failed",
@@ -1663,6 +1666,8 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                 "group_exit_verified": group_exit_verified if trace is None else None,
                 "unreaped_leader_pid": proc.pid if proc is not None and not reaped else None,
             }
+            if omitted_errors:
+                receipt["cleanup_failure"]["omitted_errors"] = omitted_errors
         first_cancellation = (active_error if isinstance(active_error, (KeyboardInterrupt, SystemExit))
                               else cleanup_cancellation)
         preserved_error = (first_cancellation if first_cancellation is not None else
@@ -1677,6 +1682,12 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
             except BaseException:
                 pass
         try:
+            # Leave room for the command and its final retirement evidence. A
+            # bounded number of rows can still exceed the remaining byte budget.
+            while cleanup_errors and len(_canonical(receipt)) + 1 > _MAX_PRIVATE_JSON_BYTES:
+                cleanup_errors.pop()
+                omitted_errors += 1
+                receipt["cleanup_failure"]["omitted_errors"] = omitted_errors
             _private_json(stdout_path.with_name(stdout_path.name + ".receipt.json"), receipt)
         except BaseException as storage_error:
             if preserved_error is None or (
