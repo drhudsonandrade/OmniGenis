@@ -1506,6 +1506,134 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                     self.assertEqual(len(waits), expected_waits[window])
                     self.assertEqual(failure['errors'][0]['stage'], 'group_child_wait' if origin == 'wait' else 'group_wait')
 
+    def exercise_untraced_clock(self, gate, outcome):
+        pid, cutoff, now = 42001, 105, 100
+        first, second = KeyboardInterrupt("first cancellation"), SystemExit("clock interrupted")
+        refusal = self.api._Failure("deadline_exceeded")
+        usage = SimpleNamespace(ru_maxrss=0, ru_utime=0, ru_stime=0)
+        waits, scans, pauses, faults, closed = [], [], [], [], []
+        phase, reaped = "setup", False
+        work = self.work / (gate + "-" + outcome)
+        work.mkdir()
+
+        def clock():
+            nonlocal phase, now
+            if gate == "final" and phase == "after_scan":
+                phase = "final"
+                return now  # The last scan was timely. Fault the receipt timestamp.
+            if phase == gate or (outcome == "unavailable" and faults):
+                if not faults or outcome == "unavailable":
+                    self.assertLess(len(faults), 4, "unbounded clock retries")
+                    fault = second if faults or gate in ("after_pause", "signal_retry") else first
+                    faults.append(fault)
+                    if outcome == "expired":
+                        now = cutoff
+                    raise fault
+            return now
+
+        def refuse():
+            nonlocal phase
+            phase = "entry"
+            raise refusal
+
+        def stop(group, signum):
+            nonlocal phase
+            self.assertEqual((group, signum), (pid, signal.SIGKILL))
+            if gate == "signal_retry":
+                phase = "signal_retry"
+                raise first
+            phase = "first_wait"
+
+        def wait(target, flags):
+            nonlocal phase, reaped
+            self.assertLess(now, cutoff)
+            self.assertEqual((target, flags), (-pid, os.WNOHANG))
+            waits.append(now)
+            phase = "before_scan"
+            if gate in ("after_pause", "after_normal_sleep", "before_sleep") and len(waits) == 1:
+                return 0, 0, None
+            self.assertFalse(reaped)
+            reaped = True
+            return pid, signal.SIGKILL, usage
+
+        def members(group):
+            nonlocal phase
+            self.assertEqual(group, pid)
+            scans.append(now)
+            phase = "after_scan" if reaped else "before_sleep"
+            return 0, 0, [] if reaped else [pid]
+
+        def pause(delay):
+            nonlocal phase, now
+            self.assertIn(gate, ("after_pause", "after_normal_sleep"))
+            self.assertFalse(pauses)
+            self.assertGreater(delay, 0)
+            pauses.append(delay)
+            now, phase = 100.00048828125, gate
+            if gate == "after_normal_sleep":
+                return
+            raise first
+
+        child = SimpleNamespace(pid=pid, stdout=SimpleNamespace(fileno=refuse, close=lambda: closed.append("out")),
+                                stderr=SimpleNamespace(close=lambda: closed.append("err")))
+        with patch.object(self.api.subprocess, "Popen", return_value=child), \
+             patch.object(self.api, "_signal_group", side_effect=stop) as kill, \
+             patch.object(self.api.os, "wait4", side_effect=wait), \
+             patch.object(self.api, "_group_usage", side_effect=members), \
+             patch.object(self.api, "time", SimpleNamespace(monotonic=clock, sleep=pause)), \
+             self.assertRaises(KeyboardInterrupt) as caught:
+            self.api._run_native([sys.executable, "-c", "pass"], cwd=work, deadline=cutoff,
+                limits=self.small_limits(), stdout_path=work/"out", stderr_path=work/"err")
+        self.assertIs(caught.exception, first)
+        kill.assert_called_once_with(pid, signal.SIGKILL)
+        self.assertEqual(closed, ["out", "err"])
+        self.assertTrue(faults)
+        receipt = json.loads((work/"out.receipt.json").read_bytes())
+        failure = receipt["cleanup_failure"]
+        self.assertEqual((receipt["status"], receipt["diagnostic"]), ("FAIL", refusal.code))
+        self.assertEqual(receipt["wall_seconds"] is None, outcome == "unavailable")
+        self.assertEqual(receipt["exit_code"], -signal.SIGKILL if reaped else None)
+        self.assertEqual(failure["unreaped_leader_pid"], None if reaped else pid)
+        self.assertEqual([row["exception_type"] for row in failure["errors"] if row["stage"] == "cleanup_clock"],
+                         [type(fault).__name__ for fault in faults])
+        return waits, scans, pauses, failure
+
+    def test_untraced_double_cancellation_respects_original_cutoff(self):
+        for outcome in ("resume", "expired", "unavailable"):
+            with self.subTest(outcome=outcome):
+                waits, scans, pauses, failure = self.exercise_untraced_clock("after_pause", outcome)
+                expected = [100, 100.00048828125] if outcome == "resume" else [100]
+                self.assertEqual(waits, expected)
+                self.assertEqual(scans, expected)
+                self.assertEqual(len(pauses), 1)
+                self.assertEqual(failure["group_exit_verified"], outcome == "resume")
+                stages = [row["stage"] for row in failure["errors"]]
+                self.assertEqual(stages[:2], ["group_wait", "cleanup_clock"])
+                if outcome != "resume":
+                    self.assertIn("leader_wait", stages)
+                    self.assertGreaterEqual(stages.count("group_wait"), 2)
+
+    def test_untraced_missing_timestamp_stops_at_each_cleanup_gate(self):
+        for gate, expected_waits, expected_scans in (
+            ("entry", 0, 0), ("signal_retry", 0, 0), ("first_wait", 0, 0),
+            ("before_scan", 1, 0), ("after_scan", 1, 1), ("before_sleep", 1, 1), ("final", 1, 1),
+        ):
+            with self.subTest(gate=gate):
+                waits, scans, pauses, failure = self.exercise_untraced_clock(gate, "unavailable")
+                self.assertEqual((len(waits), len(scans), len(pauses)), (expected_waits, expected_scans, 0))
+                self.assertEqual(failure["group_exit_verified"], gate == "final")
+
+    def test_untraced_clock_retry_at_cutoff_refuses_admission(self):
+        for gate, expected_waits, expected_scans in (
+            ("first_wait", 0, 0), ("after_normal_sleep", 1, 1),
+            ("before_scan", 1, 0), ("after_scan", 1, 1),
+        ):
+            with self.subTest(gate=gate):
+                waits, scans, pauses, failure = self.exercise_untraced_clock(gate, "expired")
+                self.assertEqual((len(waits), len(scans)), (expected_waits, expected_scans))
+                self.assertEqual(len(pauses), int(gate == "after_normal_sleep"))
+                self.assertFalse(failure["group_exit_verified"])
+
     def test_untraced_expired_entry_confirms_group_after_adopted_wait(self):
         pid, worker = 42001, 42002
         usage = SimpleNamespace(ru_maxrss=0, ru_utime=0, ru_stime=0)
