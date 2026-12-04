@@ -1091,31 +1091,44 @@ class _RuntimeTrace:
                 progress = True
         return group_empty and not self.tids, progress
 
-    def kill_and_reap(self, cleanup_deadline=None):
+    def kill_and_reap(self, cleanup_deadline=None, *, require_time_on_entry=False):
         self.retirement_verified = False
         if self.leader is None:
             return
-        end = time.monotonic() + 5 if cleanup_deadline is None else cleanup_deadline
-        _require(type(end) in (int, float) and math.isfinite(end), "native_execution_failed")
-        # An already-retired leader with no tracked children still gets one
-        # nonblocking group observation when entering with an expired budget.
-        confirm_empty_on_entry = not self.tids and self.leader_exit is not None and time.monotonic() >= end
         cancellation = None
 
-        def time_left():
+        def read_clock():
             nonlocal cancellation
             # Retry an interrupted clock read once. Without a timestamp we
             # cannot admit another wait within the original budget.
             for _ in range(2):
                 try:
-                    return time.monotonic() < end
+                    return time.monotonic()
                 except (KeyboardInterrupt, SystemExit) as error:
                     if cancellation is None:
                         cancellation = error
-            return False
+            return None
+
+        def time_left():
+            observed = read_clock()
+            return observed is not None and observed < end
 
         try:
+            end = cleanup_deadline
+            if end is None:
+                start = read_clock()
+                _require(start is not None, "native_execution_failed")
+                end = start + 5
+            _require(type(end) in (int, float) and math.isfinite(end), "native_execution_failed")
+            confirm_empty_on_entry = False
+            if not require_time_on_entry and not self.tids and self.leader_exit is not None:
+                # A known expired entry still admits one nonblocking group wait.
+                entry = read_clock()
+                _require(entry is not None, "native_execution_failed")
+                confirm_empty_on_entry = entry >= end
             for tid in tuple(self.tids):
+                if require_time_on_entry:
+                    _require(time_left(), "native_execution_failed")
                 try:
                     os.kill(tid, signal.SIGKILL)
                 except ProcessLookupError:
@@ -1123,7 +1136,7 @@ class _RuntimeTrace:
                 except (KeyboardInterrupt, SystemExit) as error:
                     if cancellation is None:
                         cancellation = error
-            first_observation = True
+            first_observation = not require_time_on_entry
             while first_observation or time_left():
                 first_observation = False
                 try:
@@ -1452,6 +1465,8 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                 start_cleanup = killed_at if killed_at is not None else cleanup_time()
                 if start_cleanup is not None:
                     cleanup_deadline = start_cleanup + 5
+            require_retirement_time = False
+            allow_cutoff_wait = False
             for attempt in range(2):
                 try:
                     _signal_group(proc.pid, signal.SIGKILL)
@@ -1460,18 +1475,24 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     # A second attempt is safe while this unreaped direct child
                     # still owns the group ID and the original cleanup budget lasts.
                     if attempt == 0 and not leader_may_be_reaped and cleanup_deadline is not None:
-                        retry_at = cleanup_time()
-                        if retry_at is None:
-                            cleanup_deadline = None
-                        elif retry_at < cleanup_deadline:
+                        retry_at = cleanup_time(retry_before=cleanup_deadline)
+                        if retry_at is not None and retry_at < cleanup_deadline:
                             continue
+                        # The existing untraced contract allows one nonblocking
+                        # observation exactly at the cutoff after a single
+                        # interrupted signal and an uninterrupted clock read.
+                        allow_cutoff_wait = trace is None and not reaped and retry_at == cleanup_deadline
+                    require_retirement_time = True
                 except (OSError, _Failure) as cleanup_error:
                     note_cleanup_failure("signal_group", cleanup_error)
                 break
             if trace is not None:
                 try:
                     _require(cleanup_deadline is not None, "native_execution_failed")
-                    trace.kill_and_reap(cleanup_deadline)
+                    if require_retirement_time:
+                        trace.kill_and_reap(cleanup_deadline, require_time_on_entry=True)
+                    else:
+                        trace.kill_and_reap(cleanup_deadline)
                 except (OSError, _Failure, KeyboardInterrupt, SystemExit) as cleanup_error:
                     note_cleanup_failure("kill_and_reap", cleanup_error)
                     trace_reaping_verified = getattr(trace, "retirement_verified", False)
@@ -1483,7 +1504,10 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                 receipt["exit_code"] = proc.returncode
             else:
                 wait_leader, wait_children, observe_group = not reaped, True, True
-                first_observation = True
+                # The signal retry and retirement have separate admissions.
+                # Skipping a retry without a timestamp keeps the cutoff but
+                # disallows the exceptional observation at or after it.
+                first_observation = not require_retirement_time
                 while cleanup_deadline is not None:
                     before_wait = cleanup_time(retry_before=cleanup_deadline)
                     if before_wait is None:
@@ -1492,7 +1516,8 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                         # A normal sleep may finish exactly at the cutoff. The
                         # original loop admitted one nonblocking wait there.
                         if before_wait > cleanup_deadline or (
-                                before_wait == cleanup_deadline and retirement_cancellation is not None):
+                                before_wait == cleanup_deadline and retirement_cancellation is not None
+                                and not allow_cutoff_wait):
                             break
                     # Normal shutdown can use all of its budget with the leader
                     # reaped and one adopted child still awaiting its final wait.
@@ -1507,6 +1532,8 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                                 note_cleanup_failure("leader_wait", cleanup_error)
                                 wait_leader = False
                         except (KeyboardInterrupt, SystemExit) as cleanup_error:
+                            # wait4 may already have consumed a child's status.
+                            remaining_group_member_ids = None
                             note_cleanup_failure("group_child_wait", cleanup_error)
                             wait_interrupted = True
                         except (OSError, _Failure) as cleanup_error:
@@ -1526,7 +1553,8 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     if observe_group:
                         if not confirm_initial_group:
                             before_scan = cleanup_time(retry_before=cleanup_deadline)
-                            if before_scan is None or before_scan > cleanup_deadline:
+                            if before_scan is None or before_scan > cleanup_deadline or (
+                                    require_retirement_time and before_scan == cleanup_deadline and not allow_cutoff_wait):
                                 break
                         try:
                             _, _, remaining_group_member_ids = _group_usage(proc.pid)
@@ -1596,18 +1624,21 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     if active_error is None and finalization_error is None:
                         finalization_error = cleanup_error
         if trace is not None:
-            receipt["runtime_binding"] = trace.receipt()
-            try:
-                trace.close()
-            except BaseException as cleanup_error:
-                note_cleanup_failure("trace_close", cleanup_error)
-                if isinstance(cleanup_error, (KeyboardInterrupt, SystemExit)) and cleanup_cancellation is None:
-                    cleanup_cancellation = cleanup_error
-                receipt["status"] = "FAIL"
-                receipt.setdefault("diagnostic", cleanup_error.code
-                                   if isinstance(cleanup_error, _Failure) else "native_execution_failed")
-                if active_error is None and finalization_error is None:
-                    finalization_error = cleanup_error
+            for stage in ("trace_receipt", "trace_close"):
+                try:
+                    if stage == "trace_receipt":
+                        receipt["runtime_binding"] = trace.receipt()
+                    else:
+                        trace.close()
+                except BaseException as cleanup_error:
+                    note_cleanup_failure(stage, cleanup_error)
+                    if isinstance(cleanup_error, (KeyboardInterrupt, SystemExit)) and cleanup_cancellation is None:
+                        cleanup_cancellation = cleanup_error
+                    receipt["status"] = "FAIL"
+                    receipt.setdefault("diagnostic", cleanup_error.code
+                                       if isinstance(cleanup_error, _Failure) else "native_execution_failed")
+                    if active_error is None and finalization_error is None:
+                        finalization_error = cleanup_error
         if cleanup_errors:
             receipt["cleanup_failure"] = {
                 "status": "FAIL", "errors": cleanup_errors,

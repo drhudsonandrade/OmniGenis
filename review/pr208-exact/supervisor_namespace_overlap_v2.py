@@ -704,7 +704,7 @@ class Measurement:
         return first
 
 
-def _close_tree(tree, *, rollback_account=None):
+def _close_tree(tree, *, on_error=None):
     first_error=None
     for pid in tuple(tree):
         fd,_=tree.pop(pid)
@@ -714,8 +714,8 @@ def _close_tree(tree, *, rollback_account=None):
             if first_error is None:
                 first_error=error
                 if not hasattr(error,'refused_ns'): error.refused_ns=clock()
-            if rollback_account is not None:
-                _note_pin_cleanup_error(rollback_account,pid,error)
+            if on_error is not None:
+                on_error(pid,error)
     if first_error is not None:
         raise first_error
 
@@ -856,7 +856,7 @@ class Accounting:
                 except BaseException as original:
                     if not hasattr(original,'refused_ns'): original.refused_ns=clock()
                     try:
-                        _close_tree(current,rollback_account=self)
+                        _close_tree(current,on_error=lambda pid,err: _note_pin_cleanup_error(self,pid,err))
                     except BaseException as cleanup:
                         raise original from cleanup
                     raise
@@ -865,12 +865,13 @@ class Accounting:
                     obs['terminal_replacement_end_ns']=clock()
                 return obs['members']
 
-    def close_previous(self):
-        try:
-            _close_tree(self.previous)
-        except BaseException:
-            self.receipt['prior_pin_check_unavailable'] = True
-            raise
+    def close_previous(self, checks_pending=True):
+        def record_error(pid,error):
+            if checks_pending:
+                self.receipt['prior_pin_check_unavailable'] = True
+            self.receipt.setdefault('prior_pin_close_errors',[]).append(
+                dict(pid=pid,error=type(error).__name__,errno=getattr(error,'errno',None)))
+        _close_tree(self.previous,on_error=record_error)
 
     def check_previous(self, current, *, before=None):
         require(not self.receipt.get('prior_pin_check_unavailable'), 'prior pin identity checks unavailable')
@@ -1525,32 +1526,36 @@ class Custody:
         return False
 
     def streams(self,sock,wake,cutoff,*,refusal):
+        for channel in ('wake','peer'):
+            self._drain_stream(channel,sock,wake,cutoff,refusal=refusal)
+        require(clock()<=cutoff,'producer EOF observed late')
+
+    def _drain_stream(self,channel,sock,wake,cutoff,*,refusal):
         # A half-close revoked grants; the independent read half remains a
         # real EOF witness. EAGAIN on a surviving writer never means EOF.
-        for channel in ('wake','peer'):
-            if getattr(self,channel+'_eof'): continue
-            for _ in range(16):
-                require(clock()<cutoff,'producer drain cutoff exhausted')
-                if channel=='wake': raw=os.read(wake,4096)
-                else:
-                    try:
-                        raw=sock.recv(MAX_PACKET)
-                    except ConnectionResetError as exc:
-                        if not refusal or exc.errno!=errno.ECONNRESET:
-                            raise
-                        # An unread queued grant can reset the peer before EOF.
-                        ret=self.a.receipt['retirement']
-                        ret['peer_resets']=ret.get('peer_resets',0)+1
-                        continue
-                if not raw:
-                    if channel=='peer':
-                        eof_flags=select.POLLRDHUP|select.POLLHUP
-                        poll=select.poll(); poll.register(sock,eof_flags)
-                        require(any(flags & eof_flags for _,flags in poll.poll(0)),'empty packet without peer EOF')
-                    setattr(self,channel+'_eof',True); break
-                require(refusal,'unexpected producer data at terminal handoff')
-            else: raise ValueError('producer drain evidence cap')
-        require(clock()<=cutoff,'producer EOF observed late')
+        if getattr(self,channel+'_eof'): return
+        for _ in range(16):
+            require(clock()<cutoff,'producer drain cutoff exhausted')
+            if channel=='wake': raw=os.read(wake,4096)
+            else:
+                try:
+                    raw=sock.recv(MAX_PACKET)
+                except ConnectionResetError as exc:
+                    if not refusal or exc.errno!=errno.ECONNRESET:
+                        raise
+                    # An unread queued grant can reset the peer before EOF.
+                    ret=self.a.receipt['retirement']
+                    ret['peer_resets']=ret.get('peer_resets',0)+1
+                    continue
+            if not raw:
+                if channel=='peer':
+                    eof_flags=select.POLLRDHUP|select.POLLHUP
+                    poll=select.poll(); poll.register(sock,eof_flags)
+                    require(any(flags & eof_flags for _,flags in poll.poll(0)),'empty packet without peer EOF')
+                require(clock()<=cutoff,'producer EOF observed late')
+                setattr(self,channel+'_eof',True); return
+            require(refusal,'unexpected producer data at terminal handoff')
+        raise ValueError('producer drain evidence cap')
 
     def retire(self,sock,wake):
         a=self.a; r=a.receipt
@@ -1562,6 +1567,17 @@ class Custody:
             ret['status']='NO_LAUNCH'; return
         def time_left(): require(clock()<end,'shared retirement cutoff exhausted')
         def in_bound(): require(clock()<=end,'late retirement evidence')
+        pin_error=None
+        @contextmanager
+        def independent_check():
+            if pin_error is not None and clock()>=end:
+                raise pin_error
+            try:
+                yield
+            except (ValueError,OSError) as error:
+                if pin_error is None: raise
+                r['cleanup'].append('secondary: '+repr(error)[:512])
+                _record_proc_read_cleanup(r,error)
         if self.pid is not None:
             if not self.waited and clock()<grace:
                 self.wait_until(grace,end)
@@ -1583,13 +1599,21 @@ class Custody:
                             in_bound()
                 if not self.waited: require(self.wait_until(end,end),'missing original terminal wait4')
             require(r['body_wait4'] and r['body_wait4']['returned_ns']<=end,'missing timely original receipt')
-            self.drain_adoptees(ret,time_left,in_bound)
-            self.streams(sock,wake,end,refusal=True)
-            ret.update(wake_eof=self.wake_eof,peer_eof=self.peer_eof)
-            a.check_previous({a.owner:(None,None)},before=time_left)
-        time_left(); require(not _root_view(a,before=time_left),'remaining direct child debt')
-        time_left(); require(_empty_wait(),'remaining kernel child debt'); in_bound()
-        ret['all_eligible_echild']=True
+            pin_error=self.drain_adoptees(ret,time_left,in_bound)
+            for channel in ('wake','peer'):
+                with independent_check():
+                    self._drain_stream(channel,sock,wake,end,refusal=True)
+                ret[channel+'_eof']=getattr(self,channel+'_eof')
+            with independent_check():
+                a.check_previous({a.owner:(None,None)},before=time_left)
+                if pin_error is not None:
+                    in_bound(); ret['prior_pins_checked']=True
+        with independent_check():
+            time_left(); require(not _root_view(a,before=time_left),'remaining direct child debt')
+            time_left(); require(_empty_wait(),'remaining kernel child debt'); in_bound()
+            ret['all_eligible_echild']=True
+        if pin_error is not None:
+            raise pin_error
         time_left(); _prctl(a.cfg['lib'],36,0)
         require(_flag(a.cfg['lib'])==0,'could not restore invocation-local subreaper'); in_bound()
         self.set_here=False
@@ -1603,11 +1627,9 @@ class Custody:
         a=self.a; active={}; identities=set()
         first_close_error=None
         def finish_drain(exc_type,later_error,traceback):
-            if first_close_error is None: return
-            if later_error is not None:
-                if not isinstance(later_error,Exception): return
-                a.receipt['cleanup'].append('secondary: '+repr(later_error)[:512])
-                _record_proc_read_cleanup(a.receipt, later_error)
+            if first_close_error is None or not isinstance(later_error,Exception): return
+            a.receipt['cleanup'].append('secondary: '+repr(later_error)[:512])
+            _record_proc_read_cleanup(a.receipt, later_error)
             raise first_close_error
         with ExitStack() as all_pins:
             all_pins.push(finish_drain)
@@ -1615,7 +1637,8 @@ class Custody:
                 time_left(); candidates=_root_view(a,before=time_left); time_left()
                 ret['outstanding_candidates']=candidates
                 if _empty_wait():
-                    require(not candidates and not active,'ECHILD conflicts with outstanding direct debt'); in_bound(); return
+                    require(not candidates and not active,'ECHILD conflicts with outstanding direct debt')
+                    in_bound(); return first_close_error
                 require(candidates and active.keys()<=set(candidates),'direct enumeration disagrees with kernel wait')
                 for pid in candidates:
                     time_left()
@@ -2051,7 +2074,7 @@ def supervise(body, *, entry_ns, deadline_ns, rss_limit, settings, validate_help
                 r['quarantine']=True; r['cleanup'].append('retirement: '+repr(secondary)[:512])
                 _record_proc_read_cleanup(r, secondary)
             raise primary from exc
-        finally: release(_close_tree,a.previous)
+        finally: release(a.close_previous,False)
     try:
         require(_open_fds()==base_fds and all(_fd_identity(fd)==r['entry_custody']['fds'][str(fd)]
                 for fd in base_fds),'publisher FD debt or replaced entry descriptor at handoff')

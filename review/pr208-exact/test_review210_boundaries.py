@@ -50,6 +50,26 @@ class Boundaries(unittest.TestCase):
                 self.assertEqual(headroom['overlap_wait']['units_before_left'],12)
                 self.assertEqual(headroom['overlap_wait']['observed_units'],counter)
 
+    def test_previous_pin_close_records_each_failure_and_keeps_first(self):
+        account=supervisor.Accounting(10,200,8192,dict(interval_ns=100))
+        pins={pid:pid+100 for pid in range(1,12)}
+        account.previous={pid:(fd,(0,1,False)) for pid,fd in pins.items()}
+        failures={fd:OSError(5 if pid%2 else 9,'pin close') for pid,fd in pins.items() if pid!=3}
+        def close(fd):
+            if fd in failures: raise failures[fd]
+        with patch.object(os,'close',side_effect=close) as closed:
+            with self.assertRaises(OSError) as caught:
+                account.close_previous()
+        self.assertIs(caught.exception,failures[pins[1]])
+        self.assertEqual([call.args[0] for call in closed.call_args_list],list(pins.values()))
+        self.assertEqual(account.previous,{})
+        receipt=account.latch(caught.exception).receipt
+        self.assertTrue(receipt['prior_pin_check_unavailable'])
+        self.assertEqual(receipt.get('prior_pin_close_errors',[]),[
+            dict(pid=pid,error='OSError',errno=failures[fd].errno)
+            for pid,fd in pins.items() if fd in failures])
+        self.assertEqual(receipt['failure_errno'],failures[pins[1]].errno)
+
     def test_lost_prior_pin_refuses_retirement_after_stream_cleanup(self):
         for failure in ('old close', 'duplicate'):
             with self.subTest(failure=failure), supervisor.ExitStack() as stack:
@@ -199,7 +219,8 @@ class Boundaries(unittest.TestCase):
                 self.assertEqual(closed,[62,61])
 
     def test_adoptee_close_failure_keeps_other_original_pins_in_bounded_drain(self):
-        for outcome in ('clean','first close','both closes','later proof','cutoff'):
+        for outcome in ('clean','first close','both closes','later proof','cutoff',
+                        'wake open','peer late','prior refusal'):
             with self.subTest(outcome=outcome):
                 now=20
                 account=supervisor.Accounting(10,100,8192,dict(interval_ns=20,grace_ns=10,reap_ns=40,lib=None))
@@ -239,9 +260,30 @@ class Boundaries(unittest.TestCase):
                     if fd==handles[second] and outcome=='both closes': raise second_close
                 def remaining(*args,**kwargs):
                     return [pid for pid in (first,second) if pid not in reaped]
+                observations=[]
+                wake_open=BlockingIOError(11,'wake writer remains')
+                prior_error=ValueError('prior pin identity refused')
+                def wake_read(fd,size):
+                    self.assertEqual((fd,size),(71,4096))
+                    observations.append('wake')
+                    if outcome=='wake open': raise wake_open
+                    return b''
+                def peer_read(size):
+                    nonlocal now
+                    self.assertEqual(size,supervisor.MAX_PACKET)
+                    observations.append('peer')
+                    if outcome=='peer late': now=61
+                    return b''
+                def check_prior(current,*,before):
+                    before()
+                    self.assertEqual(set(current),{account.owner})
+                    observations.append('prior')
+                    if outcome=='prior refusal': raise prior_error
                 child=supervisor.Custody(account)
                 child.pid=account.owner+1
-                child.waited=child.set_here=child.wake_eof=child.peer_eof=True
+                child.waited=child.set_here=True
+                peer_socket=types.SimpleNamespace(recv=peer_read)
+                poller=types.SimpleNamespace(register=lambda *args:None,poll=lambda _: [(72,supervisor.select.POLLHUP)])
                 account.receipt['body_wait4']={'returned_ns':20}
                 with supervisor.ExitStack() as fixtures:
                     for name,value in (('clock',lambda:now),('DirectPin',make_pin),('_root_view',remaining),
@@ -249,15 +291,17 @@ class Boundaries(unittest.TestCase):
                                        ('_flag',lambda *args:0)):
                         fixtures.enter_context(patch.object(supervisor,name,value))
                     for name,value in (('open',lambda path,flags:handles[int(path.rsplit('/',1)[1])]-1),
-                                       ('pidfd_open',lambda pid,flags:handles[pid]),('wait4',reap),('close',close)):
+                                       ('pidfd_open',lambda pid,flags:handles[pid]),('wait4',reap),('close',close),('read',wake_read)):
                         fixtures.enter_context(patch.object(os,name,value))
                     fixtures.enter_context(patch.object(supervisor.select,'select',side_effect=mark_ready))
+                    fixtures.enter_context(patch.object(supervisor.select,'poll',return_value=poller))
+                    fixtures.enter_context(patch.object(account,'check_previous',side_effect=check_prior))
                     stop=fixtures.enter_context(patch.object(signal,'pidfd_send_signal'))
                     receipt=account.latch(ValueError('original refusal')).receipt
                     if outcome=='clean':
-                        child.retire(None,None)
+                        child.retire(peer_socket,71)
                     else:
-                        with self.assertRaises(OSError) as caught: child.retire(None,None)
+                        with self.assertRaises(OSError) as caught: child.retire(peer_socket,71)
                         self.assertIs(caught.exception,close_error)
                     stop.assert_not_called()
                 self.assertEqual(acquired,[first,second])
@@ -266,12 +310,22 @@ class Boundaries(unittest.TestCase):
                 expected=[first] if outcome in ('later proof','cutoff') else [first,second]
                 self.assertEqual(reaped,expected)
                 retirement=receipt['retirement']
+                checks_expected=outcome not in ('later proof','cutoff')
+                self.assertEqual(observations,(['wake','peer'] if outcome=='peer late' else
+                                               ['wake','peer','prior']) if checks_expected else [])
+                self.assertEqual(retirement['wake_eof'],checks_expected and outcome!='wake open')
+                self.assertEqual(retirement['peer_eof'],checks_expected and outcome!='peer late')
+                if checks_expected and outcome!='clean':
+                    self.assertEqual(retirement.get('prior_pins_checked',False),outcome not in ('prior refusal','peer late'))
+                self.assertEqual(retirement['all_eligible_echild'],checks_expected and outcome!='peer late')
+                self.assertEqual(child.set_here,outcome!='clean')
                 self.assertEqual([row['wait4']['pid'] for row in retirement['adoptees'] if 'wait4' in row],expected)
                 self.assertEqual(retirement['quarantine'],outcome!='clean')
                 self.assertEqual(retirement['status'],'REFUSED_RETIRED' if outcome=='clean' else 'RETIREMENT_UNCONFIRMED')
                 self.assertEqual(retirement['adoptees'][0].get('pin_close_error'),None if outcome=='clean' else repr(close_error))
                 self.assertEqual(retirement['adoptees'][1].get('pin_close_error'),repr(second_close) if outcome=='both closes' else None)
-                secondary={'both closes':second_close,'later proof':proof_error,
+                secondary={'both closes':second_close,'later proof':proof_error,'wake open':wake_open,
+                           'peer late':ValueError('producer EOF observed late'),'prior refusal':prior_error,
                            'cutoff':ValueError('shared retirement cutoff exhausted')}.get(outcome)
                 self.assertEqual(receipt['cleanup'],['secondary: '+repr(secondary)] if secondary else [])
                 self.assertEqual(receipt['failure'],'ValueError: original refusal')
