@@ -434,16 +434,22 @@ def _fixture_poll(fds,timeout):
         raise ValueError('invalid fixture poll descriptor')
     return events
 
-def _fixture_kill_exact(pid):
-    fd=os.pidfd_open(pid)
-    try:
+def _fixture_kill_exact(pid,end):
+    def check_cutoff():
+        if time.monotonic()>=end:
+            raise AssertionError('fixture stop cutoff exhausted')
+    with ExitStack() as owned:
+        check_cutoff()
+        fd=os.pidfd_open(pid)
+        _fixture_own_close(owned,lambda:os.close(fd),'fixture stop pidfd close')
         # The census supplied a number. Establish direct-child eligibility on
         # the opened identity without consuming an exit needed by the waiter.
-        if os.waitid(os.P_PIDFD, fd, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
-            return
-        try: signal.pidfd_send_signal(fd,signal.SIGKILL)
-        except ProcessLookupError: pass
-    finally: os.close(fd)
+        check_cutoff()
+        exit_info=os.waitid(os.P_PIDFD,fd,os.WEXITED|os.WNOHANG|os.WNOWAIT)
+        check_cutoff()
+        if exit_info is None:
+            try: signal.pidfd_send_signal(fd,signal.SIGKILL)
+            except ProcessLookupError: pass
 
 def _fixture_retire_adopted(end):
     with open(f'/proc/self/task/{os.getpid()}/children','rb') as f:
@@ -468,7 +474,7 @@ def _fixture_retire_adopted(end):
             if time.monotonic() >= end:
                 break
             try:
-                _fixture_kill_exact(pid)
+                _fixture_kill_exact(pid,end)
             except (ProcessLookupError,ChildProcessError):
                 continue
             signaled.add(pid)
@@ -493,7 +499,7 @@ def _fixture_retire_adopted(end):
             time.sleep(min(.005, remaining))
     raise AssertionError('fixture descendants did not retire')
 
-def _fixture_watch(action, budget, w, cancel_r, actor_mask, stop_fd, ready_fd=None):
+def _fixture_watch(action, budget, w, cancel_r, actor_mask, stop_fd, ready_fd=None, *, require_startup_exit=False):
     _fixture_adopt_orphans()
     actor=os.fork()
     if actor==0:
@@ -513,25 +519,33 @@ def _fixture_watch(action, budget, w, cancel_r, actor_mask, stop_fd, ready_fd=No
     try:
         started=True
         observed_at=time.monotonic()
+        actor_end=observed_at+budget
         if ready_fd is not None:
-            startup_end=observed_at+4
+            startup_end=actor_end if require_startup_exit else observed_at+4
             events=_fixture_poll([*cancellation_fds,ready_fd],max(0,startup_end-time.monotonic()))
             started=not any(fd in events for fd in cancellation_fds)
             if started:
                 observed_at=time.monotonic()
                 if observed_at>=startup_end or not events.get(ready_fd,0) & select.POLLIN:
                     raise AssertionError('fixture descendant not ready within startup budget')
+                if not require_startup_exit:
+                    actor_end=observed_at+budget
         try:
-            status=(_fixture_wait(actor,observed_at+budget,
+            status=(_fixture_wait(actor,actor_end,
                                   cancelled=lambda:bool(_fixture_poll(cancellation_fds,0))) if started else None)
         except _FixtureLateExit as late:
+            if require_startup_exit:
+                raise AssertionError('fixture actor exit observed outside startup budget') from late
             status=late.status
             timeout=True
         else:
             timeout=status is None
+        if started and require_startup_exit:
+            if status is None: raise AssertionError('fixture actor exit not verified within startup budget')
+            if status!=0: raise AssertionError(f'fixture actor exited with status {os.waitstatus_to_exitcode(status)} during startup')
         end=time.monotonic()+3
         if status is None:
-            _fixture_kill_exact(actor)
+            _fixture_kill_exact(actor,end)
             status=_fixture_wait(actor,end)
             if status is None: raise AssertionError('fixture supervisor did not retire')
         count=_fixture_retire_adopted(end)
@@ -549,7 +563,9 @@ def _fixture_watch(action, budget, w, cancel_r, actor_mask, stop_fd, ready_fd=No
     os.write(w,outcome+b':'+str(count).encode())
     os._exit(0)
 
-def _run_fixture_watchdog(action, *, budget=24, stop_fd=None, ready_fd=None):
+def _run_fixture_watchdog(action, *, budget=24, stop_fd=None, ready_fd=None, require_startup_exit=False):
+    if require_startup_exit and ready_fd is None:
+        raise ValueError('actor exit startup check requires descendant readiness')
     if signal.getsignal(signal.SIGCHLD)==signal.SIG_IGN:
         raise AssertionError('fixture watchdog cannot wait for its owner while the caller ignores SIGCHLD')
     if len(os.listdir('/proc/self/task'))!=1: raise AssertionError('fixture watchdog needs a single caller thread')
@@ -572,14 +588,15 @@ def _run_fixture_watchdog(action, *, budget=24, stop_fd=None, ready_fd=None):
         for fd in (r,w,cancel_r,cancel_w): os.close(fd)
         signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
         raise
-    observation_budget=budget+(4 if ready_fd is not None else 0)
+    observation_budget=budget+(4 if ready_fd is not None and not require_startup_exit else 0)
     if pid==0:
         os.close(r); os.close(cancel_w)
         try:
             # The owner and the watchdog share the cancellation reader. Only
             # the caller holds its writer, so caller exit requests cleanup too.
             _fixture_own_terminal_probe(
-                lambda: _fixture_watch(action,budget,w,cancel_r,previous_mask,stop_fd,ready_fd),
+                lambda: _fixture_watch(action,budget,w,cancel_r,previous_mask,stop_fd,ready_fd,
+                                       require_startup_exit=require_startup_exit),
                 budget=observation_budget+4, cancel_fd=cancel_r)
         except SystemExit as exit_status:
             os._exit(_FIXTURE_ESCALATION_REAPED if exit_status.code==_FIXTURE_ESCALATION_REAPED else 1)
@@ -799,7 +816,7 @@ class FixtureWatchdogContractTests(unittest.TestCase):
                     kill.assert_not_called()
                     report.assert_not_called()
                 elif cancelled:
-                    kill.assert_called_once_with(actor)
+                    kill.assert_called_once_with(actor,observed+3)
                     wait.assert_called_once_with(actor, observed + 3)
                     report.assert_called_once_with(3, b"timeout:0")
                 else:
@@ -832,7 +849,7 @@ class FixtureWatchdogContractTests(unittest.TestCase):
                     now+=delay
                 with patch.object(os,'fork',return_value=actor), patch.object(os,'waitpid',side_effect=waitpid), \
                      patch.object(time,'monotonic',side_effect=lambda:now), patch.object(time,'sleep',side_effect=sleep), \
-                     patch.dict(globals(),_fixture_adopt_orphans=lambda:None,_fixture_kill_exact=stopped.append,
+                     patch.dict(globals(),_fixture_adopt_orphans=lambda:None,_fixture_kill_exact=lambda pid,end:stopped.append(pid),
                                 _fixture_retire_adopted=lambda _:0,
                                 _fixture_poll=lambda *_:{4:select.POLLIN} if case=='already cancelled' else {}), \
                      patch.object(os,'write') as write, patch.object(os,'_exit',side_effect=SystemExit(0)), \
@@ -898,21 +915,102 @@ class FixtureWatchdogContractTests(unittest.TestCase):
              patch.object(os,'waitpid',side_effect=reap), patch.object(os,'waitid',side_effect=empty), \
              patch.object(time,'monotonic',side_effect=lambda:now), patch.object(time,'sleep',side_effect=sleep):
             self.assertEqual(_fixture_retire_adopted(1.0),1)
-        stop.assert_called_once_with(child)
+        stop.assert_called_once_with(child,1.0)
         self.assertEqual(observations,[.997])
+
+    def test_fixture_stop_honors_shared_cutoff_during_pinning_and_eligibility(self):
+        for route in ('adopted child','cancelled actor'):
+            for crossing in ('entry','pidfd open','eligibility','eligibility and close','terminal','timely'):
+                with self.subTest(route=route,crossing=crossing), ExitStack() as stack:
+                    now,end=100.0,103.0
+                    child,pin=51001,88001
+                    operations=[]
+                    reaped=[]
+                    real_stop=_fixture_kill_exact
+                    def stop(pid,*cutoff):
+                        nonlocal now
+                        self.assertEqual(pid,child)
+                        if crossing=='entry': now=end
+                        return real_stop(pid,*cutoff)
+                    def census(path,mode):
+                        stream=io.BytesIO(b'' if reaped else str(child).encode())
+                        stream.name=path
+                        return stream
+                    def pidfd_open(pid):
+                        nonlocal now
+                        self.assertEqual(pid,child)
+                        operations.append(('open',now))
+                        if crossing=='pidfd open': now=end
+                        return pin
+                    def observe(kind,target,flags):
+                        nonlocal now
+                        self.assertEqual(flags,os.WEXITED|os.WNOHANG|os.WNOWAIT)
+                        if kind==os.P_ALL:
+                            self.assertEqual(target,0)
+                            raise ChildProcessError
+                        self.assertEqual((kind,target),(os.P_PIDFD,pin))
+                        operations.append(('proof',now))
+                        if crossing.startswith('eligibility'): now=end
+                        return SimpleNamespace(si_pid=child) if crossing=='terminal' else None
+                    def close(fd):
+                        self.assertEqual(fd,pin)
+                        operations.append(('close',now))
+                        if crossing=='eligibility and close': raise OSError('pin close failed')
+                    def send(fd,sig):
+                        self.assertEqual((fd,sig),(pin,signal.SIGKILL))
+                        operations.append(('signal',now))
+                    def waitpid(pid,flags):
+                        self.assertEqual((pid,flags),(child,os.WNOHANG))
+                        self.assertFalse(reaped)
+                        reaped.append(pid)
+                        return pid,0
+                    stack.enter_context(patch.object(time,'monotonic',side_effect=lambda:now))
+                    stack.enter_context(patch('builtins.open',side_effect=census))
+                    stack.enter_context(patch.multiple(os,fork=lambda:child,pidfd_open=pidfd_open,waitid=observe,
+                        waitpid=waitpid,close=close))
+                    stack.enter_context(patch.object(signal,'pidfd_send_signal',side_effect=send))
+                    stack.enter_context(patch.dict(globals(),_fixture_kill_exact=stop,_fixture_adopt_orphans=lambda:None,
+                                                   _fixture_poll=lambda *_:{4:select.POLLHUP}))
+                    write=stack.enter_context(patch.object(os,'write'))
+                    stack.enter_context(patch.object(os,'_exit',side_effect=SystemExit(0)))
+                    def retire():
+                        if route=='adopted child':
+                            return _fixture_retire_adopted(end)
+                        return _fixture_watch(self.fail,1,3,4,set(),None,ready_fd=5)
+                    timely=crossing in ('terminal','timely')
+                    if not timely:
+                        with self.assertRaises(AssertionError) as caught:
+                            retire()
+                        if crossing=='eligibility and close':
+                            self.assertIn('fixture stop pidfd close: OSError',caught.exception.__notes__)
+                        write.assert_not_called()
+                    elif route=='adopted child':
+                        self.assertEqual(retire(),1)
+                    else:
+                        with self.assertRaises(SystemExit): retire()
+                        write.assert_called_once_with(3,b'timeout:0')
+                    names=[name for name,_ in operations]
+                    expected=[] if crossing=='entry' else ['open']
+                    if crossing not in ('entry','pidfd open'): expected.append('proof')
+                    if crossing=='timely': expected.append('signal')
+                    if crossing!='entry': expected.append('close')
+                    self.assertEqual(names,expected)
+                    self.assertTrue(all(at<end for name,at in operations if name!='close'))
+                    self.assertEqual(reaped,[child] if timely else [])
 
     def test_fixture_signals_only_a_wait_eligible_pinned_child(self):
         pid, fd = 51001, 88001
         for observation in (None, SimpleNamespace(si_pid=pid), ChildProcessError(), ProcessLookupError()):
-            with self.subTest(observation=observation), patch.object(os, 'pidfd_open', return_value=fd), \
+            with self.subTest(observation=observation), patch.object(time,'monotonic',return_value=1.0), \
+                 patch.object(os, 'pidfd_open', return_value=fd), \
                  patch.object(os, 'waitid', return_value=observation) as wait, \
                  patch.object(signal, 'pidfd_send_signal') as send, patch.object(os, 'close') as close:
                 if isinstance(observation, OSError):
                     wait.side_effect = observation
                     with self.assertRaises(type(observation)):
-                        _fixture_kill_exact(pid)
+                        _fixture_kill_exact(pid,2.0)
                 else:
-                    _fixture_kill_exact(pid)
+                    _fixture_kill_exact(pid,2.0)
                 wait.assert_called_once_with(os.P_PIDFD, fd, os.WEXITED | os.WNOHANG | os.WNOWAIT)
                 if observation is None:
                     send.assert_called_once_with(fd, signal.SIGKILL)
@@ -940,7 +1038,7 @@ class FixtureWatchdogContractTests(unittest.TestCase):
                     self.assertGreater(delay, 0)
                     clock[0] += delay
                 with patch('builtins.open', side_effect=census), \
-                     patch(__name__+'._fixture_kill_exact', side_effect=lambda pid: events.append(('signal', pid))), \
+                     patch(__name__+'._fixture_kill_exact', side_effect=lambda pid,end: events.append(('signal', pid))), \
                      patch.object(os, 'waitpid', side_effect=wait), patch.object(os, 'waitid', side_effect=ChildProcessError), \
                      patch.object(time, 'monotonic', side_effect=lambda: clock[0]), patch.object(time, 'sleep', side_effect=sleep):
                     if stalled:
@@ -977,9 +1075,10 @@ class FixtureWatchdogContractTests(unittest.TestCase):
                                  events != {pin: select.POLLIN})
 
     def test_leak_watchdog_uses_descendant_readiness(self):
-        def inspect(action, *, budget, ready_fd=None):
+        def inspect(action, *, budget, ready_fd=None, require_startup_exit=False):
             self.assertIsNotNone(ready_fd, 'leak watchdog started without a descendant readiness descriptor')
-            self.assertEqual(budget, 2)
+            self.assertTrue(require_startup_exit)
+            self.assertEqual(budget, 4)
             self.assertFalse(_fixture_poll([ready_fd], 0))
             # Only the descendant publishes readiness, after its successful fork.
             with patch.object(os, 'fork', return_value=51002):
@@ -993,6 +1092,71 @@ class FixtureWatchdogContractTests(unittest.TestCase):
 
         with patch(__name__+'._run_fixture_watchdog', side_effect=inspect):
             self.test_fixture_watchdog_does_not_credit_recovered_leak()
+
+    def test_recovered_leak_requires_successful_actor_exit_in_shared_startup_window(self):
+        actor=51001
+        for case in ('actor already exited','descendant ready first','nonzero actor','exit at cutoff','still running'):
+            with self.subTest(case=case):
+                observed=[]
+                consumed=[]
+                cleanup_cutoffs=[]
+                def inspect(action,*,budget,ready_fd,require_startup_exit=False):
+                    now=100.0
+                    def poll(fds,timeout):
+                        nonlocal now
+                        if ready_fd in fds:
+                            observed.append('descendant')
+                            now=101.0
+                            return {ready_fd:select.POLLIN}
+                        return {}
+                    def waitpid(pid,flags):
+                        nonlocal now
+                        self.assertEqual((pid,flags),(actor,os.WNOHANG))
+                        self.assertNotIn('wait',observed,'startup attempted another actor wait')
+                        observed.append('wait')
+                        if case=='still running':
+                            now=104.0
+                            return 0,0
+                        if case=='descendant ready first': now=103.25
+                        if case=='exit at cutoff': now=104.0
+                        status=7 << 8 if case=='nonzero actor' else 0
+                        consumed.append(status)
+                        return pid,status
+                    def retire(end):
+                        cleanup_cutoffs.append(end)
+                        return 1
+                    options={'require_startup_exit':True} if require_startup_exit else {}
+                    with patch.object(os,'fork',return_value=actor), patch.object(os,'waitpid',side_effect=waitpid), \
+                         patch.object(time,'monotonic',side_effect=lambda:now), \
+                         patch.dict(globals(),_fixture_adopt_orphans=lambda:None,_fixture_poll=poll,
+                                    _fixture_retire_adopted=retire), \
+                         patch(__name__+'._fixture_kill_exact') as stop, patch.object(os,'write') as write, \
+                         patch.object(os,'_exit',side_effect=SystemExit(0)):
+                        try:
+                            _fixture_watch(action,budget,ready_fd+1,ready_fd+2,set(),None,ready_fd,**options)
+                        except SystemExit as finished:
+                            self.assertEqual(finished.code,0)
+                            label,count=write.call_args.args[1].decode().split(':')
+                            return label,int(count)
+                        finally:
+                            if consumed: stop.assert_not_called()
+                with patch(__name__+'._run_fixture_watchdog',new=inspect):
+                    if case in ('actor already exited','descendant ready first'):
+                        self.test_fixture_watchdog_does_not_credit_recovered_leak()
+                    elif case=='nonzero actor':
+                        with self.assertRaisesRegex(AssertionError,'actor exited with status 7'):
+                            self.test_fixture_watchdog_does_not_credit_recovered_leak()
+                    elif case=='exit at cutoff':
+                        with self.assertRaisesRegex(AssertionError,'exit observed outside startup budget') as caught:
+                            self.test_fixture_watchdog_does_not_credit_recovered_leak()
+                        self.assertIsInstance(caught.exception.__cause__,_FixtureLateExit)
+                        self.assertEqual(caught.exception.__cause__.status,0)
+                    else:
+                        with self.assertRaisesRegex(AssertionError,'exit not verified within startup budget'):
+                            self.test_fixture_watchdog_does_not_credit_recovered_leak()
+                self.assertEqual(observed,['descendant','wait'])
+                self.assertEqual(len(cleanup_cutoffs),1)
+                self.assertEqual(len(consumed),int(case!='still running'))
 
     def test_zero_status_fallback_checks_received_pidfd(self):
         pin = 88001
@@ -1570,7 +1734,7 @@ fixtures['_fixture_own_terminal_probe'](probe)
                     finally:
                         os.close(fd)
 
-                def stalled_watchdog(action,budget,w,cancel_r,mask,stop_fd,ready_fd=None):
+                def stalled_watchdog(action,budget,w,cancel_r,mask,stop_fd,ready_fd=None,*,require_startup_exit=False):
                     # Match the real ancestry but never service the cancellation pipe.
                     _fixture_adopt_orphans()
                     if os.fork()==0:
@@ -1641,7 +1805,7 @@ fixtures['_fixture_own_terminal_probe'](probe)
                     time.sleep(15)
                     os._exit(0)
 
-            self.assertEqual(_run_fixture_watchdog(leak, budget=2, ready_fd=reader), ("failed", 1))
+            self.assertEqual(_run_fixture_watchdog(leak,budget=4,ready_fd=reader,require_startup_exit=True),('failed',1))
         finally:
             os.close(reader)
             os.close(writer)

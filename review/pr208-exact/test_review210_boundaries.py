@@ -18,7 +18,7 @@ class Boundaries(unittest.TestCase):
             with self.subTest(progress_in_window=progress_in_window), supervisor.ExitStack() as stack:
                 now, counter = 100, 10
                 first = {1:(0,1,False), 2:(1,2,False)}
-                headroom = {'first_units':counter}
+                headroom = {}
                 account = types.SimpleNamespace(owner=1, previous={p:(p,info) for p,info in first.items()},
                     progress=object(), receipt={'headroom_attempt':headroom}, cfg={'tick':100,'interval_ns':100})
                 scan = supervisor.Measurement(account,2,lambda:now,stack)
@@ -46,7 +46,6 @@ class Boundaries(unittest.TestCase):
                         scan.run({},False)
                     flat.assert_not_called()
                 sleep.assert_called_once()
-                self.assertEqual(headroom['first_units'],10)
                 self.assertEqual(headroom['overlap_wait']['units_before_left'],12)
                 self.assertEqual(headroom['overlap_wait']['observed_units'],counter)
 
@@ -882,6 +881,131 @@ class Boundaries(unittest.TestCase):
                             if owned is not None: real_close(owned)
                     self.assertEqual(len(released),1)
 
+    def assert_census_io_cutoff(self,mode):
+        owner=os.getpid()
+        kid=owner+1
+        run_ns,end_ns=10,20
+        real_open,real_read,real_close,real_dup=os.open,os.read,os.close,os.dup
+        real_fstat,real_scandir,real_listdir=os.fstat,os.scandir,os.listdir
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            infos={owner:(1,10,False),kid:(owner,11,False)}
+            for pid,(ppid,birth,_) in infos.items():
+                fields=['S']+['0']*21
+                fields[1],fields[19],fields[21]=str(ppid),str(birth),'1'
+                proc=root/str(pid)
+                task=proc/'task'/str(pid)
+                task.mkdir(parents=True)
+                row=f'{pid} (fixture) '+' '.join(fields)
+                (proc/'stat').write_text(row)
+                (task/'stat').write_text(row)
+                (task/'children').write_text(str(kid) if pid==owner and mode!='solo' else '')
+
+            def exercise(crossing):
+                now=run_ns
+                calls=[]
+                owned={}
+                def observed(operation):
+                    nonlocal now
+                    calls.append(operation)
+                    if len(calls)==crossing: now=end_ns+1
+                def open_fd(path,flags,*,dir_fd=None):
+                    name=str(path) if dir_fd is None else owned[dir_fd]+'/'+path
+                    observed('open '+name)
+                    if dir_fd is None:
+                        self.assertTrue(name.startswith('/proc/'))
+                        path=root/name[6:]
+                    fd=real_open(path,flags,dir_fd=dir_fd)
+                    owned[fd]=name
+                    return fd
+                def read(fd,size):
+                    observed(('EOF ' if size==1 else 'read ')+owned[fd])
+                    return real_read(fd,size)
+                def duplicate(fd):
+                    observed('dup '+owned[fd])
+                    copy=real_dup(fd)
+                    owned[copy]=owned[fd]
+                    return copy
+                def close(fd):
+                    del owned[fd]
+                    real_close(fd)
+                def inode(fd):
+                    observed('inode '+owned[fd])
+                    return real_fstat(fd)
+                def listing(fd):
+                    observed('list '+owned[fd])
+                    return real_listdir(fd)
+                @contextmanager
+                def entries(fd):
+                    name=owned[fd]
+                    observed('scandir '+name)
+                    with real_scandir(fd) as source:
+                        def walk():
+                            while True:
+                                observed('next '+name)
+                                entry=next(source,None)
+                                if entry is None: break
+                                yield entry
+                        yield walk()
+                cfg=dict(interval_ns=100,max_gap_ns=100,max_scan_ns=end_ns-run_ns,cancelled=lambda:None)
+                a=supervisor.Accounting(run_ns,1000,supervisor.PAGESIZE*4,cfg)
+                a.active_scan={'attempts':[]}
+                prior=real_open(root/str(owner),supervisor.DIR)
+                owned[prior]='previous/'+str(owner)
+                a.previous={owner:(prior,infos[owner])}
+                try:
+                    with supervisor.ExitStack() as mocks:
+                        mocks.enter_context(patch.multiple(os,open=open_fd,read=read,close=close,dup=duplicate,
+                            fstat=inode,listdir=listing,scandir=entries))
+                        mocks.enter_context(patch.object(supervisor,'clock',side_effect=lambda:now))
+                        def measure():
+                            if mode=='solo':
+                                return a.sample('final-root')
+                            def check():
+                                supervisor.require(now<=end_ns,'scan duration exceeded')
+                            with supervisor.ExitStack() as pins:
+                                scan=supervisor.Measurement(a,kid,check,pins)
+                                scan.obs=dict(members=[],partial_rss_bytes=0)
+                                if mode=='rooted':
+                                    self.assertEqual(scan.rooted(),infos)
+                                elif mode=='rss':
+                                    scan.read_rows({owner:infos[owner]})
+                                    self.assertEqual(scan.obs['members'][0]['rss_bytes'],supervisor.PAGESIZE)
+                                else:
+                                    custody=types.SimpleNamespace(launch_witness=lambda before:before())
+                                    self.assertEqual(scan.launch_endpoint(custody,infos[owner],[]),infos)
+                                check()
+                        if crossing is None:
+                            measure()
+                        else:
+                            with self.assertRaisesRegex(ValueError,'scan duration exceeded'):
+                                measure()
+                            self.assertFalse(a.receipt['samples'])
+                        retained=mode!='solo' or crossing is not None
+                        self.assertEqual(a.previous,{owner:(prior,infos[owner])} if retained else {})
+                        self.assertEqual(set(owned),{prior} if retained else set())
+                finally:
+                    for fd in owned: real_close(fd)
+                return calls
+
+            timely=exercise(None)
+            self.assertTrue(timely)
+            for n,operation in enumerate(timely,1):
+                with self.subTest(mode=mode,operation=operation,after_call=n):
+                    self.assertEqual(exercise(n),timely[:n])
+
+    def test_rooted_child_edges_check_cutoff_at_each_probe(self):
+        self.assert_census_io_cutoff('rooted')
+
+    def test_member_rss_checks_cutoff_at_each_probe(self):
+        self.assert_census_io_cutoff('rss')
+
+    def test_launch_task_identity_and_children_check_cutoff_at_each_probe(self):
+        self.assert_census_io_cutoff('launch')
+
+    def test_final_root_checks_cutoff_before_probe_and_prior_pin_commit(self):
+        self.assert_census_io_cutoff('solo')
+
     def test_solo_preserves_first_refusal_during_directory_cleanup(self):
         pid = os.getpid()
         proc_path = '/proc/'+str(pid)
@@ -1042,7 +1166,7 @@ class Boundaries(unittest.TestCase):
                     getpriority=lambda kind,pid:probe(f'nice {pid}',0),sched_getaffinity=lambda pid:probe(f'cpu {pid}',{1}),
                     listdir=lambda path:probe('fd list',['0','1','2','7'])))
                 stack.enter_context(patch.object(supervisor.resource,'prlimit',side_effect=lambda pid,kind:probe(f'limit {pid}',(3,3))))
-                stack.enter_context(patch.multiple(supervisor,_read=read,_stat=lambda fd,pid:(infos[pid],None)))
+                stack.enter_context(patch.multiple(supervisor,_read=read,_stat=lambda fd,pid,before=None:(infos[pid],None)))
                 endpoints=[]
                 if crossing is None:
                     self.assertEqual(scan.launch_endpoint(child,infos[1],endpoints),infos)
@@ -1778,7 +1902,7 @@ class Boundaries(unittest.TestCase):
     def test_bootstrap_return_after_tick_uses_first_child_chunk(self):
         class CensusReached(Exception): pass
         send = supervisor._send
-        for first_chunk in (99, 100):
+        for first_chunk,chunks in ((99,2),(100,3)):
             parent, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             with self.subTest(first_chunk=first_chunk), parent, peer:
                 tick, now = 100, [80]
@@ -1802,7 +1926,7 @@ class Boundaries(unittest.TestCase):
                     send(sock, packet)
                     self.assertEqual(supervisor._receive(peer), ['bootstrap',1,tick])
                     now[0] = first_chunk
-                    supervisor._busy_chunk(memory)
+                    for _ in range(chunks): supervisor._busy_chunk(memory)
                     now[0] = 110
                 send(peer, ['hello',1,None])
                 with patch.object(supervisor.select,'select',side_effect=[([parent],[],[]),([],[],[])]), \
@@ -1817,6 +1941,7 @@ class Boundaries(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError,'body not busy before scheduled tick'):
                             supervisor._monitor(account,child,parent,object())
                 h = account.receipt['headroom_attempt']
+                self.assertEqual(h['first_units'],chunks)
                 self.assertEqual((h['bootstrap_begin_ns'],h['first_chunk_ns'],h['bootstrap_sent_ns']),
                                  (80,first_chunk,110))
 
@@ -2921,16 +3046,20 @@ class Boundaries(unittest.TestCase):
 
     def test_queued_started_authenticates_before_due_periodic_census(self):
         class CensusObserved(Exception): pass
-        for value,valid in ((122,True),(150,True),(121,False),(151,False),(True,False)):
-            with self.subTest(value=value):
+        for poll_ready,value,valid in (('first',122,True),('first',150,True),('first',121,False),('first',151,False),
+                                       ('first',True,False),('refresh',125,True),('refresh',151,False),
+                                       ('absent',None,False),('cancel',125,False)):
+            with self.subTest(poll_ready=poll_ready,value=value):
                 sock,wake,pidfd=14,15,13
                 headroom=dict(scan_end_ns=120,sent_ns=122,send_return_ns=160)
                 child=types.SimpleNamespace(pid=12,handle=pidfd,launch_state='awaiting start receipt')
                 cfg=dict(tick=100,interval_ns=50,max_gap_ns=100,reap_ns=10)
                 account=types.SimpleNamespace(cfg=cfg,receipt={'headroom_attempt':headroom},last_start=110,
                     deadline=1000,next_tick=150,check=lambda:160,sample=unittest.mock.Mock(side_effect=CensusObserved))
+                polls=[[sock]] if poll_ready=='first' else [[],{'refresh':[sock],'absent':[],'cancel':[wake,sock]}[poll_ready]]
                 with patch.object(supervisor,'clock',return_value=160), \
-                     patch.object(supervisor.select,'select',return_value=([sock],[],[])) as poll, \
+                     patch.object(supervisor.select,'select',side_effect=[(fds,[],[]) for fds in polls]) as poll, \
+                     patch.object(os,'read',return_value=b'x') as wake_read, patch.object(supervisor,'_send') as grant, \
                      patch.object(supervisor,'_receive',return_value=('started',1,value)) as read:
                     if valid:
                         with self.assertRaises(CensusObserved):
@@ -2939,13 +3068,27 @@ class Boundaries(unittest.TestCase):
                         self.assertEqual(headroom['child_dispatch_ns'],value)
                         account.sample.assert_called_once_with('periodic',child.pid,
                             _periodic_capability=supervisor._PERIODIC_REMEASUREMENT_CAPABILITY)
+                    elif poll_ready=='absent':
+                        with self.assertRaises(CensusObserved):
+                            supervisor._monitor(account,child,sock,wake)
+                        account.sample.assert_called_once_with('periodic',child.pid,_periodic_capability=None)
+                    elif poll_ready=='cancel':
+                        with self.assertRaisesRegex(ValueError,'body cancellation signal'):
+                            supervisor._monitor(account,child,sock,wake)
+                        wake_read.assert_called_once_with(wake,4096)
+                        account.sample.assert_not_called()
                     else:
                         with self.assertRaisesRegex(ValueError,'invalid first real dispatch receipt'):
                             supervisor._monitor(account,child,sock,wake)
                         self.assertNotIn('child_dispatch_ns',headroom)
                         account.sample.assert_not_called()
-                    poll.assert_called_once_with([wake,pidfd,sock],[],[],0)
-                    read.assert_called_once_with(sock)
+                    if not valid:
+                        self.assertEqual(child.launch_state,'awaiting start receipt')
+                        self.assertNotIn('child_dispatch_ns',headroom)
+                    self.assertEqual(poll.call_args_list,[unittest.mock.call([wake,pidfd,sock],[],[],0)]*len(polls))
+                    if poll_ready in ('absent','cancel'): read.assert_not_called()
+                    else: read.assert_called_once_with(sock)
+                    grant.assert_not_called()
                 self.assertNotIn('headroom_admission',account.receipt)
 
 
@@ -2988,6 +3131,7 @@ class Boundaries(unittest.TestCase):
                 return failing_writer(stream) if path==pending and storage=='partial' else stream
             proc=unittest.mock.Mock(pid=123,returncode=0)
             proc.communicate.return_value=(b'{}',b'')
+            io_error=OSError(5,'private phase I/O detail')
             if origin=='timeout':
                 proc.communicate.side_effect=subprocess.TimeoutExpired(['fixture publisher'],122)
                 proc.wait.side_effect=subprocess.TimeoutExpired(['fixture publisher'],1)
@@ -2998,6 +3142,14 @@ class Boundaries(unittest.TestCase):
                 proc.returncode=70
                 lines=['reader refused; no next phase']
                 expected=dict(role='before',exit=70,observer_echild=True,admission=False)
+            elif origin in ('launch','capture'):
+                lines=['phase I/O failed (OSError, errno 5); no next phase']
+                expected=dict(role='before',refusal='phase I/O failed',exception_type='OSError',errno=5,admission=False)
+                if origin=='capture':
+                    proc.communicate.side_effect=io_error
+                    proc.stdout.close.side_effect=PermissionError(13,'private cleanup detail')
+                    lines.append('publisher stdout close failed: PermissionError')
+                    expected['cleanup']=lines[1:]
             else:
                 lines=['verification refused; no next phase']
                 expected=dict(refusal='fixture verification',admission=False)
@@ -3006,16 +3158,18 @@ class Boundaries(unittest.TestCase):
             with patch.dict(sys.modules,{'pathlib':redirected}), patch.object(sys,'path',sys.path.copy()), \
                  patch.object(sys,'argv',argv), patch.object(Path,'open',open_file), \
                  patch.object(os,'waitid',side_effect=ChildProcessError), \
-                 patch.object(subprocess,'Popen',return_value=proc) as launch, \
+                 patch.object(subprocess,'Popen',return_value=proc,side_effect=io_error if origin=='launch' else None) as launch, \
                  patch.object(reader_evidence_binding,'verify',side_effect=ValueError('fixture verification')), \
                  redirect_stderr(stderr), self.assertRaises(SystemExit) as stopped:
                 runpy.run_path(str(program),run_name='__main__')
             self.assertEqual(stopped.exception.code,72)
+            if origin in ('launch','capture'):
+                self.assertIs(stopped.exception.__context__.__cause__,io_error)
             launch.assert_called_once()
             self.assertEqual(launch.call_args.args[0][7],'before')
             self.assertFalse(any(root.glob('*-full.json')))
             self.assertFalse(any(root.glob('*-observation.json')))
-            if origin=='timeout':
+            if origin in ('timeout','capture'):
                 proc.kill.assert_called_once_with()
                 proc.wait.assert_called_once_with(timeout=1)
                 proc.stdout.close.assert_called_once_with()
@@ -3047,6 +3201,12 @@ class Boundaries(unittest.TestCase):
             with self.subTest(storage=storage):
                 self.check_cli_refusal('reader',storage)
 
+    def test_pair_cli_preserves_launch_and_capture_io_refusals(self):
+        for origin in ('launch','capture'):
+            for storage in ('ok','denied','partial'):
+                with self.subTest(origin=origin,storage=storage):
+                    self.check_cli_refusal(origin,storage)
+
     def test_final_phase_refusals_checkpoint_before_success_files(self):
         self.check_phase_publication(('missing','hash','namespace','native','between phases','success'))
 
@@ -3054,7 +3214,13 @@ class Boundaries(unittest.TestCase):
         self.check_phase_publication(('sync before-full','sync before-observation',
                                       'sync after-full','sync after-observation','success'))
 
+    def test_phase_publication_io_refusal_respects_observation_commit(self):
+        self.check_phase_publication(('link after-observation','link after-observation and refusal',
+                                      'cleanup after-observation','success'))
+
     def check_phase_publication(self,faults):
+        import io
+        from contextlib import redirect_stdout,redirect_stderr
         for fault in faults:
             with self.isolated_pair_observer() as (out,_,approved,run):
                 with self.subTest(fault=fault):
@@ -3073,32 +3239,59 @@ class Boundaries(unittest.TestCase):
                         if fault!='missing': path.write_bytes(snap)
                         return {'snapshot':dict(path=str(path),bytes=len(snap),sha256='0'*64 if fault=='hash' else pair.sha(snap))}
                     fsync=os.fsync
-                    storage=OSError('phase storage unavailable')
+                    storage=OSError(5,'phase storage unavailable')
                     def sync(fd):
                         path=Path(os.readlink(f'/proc/self/fd/{fd}'))
                         if path.parent==root and fault=='sync '+path.stem:
                             raise storage
                         fsync(fd)
+                    real_link,real_unlink=os.link,Path.unlink
+                    def link(src,dst):
+                        if fault.startswith('link after-observation') and dst==root/'after-observation.json':
+                            raise storage
+                        if fault=='link after-observation and refusal' and dst==root/'refusal-after.json':
+                            raise PermissionError(13,'private refusal checkpoint detail')
+                        real_link(src,dst)
+                    def unlink(path,*args,**kwargs):
+                        if fault=='cleanup after-observation' and path==root/'after-observation.pending':
+                            raise storage
+                        return real_unlink(path,*args,**kwargs)
                     report=pair.jsonbytes({'record':{'entry_custody':{'pid_ns':[1,2]}}})
                     with patch.object(os,'fsync',side_effect=sync), patch.object(pair.subprocess,'Popen',side_effect=start), \
+                         patch.object(os,'link',side_effect=link), patch.object(Path,'unlink',unlink), \
                          patch.object(pair,'capture_publisher',return_value=(report,b'')), \
                          patch.object(pair,'verify',side_effect=verify), \
                          patch.object(pair.inv,'native_identity',side_effect=lambda snap:snap['fixture_state']), \
                          patch.object(pair.ns,'boundary',return_value=(1,3) if fault=='namespace' else (1,2)):
-                        if fault=='success':
-                            run(root,approved)
+                        if fault in ('success','cleanup after-observation'):
+                            stdout,stderr=io.StringIO(),io.StringIO()
+                            with redirect_stdout(stdout),redirect_stderr(stderr):
+                                run(root,approved)
+                            summary=json.loads(stdout.getvalue())
+                            self.assertIs(summary['admission'],False)
+                            self.assertEqual([phase['role'] for phase in summary['phases']],['before','after'])
+                            self.assertEqual(stderr.getvalue().splitlines(),
+                                ['committed observation staging cleanup failed: OSError'] if fault=='cleanup after-observation' else [])
                             self.assertEqual(started,['before','after'])
                             self.assertFalse(list(root.glob('refusal-*.json')))
                             self.assertTrue((root/'after-observation.json').is_file())
-                            self.assertFalse(list(root.glob('*.pending')))
-                        elif fault.startswith('sync '):
+                            self.assertEqual([p.name for p in root.glob('*.pending')],
+                                             ['after-observation.pending'] if fault=='cleanup after-observation' else [])
+                        elif fault.startswith(('sync ','link ')):
                             refused=fault.split()[1].split('-')[0]
-                            with self.assertRaises(OSError) as stopped:
+                            with self.assertRaisesRegex(RuntimeError,'phase I/O failed') as stopped:
                                 run(root,approved)
-                            self.assertIs(stopped.exception,storage)
+                            self.assertIs(stopped.exception.__cause__,storage)
                             self.assertEqual(started,['before','after'] if refused=='after' else ['before'])
+                            refusal=root/('refusal-'+refused+'.json')
+                            if fault=='link after-observation and refusal':
+                                self.assertFalse(refusal.exists())
+                                self.assertEqual(stopped.exception.__notes__,['refusal checkpoint failed: PermissionError'])
+                            else:
+                                self.assertEqual(json.loads(refusal.read_bytes()),dict(role=refused,refusal='phase I/O failed',
+                                                 exception_type='OSError',errno=5,admission=False))
                             for suffix in ('-full.json','-observation.json'):
-                                self.assertFalse((root/(refused+suffix)).exists())
+                                self.assertEqual((root/(refused+suffix)).exists(),fault.startswith('link ') and suffix=='-full.json')
                                 if refused=='after':
                                     self.assertTrue((root/('before'+suffix)).is_file())
                         else:

@@ -80,6 +80,13 @@ def _checked_probe(before, probe, *args, **kwargs):
     return probe(*args, **kwargs)
 
 
+@contextmanager
+def _scan_entries(path, before):
+    with _checked_probe(before,os.scandir,path) as entries:
+        iterator=iter(entries)
+        yield iter(lambda:_checked_probe(before,next,iterator,None),None)
+
+
 class _DiagnosticCutoff(Exception):
     """The optional terminal-group observation has used its local budget."""
 
@@ -212,7 +219,7 @@ class Measurement:
     def remember(self, pid, fd, info):
         if pid not in self.known:
             require(len(self.known) < MAX_MEMBERS*MAX_MEASUREMENTS, 'measurement identity cap')
-            pin = os.dup(fd)
+            pin = _checked_probe(self.check,os.dup,fd)
             self.stack.enter_context(self.scan_fd(pid,pin))
             self.known[pid] = pin, info
         self.parents.add(info[0])
@@ -259,6 +266,7 @@ class Measurement:
     def open_info(self, pid):
         # Verify the directory itself before interpreting failures from stat.
         require(pid != self.unclassified_pid, 'unidentified numeric name reappeared')
+        self.check()
         try:
             fd = os.open('/proc/'+str(pid), DIR)
         except FileNotFoundError as exc:
@@ -303,13 +311,13 @@ class Measurement:
                     require(parent is None or info[0]==parent, 'changed rooted parent edge')
                     self.remember(pid,fd,info)
                     tree[pid]=info
-                    with self.scan_fd(pid,os.open('task',DIR,dir_fd=fd)) as tasks:
-                        with os.scandir(tasks) as it:
+                    with self.scan_fd(pid,_checked_probe(self.check,os.open,'task',DIR,dir_fd=fd)) as tasks:
+                        with _scan_entries(tasks,self.check) as it:
                             for ent in it:
-                                self.check(); tids+=1
+                                tids+=1
                                 require(tids<=MAX_TIDS and ent.name.isdecimal(), 'thread enumeration cap/identity')
-                                with self.scan_fd(pid,os.open(ent.name,DIR,dir_fd=tasks)) as tid:
-                                    children=_read(tid,'children',65536).split()
+                                with self.scan_fd(pid,_checked_probe(self.check,os.open,ent.name,DIR,dir_fd=tasks)) as tid:
+                                    children=_read(tid,'children',65536,self.check).split()
                                 require(len(children)+len(pending)<=MAX_MEMBERS,'children enumeration cap')
                                 for raw in children:
                                     kid=int(raw)
@@ -333,9 +341,8 @@ class Measurement:
         # Enumerate names quickly, then inspect newer PIDs first. In the
         # usual non-wrapped namespace this visits short-lived processes early.
         # Numeric order is an optimization only; no PID is excluded by age.
-        with os.scandir('/proc') as it:
+        with _scan_entries('/proc',self.check) as it:
             for ent in it:
-                self.check()
                 if ent.name.isdecimal():
                     pid=int(ent.name)
                     require(pid not in seen and len(seen)<MAX_LEADERS,'leader enumeration cap/duplicate')
@@ -397,10 +404,11 @@ class Measurement:
         for pid, expected in sorted(first.items()):
             self.check(); self.obs.update(stage='member RSS',pid=pid)
             fd,_=self.known[pid]
-            try: info,pages=_stat(fd,pid,rss=True)
+            try: info,pages=_stat(fd,pid,before=self.check,rss=True)
             except GONE as exc:
                 self.note_read_failure(pid,exc)
                 self.changed(pid,self.departure(pid),'leaf departed before RSS')
+            self.check()
             if not info[2] and pages==0:
                 require(self.a.cfg.get('readonly_collector_group_recheck') is True
                         and getattr(self.a,'closing_body_pid',None)==pid==self.child
@@ -577,22 +585,21 @@ class Measurement:
                     require(info[0] == self.a.owner, 'child no longer owned by publisher')
                 self.remember(pid, fd, info)
                 tree[pid] = info
-                inode = os.fstat(fd)
+                inode = _checked_probe(self.check,os.fstat,fd)
                 actor = dict(pid=pid, ppid=info[0], start_ticks=info[1],
                              proc_dev=inode.st_dev, proc_ino=inode.st_ino, tids=[])
                 endpoint['members'].append(actor)
                 self.obs['stage'] = 'closed launch task edges'
-                tasks = stack.enter_context(self.scan_fd(pid,os.open('task', DIR, dir_fd=fd)))
-                with os.scandir(tasks) as entries:
+                tasks = stack.enter_context(self.scan_fd(pid,_checked_probe(self.check,os.open,'task',DIR,dir_fd=fd)))
+                with _scan_entries(tasks,self.check) as entries:
                     for ent in entries:
-                        self.check()
                         require(ent.name.isdecimal(), 'invalid closed launch TID')
                         actor['tids'].append(int(ent.name))
                         require(actor['tids'] == [pid], 'extra or incorrect closed launch TID')
                 require(actor['tids'] == [pid], 'closed launch leader TID missing')
-                task = stack.enter_context(self.scan_fd(pid,os.open(str(pid), DIR, dir_fd=tasks)))
-                require(_stat(task, pid)[0] == info, 'closed launch task identity changed')
-                raw = _read(task, 'children', 65536).split()
+                task = stack.enter_context(self.scan_fd(pid,_checked_probe(self.check,os.open,str(pid),DIR,dir_fd=tasks)))
+                require(_stat(task,pid,before=self.check)[0] == info, 'closed launch task identity changed')
+                raw = _read(task,'children',65536,self.check).split()
                 require(len(raw) <= MAX_MEMBERS, 'closed launch children cap')
                 actor['children'] = [int(kid) for kid in raw]
                 require(actor['children'] == expected_children, 'unexpected closed launch child edge')
@@ -640,7 +647,8 @@ class Measurement:
             obs.setdefault('prior_departures',[]).append(self.departure(pid))
         # New at the second endpoint is provably born later only if the Linux
         # start tick is strictly beyond the enclosing CLOCK_BOOTTIME tick.
-        boot_tick=time.clock_gettime_ns(time.CLOCK_BOOTTIME)*os.sysconf('SC_CLK_TCK')//1_000_000_000
+        boot_ns=_checked_probe(self.check,time.clock_gettime_ns,time.CLOCK_BOOTTIME)
+        boot_tick=boot_ns*_checked_probe(self.check,os.sysconf,'SC_CLK_TCK')//1_000_000_000
         self.read_rows(first)
         if self.a.progress is not None:
             headroom=self.a.receipt['headroom_attempt']
@@ -779,20 +787,20 @@ class Accounting:
         self.receipt['failure']=self.first_failure
         return SupervisionError(self.first_failure, self.receipt)
 
-    def solo(self):
+    def solo(self,before):
         # Only this single thread can create/reap a direct child here. Check
         # both sides of the RSS read; an existing child (even zombie) vetoes.
         pid=self.owner
         with ExitStack() as stack:
-            fd=stack.enter_context(_scan_fd(self,pid,os.open('/proc/'+str(pid),DIR)))
-            tasks=stack.enter_context(_scan_fd(self,pid,os.open('task',DIR,dir_fd=fd)))
-            task=stack.enter_context(_scan_fd(self,pid,os.open(str(pid),DIR,dir_fd=tasks)))
+            fd=stack.enter_context(_scan_fd(self,pid,_checked_probe(before,os.open,'/proc/'+str(pid),DIR)))
+            tasks=stack.enter_context(_scan_fd(self,pid,_checked_probe(before,os.open,'task',DIR,dir_fd=fd)))
+            task=stack.enter_context(_scan_fd(self,pid,_checked_probe(before,os.open,str(pid),DIR,dir_fd=tasks)))
             def empty():
-                require(os.listdir(tasks)==[str(pid)] and not _read(task,'children',65536).strip(),
+                require(_checked_probe(before,os.listdir,tasks)==[str(pid)] and not _read(task,'children',65536,before).strip(),
                         'root-only membership or single-thread assumption failed')
             obs=dict(stage='solo',pid=pid,members=[],partial_rss_bytes=0,complete=False)
             self.active_scan['attempts'].append(obs)
-            empty(); identity,pages=_stat(fd,pid,rss=True)
+            empty(); identity,pages=_stat(fd,pid,before=before,rss=True)
             require(not identity[2] and pages>0,'unverified RSS for live controller')
             row=_record(pid,identity,pages)
             obs.update(members=[row],partial_rss_bytes=row['rss_bytes'])
@@ -926,7 +934,9 @@ class Accounting:
             require(now-start <= self.cfg['max_scan_ns'], 'scan duration exceeded')
             return now
         if child is None:
-            rows=self.solo(); self.check_previous({self.owner:(None,None)})
+            rows=self.solo(bounded)
+            self.check_previous({self.owner:(None,None)},before=bounded)
+            bounded()
             self.close_previous()
         else:
             try:
@@ -1107,11 +1117,8 @@ def _terminal_task_names(account,pid,fd,check,*,retirement=False):
     check()
     with _scan_fd(account,pid,os.open('task',DIR,dir_fd=fd),retirement=retirement) as tasks:
         names=[]
-        with _checked_probe(check,os.scandir,tasks) as entries:
-            iterator=iter(entries)
-            while True:
-                entry=_checked_probe(check,next,iterator,None)
-                if entry is None: break
+        with _scan_entries(tasks,check) as entries:
+            for entry in entries:
                 name=entry.name
                 require(len(names)<MAX_TIDS and 0<len(name)<=16 and name.isascii()
                         and name.isdecimal(),'terminal thread enumeration cap/identity')
@@ -1876,11 +1883,11 @@ def _monitor(a,child,sock,wake):
         wait_ns=min(MAX_PARENT_POLL_NS,max(0,until-clock()))
         ready=select.select(channels,[],[],wait_ns/1e9)[0]
         now=a.check()
-        if done and now>=due and child.handle not in ready:
-            # The timed select may have expired immediately before exit.
-            # Only after the authenticated closing handoff, refresh the same
-            # channels once without waiting. A live pidfd still needs the
-            # due census, and cancellation still precedes terminal wait.
+        if (now>=due and child.handle not in ready and
+                (done or (child.launch_state=='awaiting start receipt' and sock not in ready))):
+            # The timed poll can miss a just-queued start receipt or terminal
+            # exit. Refresh once before the due census, retaining cancellation
+            # precedence and authenticating any start receipt below.
             ready=set(ready).union(select.select(channels,[],[],0)[0])
             now=a.check()
         if wake in ready:
