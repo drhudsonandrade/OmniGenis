@@ -477,13 +477,17 @@ def _fixture_watch(action, budget, w, cancel_r, actor_mask, stop_fd, ready_fd=No
     end=None
     try:
         started=True
+        observed_at=time.monotonic()
         if ready_fd is not None:
-            events=_fixture_poll([*cancellation_fds,ready_fd],4)
+            startup_end=observed_at+4
+            events=_fixture_poll([*cancellation_fds,ready_fd],max(0,startup_end-time.monotonic()))
             started=not any(fd in events for fd in cancellation_fds)
-            if started and not events.get(ready_fd,0) & select.POLLIN:
-                raise AssertionError('fixture descendant not ready within startup budget')
+            if started:
+                observed_at=time.monotonic()
+                if observed_at>=startup_end or not events.get(ready_fd,0) & select.POLLIN:
+                    raise AssertionError('fixture descendant not ready within startup budget')
         try:
-            status=(_fixture_wait(actor,time.monotonic()+budget,
+            status=(_fixture_wait(actor,observed_at+budget,
                                   cancelled=lambda:bool(_fixture_poll(cancellation_fds,0))) if started else None)
         except _FixtureLateExit as late:
             status=late.status
@@ -725,6 +729,43 @@ def _retire_fixture_probe(run,request_stop,child_pin,error):
 
 
 class FixtureWatchdogContractTests(unittest.TestCase):
+    def test_watchdog_readiness_requires_timely_observation(self):
+        actor, cancel_fd, ready_fd = 51001, 4, 5
+        for observed, cancelled in ((103, False), (104, False), (105, False), (105, True)):
+            with self.subTest(observed=observed, cancelled=cancelled):
+                now = 100
+                def poll(fds, timeout):
+                    nonlocal now
+                    self.assertEqual((fds, timeout), ([cancel_fd, ready_fd], 4))
+                    now = observed
+                    events = {ready_fd: select.POLLIN}
+                    if cancelled:
+                        events[cancel_fd] = select.POLLHUP
+                    return events
+
+                refused = observed >= 104 and not cancelled
+                with patch.object(os, "fork", return_value=actor), patch.object(time, "monotonic", side_effect=lambda: now), \
+                     patch(__name__+"._fixture_adopt_orphans"), patch(__name__+"._fixture_poll", side_effect=poll), \
+                     patch(__name__+"._fixture_wait", return_value=0) as wait, patch(__name__+"._fixture_kill_exact") as kill, \
+                     patch(__name__+"._fixture_retire_adopted", return_value=0) as retire, \
+                     patch.object(os, "write") as report, patch.object(os, "_exit", side_effect=SystemExit(0)), \
+                     self.assertRaises(AssertionError if refused else SystemExit) as caught:
+                    _fixture_watch(self.fail, 1, 3, cancel_fd, set(), None, ready_fd)
+                retire.assert_called_once_with(observed + 3)
+                if refused:
+                    self.assertIn("not ready within startup budget", str(caught.exception))
+                    wait.assert_not_called()
+                    kill.assert_not_called()
+                    report.assert_not_called()
+                elif cancelled:
+                    kill.assert_called_once_with(actor)
+                    wait.assert_called_once_with(actor, observed + 3)
+                    report.assert_called_once_with(3, b"timeout:0")
+                else:
+                    kill.assert_not_called()
+                    self.assertEqual(wait.call_args.args, (actor, observed + 1))
+                    report.assert_called_once_with(3, b"pass:0")
+
     def test_watchdog_wait_respects_cutoff_before_poll_and_after_consumption(self):
         actor=51001
         for case,expected in (('on time',b'pass:0'),('sleep reaches cutoff',b'timeout:0'),
@@ -1692,7 +1733,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                             raise second
                     return now
 
-                def reap(end):
+                def reap(end, *, time_left=None):
                     self.assertEqual(end, cutoff)
                     self.assertLess(now, cutoff)
                     if pause.called:
@@ -1906,6 +1947,206 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 self.assertEqual((len(waits), len(scans)), (expected_waits, expected_scans))
                 self.assertEqual(len(pauses), int(gate == "after_normal_sleep"))
                 self.assertFalse(failure["group_exit_verified"])
+
+    def test_returned_trace_stops_check_cutoff_before_each_operation(self):
+        leader, child, end = 42001, 42002, 105
+        usage = object()
+        for boundary in ("timely", "group_wait", "tid_wait", "ptrace", "child_signal", "simple_stop", "terminal"):
+            with self.subTest(boundary=boundary):
+                now, consumed = 100, False
+                operations = []
+                trace = self.api._RuntimeTrace.__new__(self.api._RuntimeTrace)
+                trace.ctypes, trace.leader, trace.leader_exit, trace.leader_usage = ctypes, leader, None, None
+                trace.tids, trace.owned_tids, trace.new_tids, trace.created_tracees = {leader}, {leader}, set(), 1
+
+                def wait(target, flags):
+                    nonlocal now, consumed
+                    self.assertEqual(flags, os.WNOHANG | trace._WALL)
+                    if not consumed:
+                        if boundary == "tid_wait" and target == -leader:
+                            return 0, 0, None
+                        self.assertEqual(target, leader if boundary == "tid_wait" else -leader)
+                        consumed = True
+                        if boundary in ("group_wait", "tid_wait", "simple_stop", "terminal"):
+                            now = end
+                        stop = (signal.SIGTRAP << 8) | 0x7f
+                        if boundary == "terminal":
+                            return leader, signal.SIGKILL, usage
+                        return leader, stop if boundary == "simple_stop" else (3 << 16) | stop, None
+                    if target > 0:
+                        return target, signal.SIGKILL, usage
+                    raise ChildProcessError()
+
+                def ptrace(request, tid, address, data):
+                    nonlocal now
+                    self.assertEqual((request, tid), (0x4201, leader))
+                    operations.append("ptrace")
+                    ctypes.cast(data, ctypes.POINTER(ctypes.c_ulong)).contents.value = child
+                    if boundary == "ptrace":
+                        now = end + 1
+
+                def stop(tid, sig):
+                    nonlocal now
+                    self.assertEqual(sig, signal.SIGKILL)
+                    if consumed:
+                        operations.append(tid)
+                        if boundary == "child_signal" and tid == child:
+                            now = end
+
+                with patch.object(self.api.time, "monotonic", side_effect=lambda: now), \
+                     patch.object(self.api.os, "wait4", side_effect=wait), patch.object(self.api.os, "kill", side_effect=stop), \
+                     patch.object(trace, "_ptrace", side_effect=ptrace):
+                    if boundary == "timely":
+                        trace.kill_and_reap(end)
+                    else:
+                        with self.assertRaises(self.api._Failure):
+                            trace.kill_and_reap(end)
+                expected = {"timely": ["ptrace", child, leader], "ptrace": ["ptrace"], "child_signal": ["ptrace", child]}
+                self.assertTrue(consumed)
+                self.assertEqual(operations, expected.get(boundary, []))
+                self.assertEqual(trace.retirement_verified, boundary == "timely")
+                self.assertEqual(child in trace.owned_tids, boundary in expected)
+                if boundary in ("terminal", "timely"):
+                    self.assertEqual(trace.leader_exit, -signal.SIGKILL)
+                    self.assertIs(trace.leader_usage, usage)
+                else:
+                    self.assertIn(leader, trace.tids)
+
+    def test_interrupted_clock_resumes_consumed_trace_stop(self):
+        leader, child, end = 42001, 42002, 105
+        for gate, retry in (("ptrace", "timely"), ("child", "timely"), ("leader", "timely"),
+                            ("child", "expired"), ("leader", "unavailable")):
+            with self.subTest(gate=gate, retry=retry):
+                trace = self.api._RuntimeTrace.__new__(self.api._RuntimeTrace)
+                trace.ctypes, trace.leader, trace.leader_exit = ctypes, leader, None
+                trace.tids, trace.owned_tids, trace.new_tids, trace.created_tracees = {leader}, {leader}, set(), 1
+                phase, now = "entry", 100
+                first, second = KeyboardInterrupt("stop clock"), SystemExit("retry clock")
+                faults, operations = [], []
+
+                def clock():
+                    nonlocal now
+                    if phase == gate and (not faults or retry == "unavailable"):
+                        error = first if not faults else second
+                        faults.append(error)
+                        self.assertLessEqual(len(faults), 2)
+                        if retry == "expired":
+                            now = end
+                        raise error
+                    return now
+
+                def wait(target, flags):
+                    nonlocal phase
+                    if phase == "entry":
+                        self.assertEqual(target, -leader)
+                        phase = "ptrace"
+                        return leader, (3 << 16) | (signal.SIGTRAP << 8) | 0x7f, None
+                    self.assertEqual(phase, "sent", "another wait abandoned the consumed stop")
+                    if target > 0:
+                        return target, signal.SIGKILL, None
+                    raise ChildProcessError()
+
+                def ptrace(request, tid, address, data):
+                    nonlocal phase
+                    operations.append("ptrace")
+                    ctypes.cast(data, ctypes.POINTER(ctypes.c_ulong)).contents.value = child
+                    phase = "child"
+
+                def stop(tid, sig):
+                    nonlocal phase
+                    if phase != "entry":
+                        operations.append(tid)
+                        phase = "leader" if tid == child else "sent"
+
+                with patch.object(self.api.time, "monotonic", side_effect=clock), \
+                     patch.object(self.api.os, "wait4", side_effect=wait), patch.object(self.api.os, "kill", side_effect=stop), \
+                     patch.object(trace, "_ptrace", side_effect=ptrace), self.assertRaises(KeyboardInterrupt) as caught:
+                    trace.kill_and_reap(end)
+                self.assertIs(caught.exception, first)
+                self.assertEqual(faults, [first, second] if retry == "unavailable" else [first])
+                expected = {"timely": ["ptrace", child, leader], "expired": ["ptrace"], "unavailable": ["ptrace", child]}
+                self.assertEqual(operations, expected[retry])
+                self.assertEqual(trace.retirement_verified, retry == "timely")
+
+    def test_interrupted_tracee_signal_retries_before_first_retirement_wait(self):
+        class Guard:
+            executable_fd, loader_fd = 71, 72
+
+        leader, worker, end = 42001, 42002, 105
+        usage = SimpleNamespace(ru_maxrss=0, ru_utime=0, ru_stime=0)
+        for outcome in ("delivered", "expired", "twice_interrupted"):
+            with self.subTest(outcome=outcome):
+                work = self.work / outcome
+                work.mkdir()
+                trace = self.api._RuntimeTrace.__new__(self.api._RuntimeTrace)
+                trace.tids, trace.owned_tids = set(), set()
+                trace.leader_exit, trace.leader_usage = None, None
+                now, consumed = 100, False
+                group_error, tid_error = KeyboardInterrupt("group stop"), SystemExit("TID stop")
+                signals, waits = [], []
+                delivered = set()
+
+                def wait(target, flags):
+                    nonlocal consumed
+                    self.assertEqual(flags, os.WNOHANG | trace._WALL)
+                    if not consumed:
+                        self.assertEqual(target, leader)
+                        consumed = True
+                        return leader, (signal.SIGTRAP << 8) | 0x7f, None
+                    waits.append(target)
+                    if target == -leader and leader in delivered and trace.leader_exit is None:
+                        return leader, signal.SIGKILL, usage
+                    if target == worker and worker in delivered:
+                        return worker, signal.SIGKILL, usage
+                    if not trace.tids:
+                        raise ChildProcessError()
+                    return 0, 0, None
+
+                def refuse(tid, status, child_usage):
+                    trace.tids.add(worker)
+                    trace.owned_tids.add(worker)
+                    raise self.api._Failure("executor_identity_mismatch")
+
+                def stop(tid, sig):
+                    nonlocal now
+                    self.assertTrue(consumed)
+                    self.assertEqual(sig, signal.SIGKILL)
+                    self.assertFalse(waits)
+                    signals.append(tid)
+                    if tid == leader and (signals.count(leader) == 1 or outcome == "twice_interrupted"):
+                        if outcome == "expired":
+                            now = end
+                        raise tid_error
+                    delivered.add(tid)
+
+                def pause(delay):
+                    nonlocal now
+                    self.assertNotIn(leader, delivered)
+                    now = end
+
+                stream = SimpleNamespace(fileno=lambda: 7, close=lambda: None)
+                proc = SimpleNamespace(pid=leader, stdout=stream, stderr=stream)
+                with patch.object(self.api, "_RuntimeGuard", Guard), patch.object(self.api, "_RuntimeTrace", return_value=trace), \
+                     patch.object(trace, "_status", side_effect=refuse), patch.object(trace, "receipt", return_value={}), \
+                     patch.object(trace, "close"), patch.object(self.api.fcntl, "fcntl", return_value=255), \
+                     patch.object(self.api.subprocess, "Popen", return_value=proc), patch.object(self.api.os, "set_blocking"), \
+                     patch.object(self.api.selectors, "DefaultSelector"), patch.object(self.api.os, "wait4", side_effect=wait), \
+                     patch.object(self.api, "_signal_group", side_effect=group_error) as group, \
+                     patch.object(self.api.os, "kill", side_effect=stop), \
+                     patch.object(self.api, "time", SimpleNamespace(monotonic=lambda: now, sleep=pause)), \
+                     self.assertRaises(KeyboardInterrupt) as caught:
+                    self.api._run_native(["/proc/self/fd/71"], cwd=work, deadline=end, limits=self.small_limits(),
+                        stdout_path=work/"out", stderr_path=work/"err", runtime_guard=Guard())
+                self.assertIs(caught.exception, group_error)
+                group.assert_called_once_with(leader, signal.SIGKILL)
+                self.assertEqual(signals.count(leader), 1 if outcome == "expired" else 2)
+                self.assertLessEqual(signals.count(worker), 1)
+                if outcome != "expired":
+                    self.assertEqual(signals.count(worker), 1)
+                self.assertEqual(bool(waits), outcome != "expired")
+                receipt = json.loads((work/"out.receipt.json").read_bytes())
+                self.assertEqual(receipt["exit_code"], -signal.SIGKILL if outcome == "delivered" else None)
+                self.assertEqual(receipt["cleanup_failure"]["reaping_verified"], outcome == "delivered")
 
     def test_traced_signal_and_first_wait_require_remaining_time(self):
         class Guard:

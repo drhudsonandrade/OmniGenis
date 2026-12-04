@@ -301,6 +301,98 @@ class Boundaries(unittest.TestCase):
                                      (['secondary: '+repr(close_error)] if close_fails else []))
                 self.assertEqual(closed,[62,61])
 
+    def test_adoptee_proof_refusal_only_drains_independently_proven_peers(self):
+        for case in ('initial proof','renewed proof','peer becomes terminal','local then cutoff',
+                     'root census','kernel census','shared clock','proof cutoff','system resource'):
+            with self.subTest(case=case), supervisor.ExitStack() as stack:
+                a=supervisor.Accounting(10,1000,8192,dict(interval_ns=20,grace_ns=10,reap_ns=40,lib=None))
+                child=supervisor.Custody(a)
+                child.pid=a.owner+1
+                child.waited=child.set_here=True
+                a.receipt['body_wait4']={'returned_ns':20}
+                first,second=a.owner+2,a.owner+3
+                handles={first:62,second:64}
+                acquired,proofs,closed,waited,signaled=[],[],[],[],[]
+                now,clock_refuses=20,False
+                ready=case!='peer becomes terminal'
+                local=OSError(supervisor.errno.EIO,'candidate proc read failed')
+                global_error=OSError(supervisor.errno.EIO,'publisher observation failed')
+                resource_error=OSError(supervisor.errno.EMFILE,'no descriptor headroom')
+                def clock():
+                    nonlocal clock_refuses
+                    if clock_refuses:
+                        clock_refuses=False
+                        raise global_error
+                    return now
+                def census(*args,**kwargs):
+                    if case=='root census': raise global_error
+                    return [pid for pid in (first,second) if pid not in waited]
+                def make_pin(pid,proc,handle,before):
+                    self.assertEqual((proc,handle),(handles[pid]-1,handles[pid]))
+                    acquired.append(pid)
+                    def prove(account,before):
+                        nonlocal now,clock_refuses
+                        proofs.append(pid)
+                        if pid==first:
+                            if case=='system resource': raise resource_error
+                            if case=='proof cutoff': now=60
+                            if case=='shared clock': clock_refuses=True
+                            before()
+                            if case=='local then cutoff': now=60
+                            if case!='renewed proof' or proofs.count(pid)==2: raise local
+                            return dict(pid=pid,terminal=False)
+                        before()
+                        return dict(pid=pid,terminal=ready)
+                    return types.SimpleNamespace(birth=11,proc_id=(1,proc),handle=handle,retirement_proof=prove)
+                def mark_terminal(readers,*unused):
+                    nonlocal ready
+                    self.assertEqual(readers,[handles[second]])
+                    ready=True
+                    return readers,[],[]
+                def reap(pid,flags):
+                    self.assertEqual(flags,os.WNOHANG|supervisor.WALL)
+                    waited.append(pid)
+                    return pid,0,types.SimpleNamespace(ru_maxrss=1,ru_utime=0,ru_stime=0)
+                stack.enter_context(patch.multiple(supervisor,clock=clock,_root_view=census,DirectPin=make_pin,
+                    _empty_wait=lambda:case=='kernel census'))
+                stack.enter_context(patch.multiple(os,open=lambda path,flags:handles[int(path.split('/')[-1])]-1,
+                    pidfd_open=lambda pid,flags:handles[pid],close=closed.append,wait4=reap))
+                stack.enter_context(patch.object(signal,'pidfd_send_signal',side_effect=lambda fd,sig:signaled.append(fd)))
+                stack.enter_context(patch.object(supervisor.select,'select',side_effect=mark_terminal))
+                restore=stack.enter_context(patch.object(supervisor,'_prctl'))
+                receipt=a.latch(ValueError('original refusal')).receipt
+                now=30  # The grace period is over, while proof and targeted wait are still allowed.
+                with self.assertRaises((OSError,ValueError)) as caught:
+                    child.retire(None,None)
+                ret=receipt['retirement']
+                self.assertEqual(receipt['failure'],'ValueError: original refusal')
+                self.assertEqual((ret['status'],ret['quarantine'],receipt['quarantine']),
+                                 ('RETIREMENT_UNCONFIRMED',True,True))
+                self.assertTrue(child.set_here)
+                restore.assert_not_called()
+                local_cases=('initial proof','renewed proof','peer becomes terminal','local then cutoff')
+                if case in local_cases:
+                    self.assertIs(caught.exception,local)
+                    self.assertEqual(ret['unproven_candidates'],[dict(pid=first,error=repr(local),errno=local.errno)])
+                elif case in ('root census','shared clock','system resource'):
+                    self.assertIs(caught.exception,resource_error if case=='system resource' else global_error)
+                else:
+                    reason='ECHILD conflicts' if case=='kernel census' else 'shared retirement cutoff exhausted'
+                    self.assertIn(reason,str(caught.exception))
+                if case not in local_cases:
+                    self.assertNotIn('unproven_candidates',ret)
+                drained=case in ('initial proof','renewed proof','peer becomes terminal')
+                self.assertEqual(waited,[second] if drained else [])
+                self.assertEqual([row['wait4']['pid'] for row in ret['adoptees'] if 'wait4' in row],waited)
+                self.assertEqual(signaled,[handles[second]] if case=='peer becomes terminal' else [])
+                expected=[] if case in ('root census','kernel census') else [first]
+                if drained: expected.append(second)
+                self.assertEqual(acquired,expected)
+                self.assertEqual(closed,[fd for pid in expected for fd in (handles[pid],handles[pid]-1)])
+                self.assertEqual(proofs.count(first),2 if case=='renewed proof' else int(first in expected))
+                expected_cleanup=['secondary: '+repr(ValueError('shared retirement cutoff exhausted'))]
+                self.assertEqual(receipt['cleanup'],expected_cleanup if case=='local then cutoff' else [])
+
     def test_adoptee_close_failure_keeps_other_original_pins_in_bounded_drain(self):
         for outcome in ('clean','first close','both closes','later proof','cutoff',
                         'wake open','peer late','prior refusal'):
@@ -1186,6 +1278,67 @@ class Boundaries(unittest.TestCase):
                         self.assertEqual(account.receipt['entry_custody']['pid_ns'],namespaces['pid'])
                         self.assertEqual(account.receipt['cleanup'],[])
                     namespace_check.assert_called_once_with(namespaces['pid'])
+
+    def test_open_info_checks_each_identity_probe_and_releases_late_directory(self):
+        pid,pinned,fresh,stat_fd=37,51,52,53
+        info=(1,32,False)
+        fields=['0']*22
+        fields[0],fields[1],fields[19]='S','1','32'
+        raw=(f'{pid} (reader) '+' '.join(fields)).encode()
+        for known in (False,True):
+            stages=['directory']+(['old inode','fresh inode'] if known else [])+['stat open','data','EOF']
+            for crossing in [None,*stages]:
+                with self.subTest(known=known,crossing=crossing), supervisor.ExitStack() as stack:
+                    now=10
+                    calls,closed=[],[]
+                    refusal=ValueError('identity scan cutoff')
+                    account=supervisor.Accounting(10,1000,8192,dict(interval_ns=100))
+                    if known: account.previous[pid]=pinned,info
+                    account.active_scan={'attempts':[]}
+                    def check():
+                        if now>20: raise refusal
+                    def record(stage):
+                        nonlocal now
+                        calls.append(stage)
+                        if stage==crossing: now=21
+                    def open_fd(path,flags,*,dir_fd=None):
+                        if dir_fd is None:
+                            self.assertEqual(path,f'/proc/{pid}')
+                            record('directory')
+                            return fresh
+                        self.assertEqual((dir_fd,path),(fresh,'stat'))
+                        record('stat open')
+                        return stat_fd
+                    def inode(fd):
+                        record({pinned:'old inode',fresh:'fresh inode'}[fd])
+                        return types.SimpleNamespace(st_dev=3,st_ino=101)
+                    def read(fd,size):
+                        self.assertEqual(fd,stat_fd)
+                        record('EOF' if size==1 else 'data')
+                        return b'' if size==1 else raw
+                    def close(fd):
+                        closed.append(fd)
+                        if fd==fresh and crossing=='directory':
+                            raise OSError(5,'fresh directory close')
+                    scan=supervisor.Measurement(account,1,check,stack)
+                    stack.enter_context(patch.object(os,'open',side_effect=open_fd))
+                    stack.enter_context(patch.object(os,'fstat',side_effect=inode))
+                    stack.enter_context(patch.object(os,'read',side_effect=read))
+                    stack.enter_context(patch.object(os,'close',side_effect=close))
+                    stack.enter_context(patch.object(supervisor,'clock',side_effect=lambda:now))
+                    if crossing is None:
+                        self.assertEqual(scan.open_info(pid),(fresh,info))
+                        self.assertEqual((calls,closed),(stages,[stat_fd]))
+                        continue
+                    with self.assertRaises(ValueError) as caught:
+                        scan.open_info(pid)
+                    self.assertIs(caught.exception,refusal)
+                    self.assertEqual(calls,stages[:stages.index(crossing)+1])
+                    self.assertEqual(closed,([stat_fd] if 'stat open' in calls else [])+[fresh])
+                    receipt=account.latch(refusal).receipt
+                    self.assertEqual(receipt['failure_ns'],21)
+                    self.assertEqual(receipt['incomplete_scan'].get('pin_cleanup_errors',[]),
+                                     [dict(pid=pid,error='OSError',errno=5)] if crossing=='directory' else [])
 
     def test_fresh_proc_close_failure_preserves_identity_refusal(self):
         pid, pinned, fresh = 37, 51, 52
@@ -2527,6 +2680,55 @@ class Boundaries(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'run identity'):
                 verifier.verify(Path(d), {'run_id':'b'*64, 'worker_unit':unit}, run_id='a'*64, worker_unit=unit)
 
+    def test_replacement_pin_cutoff_keeps_previous_identity_evidence(self):
+        identities={1:(0,1,False),2:(1,2,False),3:(1,3,False)}
+        for crossing in ('measurement','first dup','last dup','at limit'):
+            with self.subTest(crossing=crossing), supervisor.ExitStack() as stack:
+                now=10
+                account=supervisor.Accounting(10,1000,1<<20,dict(interval_ns=100,max_scan_ns=20,
+                    max_gap_ns=300,cancelled=lambda:None))
+                previous={pid:(10+pid,info) for pid,info in identities.items()}
+                account.previous=previous.copy()
+                account.receipt['fork_begin_ns']=5
+                acquired,closed=[],[]
+                def measurement(scan,obs,closing):
+                    nonlocal now
+                    obs['members']=[supervisor._record(pid,info,1) for pid,info in identities.items()]
+                    if crossing=='measurement': now=31
+                    return identities
+                def duplicate(fd):
+                    nonlocal now
+                    acquired.append(fd)
+                    if (fd==11 and crossing=='first dup') or (fd==13 and crossing=='last dup'):
+                        now=31
+                    elif fd==13 and crossing=='at limit':
+                        now=30
+                    return fd+100
+                def close(fd):
+                    closed.append(fd)
+                    if fd==111 and crossing=='last dup':
+                        raise OSError(5,'replacement close')
+                stack.enter_context(patch.object(supervisor,'clock',side_effect=lambda:now))
+                stack.enter_context(patch.object(supervisor.Measurement,'run',measurement))
+                stack.enter_context(patch.object(os,'dup',side_effect=duplicate))
+                stack.enter_context(patch.object(os,'close',side_effect=close))
+                if crossing=='at limit':
+                    sample=account.sample('periodic',2)
+                    self.assertEqual((sample['complete'],sample['end_ns']),(True,30))
+                    self.assertEqual((acquired,closed),([11,12,13],[11,12,13]))
+                    self.assertEqual(account.previous,{pid:(110+pid,info) for pid,info in identities.items()})
+                    continue
+                with self.assertRaisesRegex(ValueError,'scan duration exceeded') as caught:
+                    account.sample('periodic',2)
+                receipt=account.latch(caught.exception).receipt
+                expected={'measurement':[],'first dup':[11],'last dup':[11,12,13]}[crossing]
+                self.assertEqual(acquired,expected)
+                self.assertEqual(closed,[fd+100 for fd in expected])
+                self.assertEqual(account.previous,previous)
+                self.assertEqual((receipt['failure_ns'],receipt['samples']),(31,[]))
+                self.assertEqual(receipt['incomplete_scan'].get('pin_cleanup_errors',[]),
+                                 [dict(pid=1,error='OSError',errno=5)] if crossing=='last dup' else [])
+
     def test_replacement_pin_rollback_records_secondary_close_errors(self):
         for fail_close in (False,True):
             with self.subTest(fail_close=fail_close):
@@ -3334,6 +3536,20 @@ class LedgerProof(unittest.TestCase):
                 broker['broker_phases'].append(dict(role=role,requests=[row.copy(),row.copy()]))
             def check(x):return verifier.verify(root,x,run_id=run,worker_unit=unit)
             yield root,broker,store,check,raw_b
+
+    def test_public_verifier_rejects_different_valid_namespaces_across_phases(self):
+        with self.paired_ledger() as (root,broker,store,check,_):
+            self.assertEqual(check(broker)[0],[2,2])
+            full=root/'after-full.json'
+            observation=root/'after-observation.json'
+            after=json.loads(full.read_bytes())
+            observed=json.loads(observation.read_bytes())
+            device,inode=after['record']['entry_custody']['pid_ns']
+            after['record']['entry_custody']['pid_ns']=[device,inode+1]
+            observed['sha256']=store(full,after)['sha256']
+            store(observation,observed)
+            with self.assertRaisesRegex(ValueError,'^PID namespace differs between phases$'):
+                check(broker)
 
     def test_verifier_reads_and_compares_pid_namespace_metadata(self):
         # Observe lookups on the ordinary positive fixture, preserving all decoded values.

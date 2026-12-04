@@ -267,12 +267,14 @@ class Measurement:
             raise
         try:
             if pid in self.known:
-                old=os.fstat(self.known[pid][0]); fresh=os.fstat(fd)
+                old=_checked_probe(self.check,os.fstat,self.known[pid][0])
+                fresh=_checked_probe(self.check,os.fstat,fd)
                 if not os.path.samestat(old,fresh):
                     self.obs['identity_conflict']=dict(pid=pid,previous_inode=(old.st_dev,old.st_ino),
                                                        observed_inode=(fresh.st_dev,fresh.st_ino))
                     raise ValueError('detected numeric PID reuse: '+str(pid))
-            info, _ = _stat(fd, pid)
+            info, _ = _stat(fd, pid, before=self.check)
+            self.check()
             self.identity(pid,info)
             return fd, info
         except BaseException as exc:
@@ -855,7 +857,10 @@ class Accounting:
                             'helper replacement could not reprove original pair')
                 current={}
                 try:
-                    for pid,info in first.items(): current[pid]=os.dup(scan.known[pid][0]),info
+                    for pid,info in first.items():
+                        time_check()
+                        current[pid]=os.dup(scan.known[pid][0]),info
+                    time_check()
                     self.close_previous()
                 except BaseException as original:
                     if not hasattr(original,'refused_ns'): original.refused_ns=clock()
@@ -1647,12 +1652,42 @@ class Custody:
 
     def drain_adoptees(self,ret,time_left,in_bound):
         a=self.a; active={}; identities=set()
-        first_close_error=None
+        refused=set()
+        attempted=0
+        first_error=None
+        guard_error=None
+        def remember(error):
+            nonlocal first_error
+            if first_error is None:
+                first_error=error
+            elif error is not first_error:
+                a.receipt['cleanup'].append('secondary: '+repr(error)[:512])
+                _record_proc_read_cleanup(a.receipt,error)
+        def proof_time_left():
+            nonlocal guard_error
+            try: time_left()
+            except (OSError,ValueError) as error:
+                guard_error=error
+                raise
+        @contextmanager
+        def candidate_proof(pid,fds):
+            try:
+                yield
+            except (ValueError,OSError) as error:
+                if error is guard_error or (isinstance(error,OSError) and error.errno not in
+                        (errno.EIO,errno.EACCES,errno.EPERM,errno.ENOENT,errno.ESRCH,errno.ECHILD,errno.ESTALE)):
+                    raise
+                remember(error)
+                refused.add(pid)
+                active.pop(pid,None)
+                ret.setdefault('unproven_candidates',[]).append(dict(pid=pid,error=repr(error)[:512],
+                                                                     errno=getattr(error,'errno',None)))
+                # Unwind with the refusal active so each pin close remains secondary.
+                fds.__exit__(type(error),error,error.__traceback__)
         def finish_drain(exc_type,later_error,traceback):
-            if first_close_error is None or not isinstance(later_error,Exception): return
-            a.receipt['cleanup'].append('secondary: '+repr(later_error)[:512])
-            _record_proc_read_cleanup(a.receipt, later_error)
-            raise first_close_error
+            if first_error is None or later_error is first_error or not isinstance(later_error,Exception): return
+            remember(later_error)
+            raise first_error
         with ExitStack() as all_pins:
             all_pins.push(finish_drain)
             for turn in range(512):
@@ -1660,26 +1695,39 @@ class Custody:
                 ret['outstanding_candidates']=candidates
                 if _empty_wait():
                     require(not candidates and not active,'ECHILD conflicts with outstanding direct debt')
-                    in_bound(); return first_close_error
+                    in_bound()
+                    if refused: raise first_error
+                    return first_error
                 require(candidates and active.keys()<=set(candidates),'direct enumeration disagrees with kernel wait')
+                if refused.issuperset(candidates):
+                    raise first_error
                 for pid in candidates:
                     time_left()
+                    if pid in refused: continue
                     if pid not in active:
-                        require(len(identities)+1<MAX_MEMBERS,'distinct owned group cap')
+                        attempted+=1
+                        require(attempted<MAX_MEMBERS,'distinct owned group cap')
                         # The number is only a candidate. Until proof succeeds
                         # neither signal delivery nor a consuming wait is legal.
                         fds=all_pins.enter_context(ExitStack())
-                        proc=fds.enter_context(_scan_fd(a,pid,os.open('/proc/'+str(pid),DIR),retirement=True))
-                        time_left()
-                        handle=fds.enter_context(_scan_fd(a,pid,os.pidfd_open(pid,0),retirement=True))
-                        pin=DirectPin(pid,proc,handle,time_left)
-                        time_left(); proof=pin.retirement_proof(a,time_left); in_bound()
+                        with candidate_proof(pid,fds):
+                            proc=fds.enter_context(_scan_fd(a,pid,os.open('/proc/'+str(pid),DIR),retirement=True))
+                            proof_time_left()
+                            handle=fds.enter_context(_scan_fd(a,pid,os.pidfd_open(pid,0),retirement=True))
+                            pin=DirectPin(pid,proc,handle,proof_time_left)
+                            proof_time_left(); proof=pin.retirement_proof(a,proof_time_left)
+                        if pid in refused: continue
+                        in_bound()
                         key=(pid,pin.birth,*pin.proc_id[:2]); require(key not in identities,'duplicate retired identity')
                         identities.add(key)
                         row=dict(proof=proof,verified_ns=clock()); ret['adoptees'].append(row)
                         active[pid]=pin,row,fds
                     pin,row,fds=active[pid]
-                    time_left(); proof=pin.retirement_proof(a,time_left); in_bound()
+                    time_left()
+                    with candidate_proof(pid,fds):
+                        proof=pin.retirement_proof(a,proof_time_left)
+                    if pid in refused: continue
+                    in_bound()
                     if proof['terminal']:
                         time_left(); who,status,usage=os.wait4(pid,os.WNOHANG|WALL); returned=clock()
                         require(who==pid,'targeted reap returned no matching child')
@@ -1689,8 +1737,7 @@ class Custody:
                         except OSError as error:
                             # The wait consumed this candidate. Do not reopen or retry its pins.
                             row['pin_close_error']=repr(error)[:512]
-                            if first_close_error is None: first_close_error=error
-                            else: a.receipt['cleanup'].append('secondary: '+repr(error)[:512])
+                            remember(error)
                     elif clock()>=ret['grace_ns'] and 'stop_ns' not in row:
                         time_left(); row['stop_ns']=clock()
                         require(row['stop_ns']<ret['cutoff_ns'],'adoptee stop cutoff exhausted')

@@ -1029,7 +1029,7 @@ class _RuntimeTrace:
             _require(observed == identity and actual_name == name, "executor_identity_mismatch")
         self.complete = True
 
-    def _cleanup_status(self, tid, status, usage):
+    def _cleanup_status(self, tid, status, usage, time_left):
         if tid not in self.owned_tids:
             self.owned_tids.add(tid)
             self.created_tracees += 1
@@ -1043,6 +1043,7 @@ class _RuntimeTrace:
         self.tids.add(tid)
         if status >> 16 in (1, 2, 3):
             child = self.ctypes.c_ulong()
+            _require(time_left(), "native_execution_failed")
             try:
                 self._ptrace(0x4201, tid, 0, self.ctypes.byref(child))
             except _Failure:
@@ -1056,19 +1057,24 @@ class _RuntimeTrace:
                     self.created_tracees += 1
                 self.tids.add(child.value)
                 self.new_tids.add(child.value)
+                _require(time_left(), "native_execution_failed")
                 try:
                     os.kill(child.value, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+        _require(time_left(), "native_execution_failed")
         try:
             os.kill(tid, signal.SIGKILL)
         except ProcessLookupError:
             pass
 
-    def _reap_ready(self, end):
+    def _reap_ready(self, end, *, time_left=None):
         # The bootstrap owns a fresh session/process group. Native setpgid/setsid
         # and untraced clones are refused. A scoped wait also finds children
         # whose creation events were lost when their parents received SIGKILL.
+        if time_left is None:
+            def time_left():
+                return time.monotonic() < end
         progress = group_empty = False
         try:
             waited, status, usage = os.wait4(-self.leader, os.WNOHANG | self._WALL)
@@ -1076,7 +1082,7 @@ class _RuntimeTrace:
             group_empty = True
         else:
             if waited:
-                self._cleanup_status(waited, status, usage)
+                self._cleanup_status(waited, status, usage, time_left)
                 progress = True
         for tid in tuple(self.tids):
             if time.monotonic() >= end:
@@ -1087,7 +1093,7 @@ class _RuntimeTrace:
                 self.tids.discard(tid)
                 continue
             if waited:
-                self._cleanup_status(waited, status, usage)
+                self._cleanup_status(waited, status, usage, time_left)
                 progress = True
         return group_empty and not self.tids, progress
 
@@ -1127,19 +1133,25 @@ class _RuntimeTrace:
                 _require(entry is not None, "native_execution_failed")
                 confirm_empty_on_entry = entry >= end
             for tid in tuple(self.tids):
-                _require(time_left(), "native_execution_failed")
-                try:
-                    os.kill(tid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                except (KeyboardInterrupt, SystemExit) as error:
-                    if cancellation is None:
-                        cancellation = error
+                # Retry an ambiguous delivery only before any wait can reap
+                # this tracee and release its identity.
+                for attempt in range(2):
+                    _require(time_left(), "native_execution_failed")
+                    try:
+                        os.kill(tid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    except (KeyboardInterrupt, SystemExit) as error:
+                        if cancellation is None:
+                            cancellation = error
+                        if attempt == 0:
+                            continue
+                    break
             allow_expired_wait = confirm_empty_on_entry
             while allow_expired_wait or time_left():
                 allow_expired_wait = False
                 try:
-                    empty, progress = self._reap_ready(end)
+                    empty, progress = self._reap_ready(end, time_left=time_left)
                     remaining = end - time.monotonic()
                     if empty:
                         self.retirement_verified = self.leader_exit is not None and (remaining >= 0 or confirm_empty_on_entry)
