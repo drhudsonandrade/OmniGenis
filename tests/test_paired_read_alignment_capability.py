@@ -784,7 +784,19 @@ def _fixture_own_terminal_probe(action, *, budget=20, cancel_fd=None):
         if cooperative_cutoff is not None:
             # Leave the caller 250 ms to receive and reap the owner's status.
             end = min(end,cooperative_cutoff+1.75)
-        recovered = _fixture_retire_adopted(end)
+        try:
+            recovered = _fixture_retire_adopted(end)
+        except Exception as refusal:
+            if cooperative_cutoff is not None and time.monotonic() >= end:
+                # The caller keeps its original deadline. This separate owner
+                # retains its tree for one last bounded census and retirement.
+                try:
+                    _fixture_retire_adopted(time.monotonic() + 3)
+                except BaseException as cleanup_error:
+                    refusal.add_note(f'late fixture cleanup unverified: {cleanup_error!r}')
+            raise
+        if cooperative_cutoff is not None and time.monotonic() >= end:
+            raise AssertionError('fixture retirement confirmed after its reporting cutoff')
     if escalation or (cooperative_cutoff is not None and status is None):
         # Distinguish verified forced retirement from an ordinary SIGINT pass.
         raise SystemExit(_FIXTURE_ESCALATION_REAPED)
@@ -2089,17 +2101,23 @@ fixtures['_fixture_own_terminal_probe'](probe)
                      patch.object(os, 'fork', return_value=51001), patch.object(os, 'read', return_value=stamp), \
                      patch.object(signal, 'pthread_sigmask'), patch.object(signal, 'signal'), \
                      patch.object(time, 'monotonic', return_value=100.0 + delay), \
-                     patch('builtins.open') as census, patch(__name__+'._fixture_kill_exact') as stop, \
-                     patch.object(os, 'waitid') as prove, patch.object(os, 'waitpid') as reap, \
+                     patch('builtins.open', side_effect=[io.BytesIO(b'51001'), io.BytesIO(b'')]) as census, \
+                     patch(__name__+'._fixture_kill_exact', side_effect=lambda pid,end,stopped: stopped.add(pid)) as stop, \
+                     patch.object(os, 'waitid', side_effect=ChildProcessError) as prove, \
+                     patch.object(os, 'waitpid', return_value=(51001,signal.SIGKILL)) as reap, \
                      self.assertRaisesRegex(AssertionError, 'retirement unverified: deadline reached before first descendant census'):
                     _fixture_own_terminal_probe(self.fail, cancel_fd=5)
-                for operation in (census, stop, prove, reap):
-                    operation.assert_not_called()
+                self.assertEqual(census.call_count, 2)
+                self.assertEqual(stop.call_count, 1)
+                self.assertEqual(stop.call_args.args[:2], (51001, 100.0 + delay + 3))
+                reap.assert_called_once_with(51001, os.WNOHANG)
+                prove.assert_called_once_with(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
 
     def test_direct_watchdog_owner_retires_stalled_tree_after_cancellation_eof(self):
-        def drive():
+        def drive(late):
             caller=os.getpid()
             real_poll=_fixture_poll
+            real_write=os.write
             cancelled=KeyboardInterrupt('fixture caller cancelled')
             with ExitStack() as owned:
                 receiver,sender=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
@@ -2143,7 +2161,15 @@ fixtures['_fixture_own_terminal_probe'](probe)
                         pins[role]=received[0]
                     raise cancelled
 
+                def send_cancellation(fd, payload):
+                    if late and os.getpid() == caller and len(payload) == 8:
+                        # Deliver an already-aged timestamp to the independent
+                        # owner without delaying the test or the caller's wait.
+                        payload=struct.pack('!d',struct.unpack('!d',payload)[0] - 5)
+                    return real_write(fd,payload)
+
                 with patch.dict(globals(),_fixture_watch=stalled_watchdog,_fixture_poll=interrupt), \
+                     patch.object(os, 'write', side_effect=send_cancellation), \
                      self.assertRaises(KeyboardInterrupt) as caught:
                     _run_fixture_watchdog(lambda:None, budget=12)
                 self.assertIs(caught.exception,cancelled)
@@ -2153,10 +2179,17 @@ fixtures['_fixture_own_terminal_probe'](probe)
                     self.assertTrue(events.get(fd,0)&select.POLLIN,role)
                 with self.assertRaises(ChildProcessError):
                     os.waitpid(-1,os.WNOHANG)
-                self.assertIn('fixture owner confirmed descendant retirement after escalation',cancelled.__notes__)
+                timely_note='fixture owner confirmed descendant retirement after escalation'
+                if late:
+                    self.assertNotIn(timely_note,cancelled.__notes__)
+                    self.assertIn('fixture owner cleanup exited with status 1',cancelled.__notes__)
+                else:
+                    self.assertIn(timely_note,cancelled.__notes__)
 
         # Enclose the adversarial fixture itself, including on historical implementations.
-        self.assertEqual(_run_fixture_watchdog(drive,budget=16),('pass',0))
+        for late in (False,True):
+            with self.subTest(late_notification=late):
+                self.assertEqual(_run_fixture_watchdog(lambda:drive(late),budget=16),('pass',0))
 
     def test_fixture_watchdog_recovers_stalled_actor_and_adopted_child(self):
         r, w = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
@@ -2997,6 +3030,43 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
 
     def test_returned_trace_stops_check_cutoff_before_each_operation(self):
         leader, child, end = 42001, 42002, 105
+        # Ordinary dispatch may observe a new child just as the command expires.
+        # Keep both owned stops for retirement without resuming ordinary work.
+        for boundary in ("before dispatch", "before resume", "on time"):
+            with self.subTest(ordinary_trace=boundary):
+                trace = object.__new__(self.api._RuntimeTrace)
+                trace.deadline, trace.ctypes, trace.initial = end, ctypes, True
+                trace.leader, trace.tids, trace.owned_tids = leader, {leader}, {leader}
+                trace.new_tids, trace.created_tracees = set(), 1
+                clock = [end if boundary == "before dispatch" else end - 1]
+                calls = []
+                stop = ((1 << 16) | (signal.SIGTRAP << 8) | 0x7f)
+                waits = [(leader, stop, None)]
+
+                def observe(tid, flags):
+                    calls.append(("wait", tid))
+                    return waits.pop() if waits else (0, 0, None)
+
+                def ptrace(request, tid, addr, data):
+                    if request == 0x4201:
+                        data._obj.value = child
+                        if boundary == "before resume":
+                            clock[0] = end
+                    calls.append((request, tid))
+
+                trace._wait_owned, trace._ptrace = observe, ptrace
+                with patch.object(self.api.time, "monotonic", side_effect=lambda: clock[0]):
+                    if boundary == "on time":
+                        self.assertEqual(trace.drain(), 1)
+                    else:
+                        self.failure("deadline_exceeded", trace.drain)
+                if boundary == "before dispatch":
+                    self.assertEqual(calls, [])
+                    self.assertEqual(trace.owned_tids, {leader})
+                else:
+                    self.assertEqual(trace.owned_tids, {leader, child})
+                    self.assertEqual(trace.tids, {leader, child})
+                    self.assertEqual((24, leader) in calls, boundary == "on time")
         usage = object()
         for boundary in ("timely", "group_wait", "tid_wait", "ptrace", "child_signal", "simple_stop", "terminal"):
             with self.subTest(boundary=boundary):
@@ -3200,7 +3270,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 work.mkdir()
                 trace = self.api._RuntimeTrace.__new__(self.api._RuntimeTrace)
                 trace.tids, trace.owned_tids = set(), set()
-                trace.leader_exit, trace.leader_usage = None, None
+                trace.leader_exit, trace.leader_usage, trace.deadline = None, None, end
                 now, consumed = 100, False
                 tid_error = SystemExit("TID stop")
                 signals, waits = [], []
@@ -3440,6 +3510,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
             with self.subTest(worker_wait=gap), ExitStack() as mocks:
                 trace = self.api._RuntimeTrace.__new__(self.api._RuntimeTrace)
                 trace.leader, trace.leader_exit = leader, None
+                trace.deadline = cutoff
                 trace.tids, trace.owned_tids = {leader, worker}, {leader, worker}
                 trace.pending, trace.created_tracees = {}, 2
                 states = {leader: "running", worker: "running" if gap == "still running" else "terminal"}
@@ -6635,6 +6706,32 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
                 finally:
                     reader.close()
 
+        # Capture grows separately after the physical reader returns. Transfer
+        # the owned bytes to the quality-repair caller without copying them.
+        payload = b"AB" * 128
+        calls = []
+        def physical_read(n, *, at_eof=False):
+            calls.append(n)
+            return payload[:n]
+
+        physical_reader = SimpleNamespace(read=physical_read, deadline=time.monotonic() + 30)
+        capture = self.api._CapturedBamReader(physical_reader)
+        self.assertEqual(capture.read(4), payload[:4])
+        with patch.object(self.api, "_rss", return_value=self.api.MAX_PARENT_RSS):
+            self.failure("resource_limit_exceeded", lambda: capture.read(len(payload)))
+        self.assertEqual(capture.data, payload[:4])
+        self.assertEqual(capture.read(len(payload)), payload)
+        with patch.object(self.api, "MAX_RECORD_BYTES", len(payload)):
+            self.failure("resource_limit_exceeded", lambda: capture.read(1))
+        self.assertEqual(calls, [4, len(payload), len(payload)])
+        owned = capture.data
+        with patch.object(self.api, "_rss", return_value=self.api.MAX_PARENT_RSS):
+            self.assertIs(capture.take(), owned)
+        self.assertEqual(owned, payload[:4] + payload)
+        self.assertEqual(capture.read(2), payload[:2])
+        self.assertEqual(capture.take(), payload[:2])
+        self.assertEqual(owned, payload[:4] + payload)
+
     def test_t11a_missing_primary_refuses(self):
         r1, r2 = fixture_pair()
         snapshot = self.snapshot(r1, r2)
@@ -7100,6 +7197,22 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
 
     def test_t13b_constructed_secondary_and_hard_clipped_supplementary(self):
 
+        class CigarWithoutSlices(tuple):
+            def __getitem__(self, index):
+                if isinstance(index, slice):
+                    raise AssertionError("clip validation copied part of the CIGAR")
+                return super().__getitem__(index)
+
+        for runs, valid in (("HSM", True), ("MSH", True), ("SMS", True),
+                            ("MSM", False), ("HMSMH", False)):
+            with self.subTest(clip_positions=runs):
+                cigar = CigarWithoutSlices((1, op) for op in runs)
+                record = self.api._Record(b"unit", 65, 0, 0, 60, cigar, -1, -1, 0, None, None, ())
+                if valid:
+                    self.assertIs(self.api._check_record(record, CONTIGS), record)
+                else:
+                    self.failure("malformed_output", lambda: self.api._check_record(record, CONTIGS))
+
         # Reject query overflow during token consumption, before retaining the run.
         maximum_read = self.api.MAX_READ_BASES
         self.assertEqual(maximum_read, 1000)
@@ -7419,6 +7532,28 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
 
         # The declared record fits. The decoded auxiliary payload exceeds the
         # remaining adapter RSS allowance by one byte in either input format.
+        page = os.sysconf("SC_PAGE_SIZE")
+        tag_value = b"AF" * (page // 2)
+        copies = []
+        class ObservedStringTag(bytes):
+            def __getitem__(self, key):
+                if key == slice(3, 3 + len(tag_value)):
+                    copies.append(key)
+                return super().__getitem__(key)
+
+        for kind in ("Z", "H"):
+            raw = ObservedStringTag(b"Za" + kind.encode() + tag_value + b"\0")
+            required = sum((sys.getsizeof(obj) + page - 1) // page * page
+                           for obj in (tag_value, tag_value.decode("ascii")))
+            with self.subTest(bam_string=kind):
+                copies.clear()
+                with patch.object(self.api, "_rss", return_value=self.api.MAX_PARENT_RSS - required + 1):
+                    self.failure("resource_limit_exceeded", lambda: self.api._bam_tags(raw))
+                self.assertEqual(copies, [])
+                with patch.object(self.api, "_rss", return_value=self.api.MAX_PARENT_RSS - required):
+                    self.assertEqual(self.api._bam_tags(raw), (("Za", kind, tag_value.decode("ascii")),))
+                self.assertEqual(len(copies), 1)
+
         for subtype, fmt, items in (("i", "i", [2, -1, 2]), ("f", "f", [0.25, -0.0, 0.25])):
             packed = struct.pack("<3" + fmt, *items)
             sam = ("Za:B:" + subtype + "," + ",".join(map(str, items))).encode()
@@ -8642,158 +8777,166 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
             require_observed_sample_cadence(
                 [100.0, 100.01], [101.0], ["periodic", "periodic", "held_terminal"], 3, "held_terminal")
 
-        # Hold the real exec-status pipe open at the fork boundary. The modeled
-        # child is stopped before setsid; it must never receive a group signal.
-        for has_pidfd in (True, False):
-            with self.subTest(pre_session_timeout=True, has_pidfd=has_pidfd), ExitStack() as stack:
-                work = self.work / ("pre-session-" + str(has_pidfd))
-                work.mkdir()
-                leader = 42001
-                direct_signals, collected, status_fds, launch_pins, vfork = [], [], [], [], []
-                clock = [100.0]
-                usage = SimpleNamespace(ru_maxrss=7, ru_utime=0, ru_stime=0)
-                real_read, real_open = os.read, os.open
-                real_select = self.api.selectors.DefaultSelector.select
+        # Keep the refused and late-start cases inside the existing fixture
+        # owner. The worker supplies the same pinned library as the product.
+        def check_birth_custody(scenario):
+            import resource
 
-                def fork_with_pending_exec(*arguments):
-                    vfork.append(arguments[-1])
-                    self.assertEqual(arguments[4], work)
-                    reader, writer = arguments[12:14]
-                    status_fds.append(reader)
-                    extra = os.dup(writer)
-                    stack.callback(os.close, extra)
-                    return leader
+            self._outcome = None
+            work = self.work / ("birth-" + scenario)
+            work.mkdir()
+            clock_offset = 0.0
+            status_channel, status_fd = None, None
+            status_ready = False
+            status_reads = []
+            real_await = self.api._NativeChild.await_exec
+            real_read = os.read
+            real_select = self.api.selectors.DefaultSelector.select
+            real_send = signal.pidfd_send_signal
+            real_waitid = os.waitid
+            real_wait = self.api._wait_terminal_pidfd
+            real_loader = self.api._load_native_spawn
+            observations, direct_signals, consumed = [], [], []
 
-                def guarded_read(fd, count):
-                    self.assertNotIn(fd, status_fds, "Blocking exec-status read before readiness")
-                    return real_read(fd, count)
+            with ExitStack() as stack:
+                def checked_loader(owned, deadline):
+                    spawn = real_loader(owned, deadline)
+
+                    def checked_spawn(cwd, argv, env, stdin_fd, out, err, status, keep, count, result):
+                        self.assertEqual(cwd, os.fsencode(work))
+                        if scenario == "no-descriptor":
+                            # All arguments and child pipes already exist. Only the
+                            # kernel's new pidfd allocation is refused in this actor.
+                            previous = resource.getrlimit(resource.RLIMIT_NOFILE)
+                            try:
+                                resource.setrlimit(resource.RLIMIT_NOFILE, (0, previous[1]))
+                                rc = spawn(cwd, argv, env, stdin_fd, out, err, status, keep, count, result)
+                            finally:
+                                resource.setrlimit(resource.RLIMIT_NOFILE, previous)
+                            self.assertEqual((rc, result[0], result[1]), (errno.EMFILE, -1, -1))
+                            observations.append((rc, -1, -1))
+                            return rc
+
+                        # Force real child setup to fail at chdir, before setsid.
+                        # The unchecked interpreter and scientific target cannot start.
+                        rc = spawn(os.fsencode(work/"missing"), argv, env, stdin_fd, out, err, status,
+                                   keep, count, result)
+                        self.assertEqual(rc, 0)
+                        pid, pin = result[0], result[1]
+                        fields = Path(f"/proc/self/fdinfo/{pin}").read_text().splitlines()
+                        self.assertEqual([int(v.split()[1]) for v in fields if v.startswith("Pid:")], [pid])
+                        self.assertEqual(os.getpgid(pid), os.getpgrp())
+                        witness = os.dup(pin)
+                        stack.callback(os.close, witness)
+                        observations.append((pid, pin, witness))
+                        return rc
+                    return checked_spawn
+
+                def checked_send(fd, sig, info=None, flags=0):
+                    self.assertEqual(fd, observations[0][1])
+                    if sig:
+                        self.assertEqual((sig, info, flags), (signal.SIGKILL, None, 0))
+                        direct_signals.append(fd)
+                    return real_send(fd, sig, info, flags)
+
+                def checked_wait(fd, pid, flags):
+                    self.assertEqual((pid, fd), observations[0][:2])
+                    self.assertEqual(flags, os.WNOHANG)
+                    row = real_wait(fd, pid, flags)
+                    if row[0]:
+                        consumed.append((row[0], os.waitstatus_to_exitcode(row[1]), row[2].ru_maxrss * 1024))
+                    return row
+
+                def check_peek(kind, pin, options):
+                    self.assertEqual((kind, pin), (os.P_PIDFD, observations[0][1]))
+                    return real_waitid(kind, pin, options)
+
+                def observe_await(proc, deadline):
+                    nonlocal status_channel, status_fd
+                    status_channel = proc.exec_status
+                    status_fd = status_channel.fileno()
+                    return real_await(proc, deadline)
+
+                def guarded_read(fd, size):
+                    if status_channel is not None and not status_channel.closed and fd == status_fd:
+                        self.assertTrue(status_ready, "Blocking exec-status read before readiness")
+                        status_reads.append(size)
+                    return real_read(fd, size)
 
                 def stalled_readiness(selector, timeout=None):
-                    if selector.get_map() and status_fds[0] in selector.get_map():
-                        self.assertEqual(timeout, 1)
-                        clock[0] += timeout
+                    nonlocal clock_offset, status_ready
+                    if status_fd is None or status_fd not in selector.get_map():
+                        return real_select(selector, timeout)
+                    self.assertGreater(timeout, 0)
+                    self.assertLessEqual(timeout, 5)
+                    if scenario == "timeout":
+                        clock_offset += timeout + 0.01
                         return []
-                    return real_select(selector, timeout)
+                    ready = real_select(selector, timeout)
+                    status_ready = any(key.fd == status_fd and events & self.api.selectors.EVENT_READ
+                                       for key, events in ready)
+                    return ready
 
-                def proc_open(path, *args, **kwargs):
-                    if path == f"/proc/{leader}":
-                        fd = real_open("/proc/self", os.O_RDONLY | os.O_DIRECTORY)
-                        launch_pins.append(fd)
-                        return fd
-                    return real_open(path, *args, **kwargs)
-
-                def open_pidfd(pid):
-                    self.assertEqual(pid, leader)
-                    if not has_pidfd:
-                        raise OSError(errno.EMFILE, "Constructed missing pidfd")
-                    launch_pins.append(real_open(os.devnull, os.O_RDONLY))
-                    return launch_pins[-1]
-
-                def signal_pin(pin, sig, info=None, flags=0):
-                    if sig == 0:
-                        if flags:
-                            raise OSError(errno.EINVAL, "Linux 6.8 leader-only pin")
-                        return
-                    self.assertEqual((pin, sig, flags), (launch_pins[-1], signal.SIGKILL, 0))
-                    direct_signals.append(sig)
-
-                def peek(kind, pid, flags):
-                    self.assertEqual((kind, pid), (os.P_PID, leader))
-                    self.assertEqual(direct_signals, [signal.SIGKILL])
-                    return SimpleNamespace(si_pid=leader, si_code=os.CLD_KILLED)
-
-                def consume(pid, flags):
-                    self.assertEqual((pid, flags), (leader, os.WNOHANG))
-                    collected.append(pid)
-                    return pid, signal.SIGKILL, usage
-
-                stack.enter_context(patch.object(self.api.time, "monotonic", side_effect=lambda: clock[0]))
-                stack.enter_context(patch.object(self.api.subprocess, "_fork_exec", new=fork_with_pending_exec))
-                stack.enter_context(patch.object(os, "open", new=proc_open))
-                stack.enter_context(patch.object(os, "pidfd_open", new=open_pidfd))
+                stack.enter_context(patch.object(self.api, "_load_native_spawn", new=checked_loader))
+                stack.enter_context(patch.object(self.api, "time", SimpleNamespace(
+                    monotonic=lambda: time.monotonic() + clock_offset, sleep=time.sleep)))
+                stack.enter_context(patch.object(self.api._NativeChild, "await_exec", new=observe_await))
                 stack.enter_context(patch.object(os, "read", new=guarded_read))
-                stack.enter_context(patch.object(os, "getpgid", side_effect=lambda pid: os.getpgrp()))
-                stack.enter_context(patch.object(os, "waitid", new=peek))
-                stack.enter_context(patch.object(os, "wait4", new=consume))
-                stack.enter_context(patch.object(signal, "pidfd_send_signal", new=signal_pin))
+                stack.enter_context(patch.object(self.api.selectors.DefaultSelector, "select", new=stalled_readiness))
+                stack.enter_context(patch.object(signal, "pidfd_send_signal", new=checked_send))
+                stack.enter_context(patch.object(self.api, "_wait_terminal_pidfd", new=checked_wait))
+                stack.enter_context(patch.object(os, "waitid", new=check_peek))
+                stack.enter_context(patch.object(os, "pidfd_open", side_effect=AssertionError("Reopened child identity")))
+                stack.enter_context(patch.object(os, "wait4", side_effect=AssertionError("Numeric pre-session wait")))
                 stack.enter_context(patch.object(self.api, "_signal_group", side_effect=AssertionError("Inherited group")))
                 stack.enter_context(patch.object(self.api, "_group_usage", side_effect=AssertionError("Inherited group scan")))
-                stack.enter_context(patch.object(self.api.selectors.DefaultSelector, "select", new=stalled_readiness))
-                self.failure("deadline_exceeded", lambda: self.api._run_native(
-                    [sys.executable, "-I", "-c", "pass"], cwd=work, deadline=101,
-                    limits=self.small_limits(wall=1), stdout_path=work/"out", stderr_path=work/"err"))
-                self.assertEqual(vfork, [False], "vfork waits for child setup before yielding the PID")
-                self.assertEqual(collected, [leader])
-                saved = json.loads((work/"out.receipt.json").read_bytes())
-                self.assertEqual((saved["diagnostic"], saved["exit_code"], saved["final_maxrss_bytes"]),
-                                 ("deadline_exceeded", -signal.SIGKILL, 7168))
-                for fd in {*launch_pins, *status_fds}:
-                    with self.assertRaises(OSError):
-                        os.fstat(fd)
+                diagnostic = {"no-descriptor":"executor_unavailable", "setup-error":"native_execution_failed",
+                              "timeout":"deadline_exceeded"}[scenario]
+                self.failure(diagnostic, lambda: self.api._run_native(
+                    [sys.executable, "-I", "-c", "pass"], cwd=work, deadline=time.monotonic()+5,
+                    limits=self.small_limits(), stdout_path=work/"out", stderr_path=work/"err"))
+                self.assertEqual(len(observations), 1)
+                receipt = json.loads((work/"out.receipt.json").read_bytes())
+                self.assertEqual((receipt["status"], receipt["diagnostic"]), ("FAIL", diagnostic))
+                if scenario == "no-descriptor":
+                    self.assertEqual((direct_signals, consumed), ([], []))
+                    with self.assertRaises(ChildProcessError):
+                        real_waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                else:
+                    pid, pin, witness = observations[0]
+                    self.assertEqual(direct_signals, [pin])
+                    self.assertEqual(consumed, [(pid, receipt["exit_code"], receipt["final_maxrss_bytes"])])
+                    self.assertNotEqual(receipt["exit_code"], 0)
+                    self.assertEqual(status_reads, [] if scenario == "timeout" else [1])
+                    self.assertTrue(status_channel.closed)
+                    with self.assertRaises(ChildProcessError):
+                        real_waitid(os.P_PIDFD, witness, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                    for fd in (pin, status_fd):
+                        with self.assertRaises(OSError) as closed:
+                            os.fstat(fd)
+                        self.assertEqual(closed.exception.errno, errno.EBADF)
 
-        # The pre-fork self probe may pass while both handles for the actual
-        # child fail. A pre-session discovery child must get EOF before retirement.
-        with ExitStack() as stack:
-            work = self.work / "post-fork-pins-refused"
-            work.mkdir()
-            leader, cutoff = 42001, 120
-            clock = [100.0]
-            grant_readers, observations = [], []
-            original_open = os.open
+        for scenario in ("no-descriptor", "setup-error", "timeout"):
+            with self.subTest(birth_custody=scenario):
+                self.assertEqual(_run_fixture_watchdog(lambda: check_birth_custody(scenario), budget=10), ("pass", 0))
 
-            def fork_without_pins(*args):
-                env = dict(item.split(b"=", 1) for item in args[5])
-                reader = int(env[gate_key.encode()])
-                self.assertIn(reader, args[3])
-                with self.assertRaises(BlockingIOError):
-                    os.read(reader, 1)
-                grant_readers.append(os.dup(reader))
-                stack.callback(os.close, grant_readers[-1])
-                return leader
-
-            def refuse_child_handle(path, *args, **kwargs):
-                if path == f"/proc/{leader}":
-                    raise OSError(errno.EMFILE, "No post-fork descriptor")
-                return original_open(path, *args, **kwargs)
-
-            def observe_unready(kind, pid, options):
-                self.assertEqual((kind, pid), (os.P_PID, leader))
-                observations.append(os.read(grant_readers[0], 1))
-                return None
-
-            stack.enter_context(patch.object(self.api.subprocess, "_fork_exec", side_effect=fork_without_pins))
-            stack.enter_context(patch.object(os, "open", new=refuse_child_handle))
-            stack.enter_context(patch.object(os, "pidfd_open", side_effect=OSError(errno.EMFILE, "No pidfd")))
-            stack.enter_context(patch.object(signal, "pidfd_send_signal", return_value=None))
-            stack.enter_context(patch.object(os, "getpgid", return_value=os.getpgrp()))
-            stack.enter_context(patch.object(os, "waitid", side_effect=observe_unready))
-            stack.enter_context(patch.object(self.api, "_signal_group", side_effect=AssertionError("Inherited group")))
-            stack.enter_context(patch.object(self.api, "_group_usage", return_value=(0, 0, [])))
-            stack.enter_context(patch.object(self.api, "time", SimpleNamespace(
-                monotonic=lambda: clock[0], sleep=lambda _: clock.__setitem__(0, clock[0]+5.1))))
-            self.failure("native_execution_failed", lambda: self.api._run_native(
-                [sys.executable, "-I", "-c", "pass"], cwd=work, deadline=cutoff, limits=self.small_limits(wall=20),
-                stdout_path=work/"out", stderr_path=work/"err"))
-            self.assertTrue(observations)
-            self.assertTrue(all(byte == b"" for byte in observations))
-            self.assertLess(clock[0], cutoff)
-            self.assertEqual(json.loads((work/"out.receipt.json").read_bytes())["status"], "FAIL")
-
-        # If neither Linux interface can pin a direct child for signaling,
-        # refuse while there is still no child to retire.
-        original_open = os.open
-
-        def no_proc_pin(path, *args, **kwargs):
-            if path == "/proc/self":
-                raise PermissionError("Constructed procfs signal pin unavailable")
-            return original_open(path, *args, **kwargs)
-
-        with patch.object(os, "open", new=no_proc_pin), \
-                patch.object(os, "pidfd_open", side_effect=PermissionError), \
-                patch.object(self.api.subprocess, "_fork_exec") as fork:
-            self.failure("executor_unavailable", lambda: self.api._launch_native(
-                [sys.executable, "-I", "-c", "pass"], cwd=self.work, env={}, pass_fds=()))
-            fork.assert_not_called()
+        library_name = self.api._NATIVE_SPAWN_LIBRARY
+        approved = (self.api._native_spawn_directory()/library_name).read_bytes()
+        self.assertEqual((len(approved), digest(approved)),
+                         (self.api._NATIVE_SPAWN_SIZE, self.api._NATIVE_SPAWN_SHA256))
+        for altered in (False, True):
+            with self.subTest(altered_launcher=altered):
+                library_dir = self.work / ("changed-launcher" if altered else "missing-launcher")
+                library_dir.mkdir(mode=0o700)
+                if altered:
+                    damaged = bytes([approved[0] ^ 1]) + approved[1:]
+                    bad = library_dir/library_name
+                    bad.write_bytes(damaged)
+                    bad.chmod(0o500)
+                with ExitStack() as owned, patch.object(self.api, "_native_spawn_directory", return_value=library_dir), \
+                        patch.object(ctypes, "CDLL", side_effect=AssertionError("Unverified library loaded")):
+                    diagnostic = "executor_identity_mismatch" if altered else "executor_unavailable"
+                    self.failure(diagnostic, lambda: self.api._load_native_spawn(owned, time.monotonic()+5))
 
         original_launch = self.api._launch_native
         original_wait4 = self.api.os.wait4
@@ -9308,7 +9451,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     options = os.WEXITED | os.WNOHANG | os.WNOWAIT
                     while time.monotonic() < end:
                         if group_ownership.is_retired(proc):
-                            return True
+                            return time.monotonic() < end
                         try:
                             target = proc.pid
                             if not group_ownership.final_wait_started(proc):
@@ -9341,10 +9484,37 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                                         continue
                             if time.monotonic() < end:
                                 group_ownership.wait(proc, owner, target, lambda: os.waitpid(target, os.WNOHANG))
+                                if group_ownership.is_retired(proc):
+                                    return time.monotonic() < end
                         except (ChildProcessError, ProcessLookupError):
                             if not group_ownership.is_retired(proc):
                                 time.sleep(0.01)
-                    return group_ownership.is_retired(proc)
+                    return False
+
+                if late_registration:
+                    for observed_at in (0.99, 1.0, 1.01):
+                        with self.subTest(final_group_wait_returns_at=observed_at):
+                            now = 0.0
+                            fake = SimpleNamespace(pid=42007, returncode=None)
+
+                            def final_wait(pid, flags):
+                                nonlocal now
+                                self.assertEqual((pid, flags), (fake.pid, os.WNOHANG))
+                                now = observed_at
+                                return pid, 0
+
+                            with patch.object(group_ownership, "rows", {}), \
+                                 patch.object(time, "monotonic", side_effect=lambda: now), \
+                                 patch.object(os, "pidfd_open", side_effect=OSError(errno.EMFILE, "unavailable")), \
+                                 patch.object(os, "waitid", return_value=SimpleNamespace(si_pid=fake.pid)), \
+                                 patch.object(self.api, "_group_usage", return_value=(0, 0, [fake.pid])), \
+                                 patch.object(os, "waitpid", side_effect=final_wait) as wait:
+                                group_ownership.register(fake, callback_owner, threading.current_thread(), cleaning=True)
+                                self.assertEqual(reap_owned_group(fake, callback_owner, 1.0), observed_at < 1.0)
+                                self.assertTrue(group_ownership.is_retired(fake))
+                                self.assertEqual(fake.returncode, 0)
+                                self.assertFalse(group_ownership.signal(fake, callback_owner, signal.SIGKILL))
+                                wait.assert_called_once_with(fake.pid, os.WNOHANG)
 
                 def cleanup_owned_fixture():
                     cleanup_started[0] = True
@@ -9387,12 +9557,10 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                         # This callback remains the launch owner until the delayed
                         # registration. Admit its real child through the product gate
                         # before waiting for that child's descendant to report ready.
-                        pin = None
+                        pin = proc.signal_pin
                         bootstrap_ready = False
                         try:
                             proc.child_ends.close()
-                            pin = os.pidfd_open(proc.pid)
-                            proc.parent_ends.callback(os.close, pin)
                             proc.await_exec(fixture_startup_cutoff)
                             bootstrap_ready = True
                             proc.authorize_start(pin, fixture_startup_cutoff)
@@ -9417,13 +9585,12 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                                     _fixture_own_close(retirement, lambda: signal_owned_group(
                                         proc, callback_owner), "launch group stop")
                                 else:
-                                    # No grant was attempted. Only this direct child
-                                    # can exist; EOF also stops it if pidfd_open failed.
+                                    # No grant was attempted. Only this direct
+                                    # child can exist and its birth pidfd is owned.
                                     _fixture_own_close(retirement, lambda: self.assertIsNotNone(
                                         _fixture_finish_owner(proc.pid, end, [])), "launch child wait")
-                                    if pin is not None:
-                                        _fixture_own_close(retirement, lambda: signal.pidfd_send_signal(
-                                            pin, signal.SIGKILL), "launch child stop")
+                                    _fixture_own_close(retirement, lambda: signal.pidfd_send_signal(
+                                        pin, signal.SIGKILL), "launch child stop")
                                 _fixture_own_close(retirement, proc.start_owner.close, "launch start gate")
                                 raise
                     with registration_lock:
@@ -9435,13 +9602,14 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     if closed:
                         # The wrapper retains ownership of a launch registered
                         # after closure; it never returns an already-reaped Popen.
-                        signal_owned_group(proc, callback_owner)
-                        retired = reap_owned_group(proc, callback_owner, time.monotonic() + 2)
-                        late_retirements.append((proc.pid, retired))
-                        registration_done.set()
-                        self.assertTrue(retired, "Late launch retirement did not complete")
-                        proc.parent_ends.close()
-                        raise retired_launch
+                        with ExitStack() as retirement:
+                            retirement.callback(registration_done.set)
+                            _fixture_own_close(retirement, proc.parent_ends.close, "launch channels")
+                            signal_owned_group(proc, callback_owner)
+                            retired = reap_owned_group(proc, callback_owner, time.monotonic() + 2)
+                            late_retirements.append((proc.pid, retired))
+                            self.assertTrue(retired, "Late launch retirement missed the cutoff")
+                            raise retired_launch
                     registration_done.set()
                     return proc
 

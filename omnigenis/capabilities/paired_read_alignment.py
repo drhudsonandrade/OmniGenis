@@ -282,9 +282,9 @@ def _open_read(path, maximum, code):
         raise failure from None
 
 
-def _payload_pages(size):
+def _payload_pages(size, overhead=sys.getsizeof(b"")):
     page = os.sysconf("SC_PAGE_SIZE")
-    return ((size + sys.getsizeof(b"") + page - 1) // page) * page
+    return ((size + overhead + page - 1) // page) * page
 
 
 def _read_bounded(path, maximum, code="malformed_output", *, deadline=None):
@@ -1180,6 +1180,9 @@ class _RuntimeTrace:
             raise _Failure("executor_identity_mismatch")
         else:
             delivered = sig
+        # An observed stop can cross the cutoff during image or child verification.
+        # Account for its ownership first, then admit the ordinary resume.
+        _require(time.monotonic() < self.deadline, "deadline_exceeded")
         self._ptrace(24, tid, 0, delivered)
 
     def start(self, pid):
@@ -1356,6 +1359,7 @@ class _RuntimeTrace:
         while events < 256:
             progress = False
             for tid in tuple(self.tids):
+                _require(time.monotonic() < self.deadline, "deadline_exceeded")
                 waited, status, usage = self._wait_owned(tid, os.WNOHANG | self._WALL)
                 if waited:
                     self._status(waited, status, usage)
@@ -1604,6 +1608,7 @@ class _NativeChild:
     start_owner: ExitStack
     returncode: int | None = None
     signal_pin: int | None = None
+    launch_error: BaseException | None = None
 
     def await_exec(self, deadline):
         # The supervisor already owns the PID. EOF proves that the bootstrap
@@ -1623,32 +1628,75 @@ class _NativeChild:
         self.start_owner.close()
 
 
-def _launch_native(argv, *, cwd, env, pass_fds):
-    # Use CPython's async-signal-safe C child setup, including its descriptor
-    # and session handling. A normal fork returns the PID independently of child
-    # setup. A vfork, or Popen's synchronous exec-error read, would block here.
-    fork_exec = getattr(subprocess, "_fork_exec", None)
-    _require(fork_exec is not None, "executor_unavailable")
-    # CPython 3.11--3.13 expose the explicit allow_vfork argument. Never invoke
-    # an unknown ABI or silently substitute an unbounded launch.
-    _require((3, 11) <= sys.version_info[:2] <= (3, 13), "executor_unavailable")
-    # /proc/PID descriptors also support targeted signals on Linux 6.8. Check
-    # the fallback while no child exists; it never substitutes for a wait pidfd.
+_NATIVE_SPAWN_LIBRARY = "libomnigenis_spawn.so.1.0.0"
+_NATIVE_SPAWN_SHA256 = "dc06af5bb7255839dd68a7451c30554cb996b881249bd5382f3174890b71660f"
+_NATIVE_SPAWN_SIZE = 15720
+
+
+def _native_spawn_directory():
+    import pwd
+    return Path(pwd.getpwuid(os.geteuid()).pw_dir) / ".local/lib/omnigenis/native"
+
+
+def _load_native_spawn(owned, deadline):
+    import _ctypes
+    import ctypes
+    expected = {"sha256": _NATIVE_SPAWN_SHA256, "size_bytes": _NATIVE_SPAWN_SIZE}
     try:
-        try:
-            probe = os.open("/proc/self", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-        except OSError:
-            probe = os.pidfd_open(os.getpid())
-        try:
-            signal.pidfd_send_signal(probe, 0)
-        finally:
-            os.close(probe)
-    except OSError as error:
+        directory = _native_spawn_directory()
+        _require(directory.is_absolute() and directory.resolve() == directory, "executor_unavailable")
+        path = directory / _NATIVE_SPAWN_LIBRARY
+        _require(path.is_file(), "executor_unavailable")
+        fd, _ = _sealed_copy(path, expected, deadline)
+        owned.callback(os.close, fd)
+        _verify_bound_descriptor(fd, expected, deadline, "executor_identity_mismatch")
+        lib = ctypes.CDLL(f"/proc/self/fd/{fd}", mode=os.RTLD_LOCAL | os.RTLD_NOW)
+        owned.callback(_ctypes.dlclose, lib._handle)
+        abi, spawn = lib.omnigenis_spawn_abi, lib.omnigenis_spawn_v1
+        # dlopen may reuse an already-loaded pathname. Both entry points must
+        # actually belong to executable mappings of this immutable inode.
+        identity = os.fstat(fd)
+        symbols = {ctypes.cast(symbol, ctypes.c_void_p).value for symbol in (abi, spawn)}
+        bytes_left = 1048576
+        with _open_read("/proc/self/maps", bytes_left, "executor_unavailable") as maps:
+            while symbols:
+                _require(time.monotonic() < deadline, "deadline_exceeded")
+                limit = min(65536, bytes_left)
+                row = maps.readline(limit + 1)
+                if not row:
+                    break
+                _require(len(row) <= limit and row.endswith(b"\n"), "executor_unavailable")
+                bytes_left -= len(row)
+                address, perms, _, device, inode, *_ = row.split(maxsplit=5)
+                major, minor = device.split(b":")
+                if (b"x" in perms and int(inode) == identity.st_ino
+                        and os.makedev(int(major, 16), int(minor, 16)) == identity.st_dev):
+                    lo, hi = (int(end, 16) for end in address.split(b"-"))
+                    symbols = {addr for addr in symbols if not lo <= addr < hi}
+        _require(not symbols, "executor_identity_mismatch")
+        abi.argtypes, abi.restype = [], ctypes.c_uint32
+        _require(abi() == 1, "executor_identity_mismatch")
+        strings, ints = ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_int)
+        spawn.argtypes = (ctypes.c_char_p, strings, strings, ctypes.c_int, ctypes.c_int,
+                          ctypes.c_int, ctypes.c_int, ints, ctypes.c_size_t, ints)
+        spawn.restype = ctypes.c_int
+        return spawn
+    except _Failure:
+        raise
+    except (AttributeError, KeyError, OSError, ValueError) as error:
         raise _Failure("executor_unavailable") from error
+
+
+def _launch_native(argv, *, cwd, env, pass_fds):
+    import ctypes
+    _require(sys.implementation.name == "cpython" and (3, 11) <= sys.version_info[:2] <= (3, 13),
+             "executor_unavailable")
+    deadline = float(env.get("OMNIGENIS_NATIVE_DEADLINE", "inf"))
     child_ends = ExitStack()
     owned = ExitStack()
     try:
         owned.callback(child_ends.close)
+        spawn = _load_native_spawn(owned, deadline)
         stdin = child_ends.enter_context(open(os.devnull, "rb", buffering=0))
 
         def pipe():
@@ -1670,16 +1718,41 @@ def _launch_native(argv, *, cwd, env, pass_fds):
         start_owner.callback(os.close, start_w)
         child = _NativeChild(0, stdout, stderr, status, child_ends, owned, start_w, start_owner)
         launch_env = {**env, "OMNIGENIS_NATIVE_START_FD": str(start_r)}
-        environment = [os.fsencode(k) + b"=" + os.fsencode(v) for k, v in launch_env.items()]
+        arguments = tuple(os.fsencode(arg) for arg in argv)
+        environment = tuple(os.fsencode(k) + b"=" + os.fsencode(v) for k, v in launch_env.items())
+        _require(arguments and all(b"\0" not in item for item in (*arguments, *environment)),
+                 "native_execution_failed")
+        c_argv = (ctypes.c_char_p * (len(arguments) + 1))(*arguments)
+        c_envp = (ctypes.c_char_p * (len(environment) + 1))(*environment)
         keep = tuple(sorted({*pass_fds, status_w, start_r}))
-        child.pid = fork_exec(
-            argv, (os.fsencode(argv[0]),), True, keep, cwd, environment,
-            stdin.fileno(), -1, stdout.fileno(), out_w, stderr.fileno(), err_w,
-            status.fileno(), status_w, True, True, -1, None, None, None, -1, None, False,
-        )
+        c_keep = (ctypes.c_int * len(keep))(*keep)
+        result = (ctypes.c_int * 2)(-1, -1)
+
+        def close_pidfd():
+            if result[1] >= 0:
+                os.close(result[1])
+
+        owned.callback(close_pidfd)
+        _remaining(deadline)
+        try:
+            error = spawn(os.fsencode(cwd), c_argv, c_envp, stdin.fileno(), out_w, err_w,
+                          status_w, c_keep, len(keep), result)
+            if error:
+                raise _Failure("executor_unavailable") from OSError(error, os.strerror(error))
+        except BaseException as error:
+            if result[0] <= 0 or result[1] < 0:
+                raise
+            # A pending exception may surface as ctypes returns. Hand the
+            # already-created child to the supervisor before propagating it.
+            child.launch_error = error
+        _require(result[0] > 0 and result[1] >= 0, "executor_unavailable")
+        child.pid, child.signal_pin = result
         return child
-    except BaseException:
-        owned.close()
+    except BaseException as error:
+        try:
+            owned.close()
+        except BaseException as cleanup_error:
+            _finish_cleanup(error, [("launch_resources.close", cleanup_error)])
         raise
 
 
@@ -1819,17 +1892,16 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                 and (trace is None or (trace.leader_exit is None and
                                        getattr(trace, "leader_wait_started", False) is not True))):
             if isinstance(proc, _NativeChild) and not proc.exec_status.closed and signum == signal.SIGKILL:
-                # Child setup may still be before setsid(). Kill only the
-                # original child in that case; its inherited group is unrelated.
-                if os.getpgid(proc.pid) != proc.pid:
-                    pin = leader_pin if leader_pin is not None else proc.signal_pin
-                    _require(pin is not None, "native_execution_failed")
-                    signal.pidfd_send_signal(pin, signal.SIGKILL)
-                    if os.getpgid(proc.pid) != proc.pid:
-                        # C child setup has no fork before setsid. SIGKILL has
-                        # been delivered before the second session observation.
-                        retired_before_session = retained_group_killed = True
-                        return
+                # Before bootstrap readiness the start grant has never been
+                # issued. Only this direct child can exist, even across setsid.
+                # Its birth pidfd is independent of all process-number reuse.
+                retired_before_session = True
+                try:
+                    signal.pidfd_send_signal(proc.signal_pin, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass  # Confirm the original child with a descriptor wait.
+                retained_group_killed = True
+                return
             # The unconsumed session leader still reserves this numeric group ID.
             _signal_group(proc.pid, signum)
             if signum == signal.SIGKILL and trace is None:
@@ -1926,7 +1998,10 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     retained_sample = None
                     final_group_sample = sample
                     leader_may_be_reaped = True
-                    result = os.wait4(proc.pid, os.WNOHANG)
+                    if retired_before_session:
+                        result = _wait_terminal_pidfd(leader_pin, proc.pid, os.WNOHANG)
+                    else:
+                        result = os.wait4(proc.pid, os.WNOHANG)
                     if not result[0]:
                         final_group_sample = None
                         leader_may_be_reaped = False
@@ -1960,7 +2035,10 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
         retained_sample = None
         if not retained_terminal:
             try:
-                status = os.waitid(os.P_PID, proc.pid, options)
+                if retired_before_session:
+                    status = os.waitid(os.P_PIDFD, leader_pin, options)
+                else:
+                    status = os.waitid(os.P_PID, proc.pid, options)
             except ChildProcessError:
                 leader_may_be_reaped = True
                 raise
@@ -2061,14 +2139,10 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     signal.signal(signal.SIGINT, defer_interrupt)
                 proc = _launch_native(bootstrap_argv, cwd=cwd, env=environment, pass_fds=pass_fds)
                 if isinstance(proc, _NativeChild):
-                    # Free the parent's child-side descriptors before taking the pin.
+                    leader_pin = proc.signal_pin
                     proc.child_ends.close()
-                    try:
-                        proc.signal_pin = os.open(f"/proc/{proc.pid}", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-                        signal.pidfd_send_signal(proc.signal_pin, 0)
-                    except OSError:
-                        leader_pin = os.pidfd_open(proc.pid)
-                        signal.pidfd_send_signal(leader_pin, 0)
+                    if proc.launch_error is not None:
+                        raise proc.launch_error
                 if trace is not None:
                     handoff = "trace_registration"
                     trace.start(proc.pid)
@@ -2109,7 +2183,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                         pass  # A leader-only pidfd remains usable on Linux 6.8.
                 # Only the parent can release the waiting bootstrap, after it
                 # owns a usable retirement handle and has observed interpreter exec.
-                proc.authorize_start(leader_pin if leader_pin is not None else proc.signal_pin, effective_deadline)
+                proc.authorize_start(proc.signal_pin, effective_deadline)
             for stream, target, name, maximum in (
                 (proc.stdout, out, "stdout_bytes", limits.stdout_bytes),
                 (proc.stderr, err, "stderr_bytes", limits.stderr_bytes),
@@ -2119,6 +2193,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
             while True:
                 events = 0
                 if trace is not None:
+                    _require(time.monotonic() < effective_deadline, "deadline_exceeded")
                     leader_may_be_reaped = True
                     events = trace.drain()
                     leader_may_be_reaped = trace.leader_exit is not None
@@ -2397,9 +2472,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
             closers = [(proc.stdout.close, "stdout_close"), (proc.stderr.close, "stderr_close")]
             if isinstance(proc, _NativeChild):
                 closers.append((proc.parent_ends.close, "launch_pipe_close"))
-                if proc.signal_pin is not None:
-                    closers.append((lambda: os.close(proc.signal_pin), "launch_signal_pin_close"))
-            if leader_pin is not None:
+            elif leader_pin is not None:
                 closers.append((lambda: os.close(leader_pin), "leader_pidfd_close"))
             for close, stage in closers:
                 try:
@@ -3444,8 +3517,9 @@ def _check_record(record, contigs):
         if op == "H":
             _require(i in (0, len(r.cigar) - 1), "malformed_output")
         if op == "S":
-            _require(all(x[1] == "H" for x in r.cigar[:i])
-                     or all(x[1] == "H" for x in r.cigar[i + 1:]), "malformed_output")
+            _require(all(r.cigar[j][1] == "H" for j in range(i))
+                     or all(r.cigar[j][1] == "H" for j in range(i + 1, len(r.cigar))),
+                     "malformed_output")
     if r.rid < 0:
         _require(r.pos == -1 and r.flag & 4, "record_out_of_bounds")
     else:
@@ -3725,7 +3799,10 @@ def _bam_tags(raw, deadline=None, *, start=0):
         elif kind in ("Z", "H"):
             end = raw.find(b"\0", r.pos)
             _require(end >= r.pos, "truncated_output")
-            value = r.take(end - r.pos).decode("ascii")
+            length = end - r.pos
+            # The sliced bytes stay live until the compact ASCII string exists.
+            _array_budget(_payload_pages(length) + _payload_pages(length, sys.getsizeof("")), deadline)
+            value = r.take(length).decode("ascii")
             r.take(1)
             if kind == "Z":
                 _require(all(32 <= ord(ch) <= 126 for ch in value), "malformed_output")
@@ -3924,14 +4001,23 @@ class _CapturedBamReader:
         return self.reader.pos
 
     def read(self, n, *, at_eof=False):
+        _require(n <= MAX_RECORD_BYTES + 4 - len(self.data), "resource_limit_exceeded")
         value = self.reader.read(n, at_eof=at_eof)
-        self.data.extend(value)
-        _require(len(self.data) <= MAX_RECORD_BYTES + 4, "resource_limit_exceeded")
+        size = len(self.data) + len(value)
+        allocated = self.data.__alloc__()
+        if value and size >= allocated:
+            # CPython includes a terminator on major growth and overallocates
+            # on moderate growth. The old backing buffer can still be resident.
+            capacity = size + 1
+            if size * 8 <= allocated * 9:
+                capacity = size + (size >> 3) + (3 if size < 9 else 6)
+            _array_budget(_payload_pages(capacity), self.reader.deadline)
+        self.data += value
         return value
 
     def take(self):
-        value = bytes(self.data)
-        self.data.clear()
+        # Transfer exclusive ownership for output or the single-byte repair.
+        value, self.data = self.data, bytearray()
         return value
 
 
@@ -4028,7 +4114,7 @@ def _restore_sam_quality_sentinels(snapshot, *, contigs, read_group, sam_path, b
                     sequence_length = struct.unpack_from("<i", raw, 20)[0]
                     quality_offset = 36 + name_length + 4 * cigar_count + (sequence_length + 1) // 2
                     _require(sequence_length == 1 and raw[quality_offset] == 255, "malformed_output")
-                    raw = raw[:quality_offset] + b"\x09" + raw[quality_offset + 1:]
+                    raw[quality_offset] = 9
                     record = replace(record, quality=b"*")
                     _consume_record(recoveries, key, "primary_accounting_mismatch")
                 _consume_record(semantic, _record_hash(record, deadline=deadline), "primary_accounting_mismatch")
