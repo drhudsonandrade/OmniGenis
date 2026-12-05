@@ -1,0 +1,3 @@
+# Profile and schema digests are calculated from checkout bytes.
+resources/**/*.json text eol=lf
+schemas/*.json text eol=lf

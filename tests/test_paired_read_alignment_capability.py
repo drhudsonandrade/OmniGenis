@@ -2256,14 +2256,54 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         return result
 
 
-    def runtime_fixture(self, name="true"):
+    def constructed_runtime_fixture(self):
+        """Bind fixture-owned bytes for supervision controls that never execute them."""
+        import fcntl
+
+        def identity(data):
+            return {"sha256": digest(data), "size_bytes": len(data)}
+
+        def sealed(data):
+            fd = os.memfd_create("constructed-runtime", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+            self.addCleanup(os.close, fd)
+            self.assertEqual(os.write(fd, data), len(data))
+            seals = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
+            fcntl.fcntl(fd, fcntl.F_ADD_SEALS, seals)
+            os.lseek(fd, 0, os.SEEK_SET)
+            return fd
+
+        loader, executable = b"constructed loader", b"constructed executable"
+        libraries = ({"soname": "ld-linux-x86-64.so.2", **identity(loader)},
+                     {"soname": "libc.so.6", **identity(b"constructed libc")})
+        return self.api._RuntimeGuard(sealed(loader), sealed(executable), identity(executable), libraries,
+                                      digest(canonical(libraries)))
+
+    pinned_runtime_paths = {
+        "ld-linux-x86-64.so.2": Path("/lib64/ld-linux-x86-64.so.2"),
+        "libc.so.6": Path("/lib/x86_64-linux-gnu/libc.so.6"),
+    }
+
+    def require_pinned_runtime(self):
         profile = json.loads((ROOT / "resources/executor-profiles/bwa-mem2-2.3-sse41-samtools-1.25-v1.json").read_text())
         wanted = {row["soname"]: row for row in profile["runtime_libraries"]}
+        self.assertEqual((os.uname().sysname, os.uname().machine), ("Linux", "x86_64"),
+                         "The live runtime qualification requires Linux x86-64")
+        for name, path in self.pinned_runtime_paths.items():
+            expected = wanted[name]
+            try:
+                self.api._verify_file_identity(path.resolve(strict=True), expected["sha256"], expected["size_bytes"],
+                                               time.monotonic() + 10, "executor_identity_mismatch")
+            except (OSError, self.api._Failure) as error:
+                self.fail(f"Live runtime qualification requires {path} with SHA-256 {expected['sha256']}: {error}")
+        return wanted
+
+    def pinned_runtime_fixture(self, wanted, name="true"):
+        """Use the production loader and library pins for the live runtime controls."""
         self.assertIn(name, ("true", "sleep"))
         executable = Path("/usr/bin", name).resolve(strict=True)
         executable_bytes = executable.read_bytes()
         identity = {"sha256": digest(executable_bytes), "size_bytes": len(executable_bytes)}
-        loader = Path("/lib64/ld-linux-x86-64.so.2").resolve(strict=True)
+        loader = self.pinned_runtime_paths["ld-linux-x86-64.so.2"].resolve(strict=True)
         loader_fd, _ = self.api._sealed_copy(loader, wanted["ld-linux-x86-64.so.2"], time.monotonic() + 10)
         self.addCleanup(os.close, loader_fd)
         executable_fd, _ = self.api._sealed_copy(executable, identity, time.monotonic() + 10)
@@ -2323,6 +2363,18 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                                  [stage + ": " + type(error).__name__ for error in failures])
 
     def test_runtime_trace_close_preserves_first_cancellation(self):
+        # The constructed guard carries its own identities even on hosts whose
+        # loader and libc differ from the pinned qualification environment.
+        import fcntl
+        with patch.object(self.api, "_sealed_copy", side_effect=AssertionError("unexpected host runtime binding")):
+            guard = self.constructed_runtime_fixture()
+        self.assertNotEqual(guard.loader_fd, guard.executable_fd)
+        for fd, expected in ((guard.loader_fd, guard.libraries[0]), (guard.executable_fd, guard.executable)):
+            size = os.fstat(fd).st_size
+            self.assertEqual((size, digest(os.pread(fd, size, 0))), (expected["size_bytes"], expected["sha256"]))
+            seals = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
+            self.assertEqual(fcntl.fcntl(fd, fcntl.F_GET_SEALS) & seals, seals)
+
         def make_trace():
             trace = object.__new__(self.api._RuntimeTrace)
             trace.images = {role: (fd, None, None) for role, fd in
@@ -3470,104 +3522,144 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                         real_close(pin)
 
     def test_interrupted_direct_wait_retries_only_on_the_live_original_leader_pin(self):
-        pid, pin = 42001, 73
-        usage = SimpleNamespace(ru_maxrss=0, ru_utime=0, ru_stime=0)
-        for case in ("live", "legacy kernel", "legacy cutoff", "consumed", "terminal", "probe failed", "probe interrupted",
-                     "cutoff before proof", "cutoff after proof", "pin unavailable"):
+        leader, sibling, pin = 42001, 42002, 73
+        usage = SimpleNamespace(ru_maxrss=3, ru_utime=1, ru_stime=0)
+        other_usage = SimpleNamespace(ru_maxrss=9, ru_utime=2, ru_stime=0)
+        for case in ("consumed", "terminal", "live", "probe failure", "probe cancellation", "empty",
+                     "retry", "retry interrupted", "retry at cutoff", "cutoff before send", "clock unavailable",
+                     "group send rejected", "pin unavailable"):
             with self.subTest(case=case), ExitStack() as stack:
                 work = self.work / case
                 work.mkdir()
-                now, cutoff = 100, 105
-                first, second = KeyboardInterrupt("direct wait"), SystemExit("group signal")
+                cutoff, now = 105, 100
+                primary, secondary = KeyboardInterrupt("leader wait"), SystemExit("group delivery")
+                leader_lost = case in ("consumed", "probe failure", "probe cancellation", "empty")
                 terminal = case == "terminal"
-                consumed = False
-                events = []
+                sibling_present = case not in ("empty", "pin unavailable")
+                leader_collected = sibling_collected = False
+                shutdown = retired = False
+                admission_reads = 0
+                deliveries = []
                 stream = SimpleNamespace(fileno=lambda: 7, close=lambda: None)
-                proc = SimpleNamespace(pid=pid, stdout=stream, stderr=stream)
+                proc = SimpleNamespace(pid=leader, stdout=stream, stderr=stream)
 
                 def wait(target, flags):
-                    nonlocal consumed
-                    if target == pid:
-                        consumed = case == "consumed"
-                        raise first
-                    self.assertEqual((target, flags), (-pid, os.WNOHANG))
-                    if consumed: raise ChildProcessError()
-                    if terminal:
-                        consumed = True
-                        return pid, 0 if case == "terminal" else signal.SIGKILL, usage
-                    return 0, 0, usage
+                    nonlocal shutdown, leader_collected, sibling_collected
+                    self.assertEqual(flags, os.WNOHANG)
+                    if target == leader:
+                        self.assertFalse(shutdown)
+                        shutdown = True
+                        raise primary
+                    self.assertEqual(target, -leader)
+                    if retired and sibling_present and not sibling_collected:
+                        sibling_collected = True
+                        return sibling, signal.SIGKILL, other_usage
+                    if not leader_lost and not leader_collected:
+                        if terminal or retired:
+                            leader_collected = True
+                            return leader, 0 if terminal else signal.SIGKILL, usage
+                        return 0, 0, None
+                    if sibling_present and not sibling_collected:
+                        return 0, 0, None
+                    raise ChildProcessError()
 
                 def observe(kind, fd, flags):
-                    nonlocal now
-                    if case == "pin unavailable" and kind == os.P_PID:
-                        self.assertEqual((fd, flags), (pid, os.WEXITED | os.WNOHANG | os.WNOWAIT))
-                        return SimpleNamespace(si_pid=pid)
+                    if case == "pin unavailable":
+                        self.assertEqual((kind, fd, flags), (os.P_PID, leader, os.WEXITED | os.WNOHANG | os.WNOWAIT))
+                        return SimpleNamespace(si_pid=leader)
+                    # Neither a lost status nor a failed/terminal probe can
+                    # revoke the already established group identity.
                     self.assertEqual((kind, fd, flags), (os.P_PIDFD, pin, os.WEXITED | os.WNOHANG | os.WNOWAIT))
-                    self.assertLess(now, cutoff)
-                    events.append("probe")
-                    if consumed: raise ChildProcessError()
-                    if case == "probe failed": raise OSError(5, "wait unavailable")
-                    if case == "probe interrupted": raise SystemExit("proof interrupted")
-                    if case == "cutoff after proof": now = cutoff
-                    return SimpleNamespace(si_pid=pid) if terminal else None
+                    if case == "probe failure":
+                        raise OSError(errno.EIO, "leader proof failed")
+                    if case == "probe cancellation":
+                        raise secondary
+                    if leader_lost:
+                        raise ChildProcessError()
+                    return SimpleNamespace(si_pid=leader) if terminal else None
 
-                def signal_leader(fd, sig, info=None, flags=0):
-                    nonlocal now, terminal
+                def send(fd, sig, info=None, flags=0):
+                    nonlocal retired, now
+                    self.assertEqual((fd, info, flags), (pin, None, self.api._PIDFD_SIGNAL_PROCESS_GROUP))
                     if sig == 0:
-                        self.assertEqual((fd, info, flags), (pin, None, 1 << 2))
                         return
-                    self.assertEqual((fd, sig), (pin, signal.SIGKILL))
+                    self.assertEqual(sig, signal.SIGKILL)
                     self.assertLess(now, cutoff)
-                    self.assertIsNone(info)
-                    self.assertIn(flags, (0, 1 << 2))
-                    events.append("pinned group" if flags else "pinned leader")
-                    if flags and events.count("pinned group") == 1:
-                        if case == "cutoff before proof": now = cutoff
-                        raise second
-                    if flags and case.startswith("legacy"):
-                        if case == "legacy cutoff": now = cutoff
-                        raise OSError(self.api.errno.EINVAL, "group scope unavailable")
-                    terminal = True
+                    deliveries.append(now)
+                    if case.startswith("retry") and (len(deliveries) == 1 or case == "retry interrupted"):
+                        if case == "retry at cutoff":
+                            now = cutoff
+                        raise secondary
+                    if case == "empty":
+                        raise ProcessLookupError(errno.ESRCH, "group is gone")
+                    if case == "group send rejected":
+                        raise OSError(errno.EINVAL, "group delivery failed")
+                    retired = True
 
-                def sleep(_delay):
+                def members(_):
+                    ids = [] if leader_lost or leader_collected or case == "pin unavailable" else [leader]
+                    if sibling_present and not sibling_collected:
+                        ids.append(sibling)
+                    return 0, 0, ids
+
+                def clock():
+                    nonlocal admission_reads, now
+                    if shutdown:
+                        admission_reads += 1
+                        if case == "cutoff before send" and admission_reads >= 2:
+                            now = cutoff
+                        if case == "clock unavailable" and admission_reads in (2, 3):
+                            raise secondary
+                    return now
+
+                def sleep(delay):
                     nonlocal now
-                    now = cutoff
+                    self.assertGreater(delay, 0)
+                    now += 1
 
                 stack.enter_context(patch.object(self.api.subprocess, "Popen", return_value=proc))
                 selector = stack.enter_context(patch.object(self.api.selectors, "DefaultSelector"))
                 selector.return_value.__enter__.return_value.select.return_value = []
                 stack.enter_context(patch.object(os, "set_blocking"))
                 opened = stack.enter_context(patch.object(os, "pidfd_open", return_value=pin,
-                    side_effect=OSError(24, "pin unavailable") if case == "pin unavailable" else None))
+                    side_effect=OSError(errno.EMFILE, "no pin") if case == "pin unavailable" else None))
                 closed = stack.enter_context(patch.object(os, "close"))
                 stack.enter_context(patch.object(os, "wait4", side_effect=wait))
-                stack.enter_context(patch.object(os, "waitid", side_effect=observe))
-                stack.enter_context(patch.object(signal, "pidfd_send_signal", side_effect=signal_leader))
-                group = stack.enter_context(patch.object(self.api, "_signal_group"))
-                stack.enter_context(patch.object(self.api, "_group_usage",
-                    side_effect=lambda _: (0, 0, [] if consumed else [pid])))
-                stack.enter_context(patch.object(self.api, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep)))
+                probe = stack.enter_context(patch.object(os, "waitid", side_effect=observe))
+                stack.enter_context(patch.object(signal, "pidfd_send_signal", side_effect=send))
+                numeric = stack.enter_context(patch.object(self.api, "_signal_group"))
+                stack.enter_context(patch.object(self.api, "_group_usage", side_effect=members))
+                stack.enter_context(patch.object(self.api, "time", SimpleNamespace(monotonic=clock, sleep=sleep)))
                 with self.assertRaises(KeyboardInterrupt) as caught:
                     self.api._run_native([sys.executable, "-c", "pass"], cwd=work, deadline=cutoff,
                         limits=self.small_limits(), stdout_path=work/"out", stderr_path=work/"err")
-                self.assertIs(caught.exception, first)
+                self.assertIs(caught.exception, primary)
+                opened.assert_called_once_with(leader)
+                expected_retired = case in ("live", "terminal", "consumed", "probe failure", "probe cancellation", "retry")
+                self.assertEqual(sibling_collected, expected_retired, "Owned sibling retirement: " + case)
                 if case == "pin unavailable":
-                    group.assert_called_once_with(pid, signal.SIGKILL)
+                    probe.assert_called_once_with(os.P_PID, leader, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                    numeric.assert_called_once_with(leader, signal.SIGKILL)
+                    closed.assert_not_called()
                 else:
-                    group.assert_not_called()
-                expected = [] if case == "pin unavailable" else ["probe"]
-                if case == "cutoff before proof": expected.append("pinned group")
-                if case in ("live", "legacy kernel", "legacy cutoff"):
-                    expected.extend(["pinned group", "probe", "pinned group"])
-                if case == "legacy kernel": expected.append("pinned leader")
-                self.assertEqual(events, expected)
-                opened.assert_called_once_with(pid)
-                if case == "pin unavailable": closed.assert_not_called()
-                else: closed.assert_called_once_with(pin)
+                    probe.assert_not_called()
+                    numeric.assert_not_called()
+                    closed.assert_called_once_with(pin)
+                expected_calls = 2 if case in ("retry", "retry interrupted") else 1
+                if case in ("pin unavailable", "cutoff before send", "clock unavailable"):
+                    expected_calls = 0
+                self.assertEqual(deliveries, [100] * expected_calls)
                 receipt = json.loads((work/"out.receipt.json").read_bytes())
                 self.assertEqual(receipt["status"], "FAIL")
-                self.assertEqual(receipt["exit_code"], -signal.SIGKILL if case in ("live", "legacy kernel") else
-                                 0 if case == "terminal" else None)
+                expected_exit = 0 if terminal else -signal.SIGKILL if expected_retired and not leader_lost else None
+                self.assertEqual(receipt["exit_code"], expected_exit)
+                self.assertEqual(receipt["final_maxrss_bytes"], 3072 if expected_exit is not None else None)
+                if case == "empty" or leader_lost:
+                    self.assertTrue(receipt["cleanup_failure"]["group_exit_verified"])
+                    self.assertEqual(receipt["cleanup_failure"]["unreaped_leader_pid"], leader)
+                if case == "group send rejected":
+                    self.assertIn(("signal_group", errno.EINVAL),
+                                  [(e["stage"], e["errno"]) for e in receipt["cleanup_failure"]["errors"]])
 
     def test_interrupted_group_delivery_reaps_the_leader_and_its_live_descendant(self):
         def exercise(work, force_leader_only):
@@ -5560,6 +5652,21 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
                     pass
 
     def test_t09a_executor_pin_mismatch_refuses(self):
+        """Run ordinary executor controls with the production glibc files unavailable."""
+        real_resolve = Path.resolve
+        inspected = []
+
+        def without_pinned_libraries(path, *args, **kwargs):
+            if path in self.pinned_runtime_paths.values():
+                inspected.append(path)
+                raise FileNotFoundError(f"Unavailable production runtime: {path}")
+            return real_resolve(path, *args, **kwargs)
+
+        with patch.object(Path, "resolve", without_pinned_libraries):
+            self.check_constructed_executor_controls()
+        self.assertEqual(inspected, [])
+
+    def check_constructed_executor_controls(self):
         # A close failure must preserve the exact initiating cancellation.
         # Only the owned empty descriptor is real; no executor is launched.
         sealed_original_close = os.close
@@ -5620,52 +5727,8 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
                 else:
                     self.assertTrue(all("receipt" not in row for row in observed))
 
-        # These tiny native controls attest runtime image collection only.
-        # They do not execute an aligner or qualify the scientific fixture.
-        guard = self.runtime_fixture()
-        libraries = list(copy.deepcopy(guard.libraries))
-        libraries[1]["sha256"] = "0" * 64
-        self.failure("executor_identity_mismatch", lambda: self.run_runtime_fixture(
-            self.api._RuntimeGuard(guard.loader_fd, guard.executable_fd, guard.executable,
-                                   tuple(libraries), guard.profile_digest), label="wrong-library"))
-        self.failure("executor_identity_mismatch", lambda: self.run_runtime_fixture(
-            self.api._RuntimeGuard(guard.loader_fd, guard.executable_fd, guard.executable,
-                                   guard.libraries[:1], guard.profile_digest), label="missing-library"))
-        profile = json.loads((ROOT / "resources/executor-profiles/bwa-mem2-2.3-sse41-samtools-1.25-v1.json").read_text())
-        extra = next(row for row in profile["runtime_libraries"] if row["soname"] == "libz.so.1")
-        self.failure("executor_identity_mismatch", lambda: self.run_runtime_fixture(
-            self.api._RuntimeGuard(guard.loader_fd, guard.executable_fd, guard.executable,
-                                   (*guard.libraries, extra), guard.profile_digest), label="extra-library"))
-
-        # Redirect only this owned child to a private altered libc image.
-        # Appended bytes leave its ELF segments readable but change identity.
-        system_libc = Path("/lib/x86_64-linux-gnu/libc.so.6").resolve(strict=True)
-        libc_bytes = system_libc.read_bytes()
-        admitted = next(row for row in guard.libraries if row["soname"] == "libc.so.6")
-        self.assertEqual(digest(libc_bytes), admitted["sha256"])
-        redirected_libraries = self.work / "redirected-libraries"
-        redirected_libraries.mkdir()
-        (redirected_libraries / "libc.so.6").write_bytes(libc_bytes + bytes((0,)))
-        original_bootstrap = self.api._NATIVE_BOOTSTRAP
-        marker = "os.execv(sys.argv[6],sys.argv[6:])\n"
-        self.assertEqual(original_bootstrap.count(marker), 1)
-        replacement = ("native=list(sys.argv[6:])\n"
-                       + "native[1:1]=['--library-path'," + ascii(str(redirected_libraries)) + "]\n"
-                       + "os.execv(native[0],native)\n")
-        redirected_bootstrap = original_bootstrap.replace(marker, replacement)
-        with patch.object(self.api, "_NATIVE_BOOTSTRAP", redirected_bootstrap):
-            self.failure("executor_identity_mismatch",
-                         lambda: self.run_runtime_fixture(guard, label="redirected-cohort"))
-        refusal_path = self.work / f"redirected-cohort-{self.counter}" / "child.stdout.receipt.json"
-        refusal = json.loads(refusal_path.read_text())
-        self.assertEqual(refusal["status"], "FAIL")
-        self.assertEqual(refusal["runtime_binding"]["status"], "FAIL")
-        self.assertFalse(refusal["runtime_binding"]["complete"])
-        self.assertEqual(refusal["bootstrap"]["code_sha256"], digest(redirected_bootstrap.encode("ascii")))
-        self.assertEqual(digest(system_libc.read_bytes()), admitted["sha256"])
-
         # Proc numeric fields are ASCII; filenames need no ASCII restriction.
-        trace = self.api._RuntimeTrace(guard, time.monotonic() + 10)
+        trace = self.api._RuntimeTrace(self.constructed_runtime_fixture(), time.monotonic() + 10)
         self.addCleanup(trace.close)
         maps = b"1000-2000 r--p 00000000 00:01 7 /tmp/unit-" + bytes((195, 169)) + b"\n"
         with patch.object(self.api, "_open_read", return_value=io.BytesIO(maps)):
@@ -5716,24 +5779,6 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
                     [event["role"] for event in close_events if event["injected_failure"]],
                     [close_role])
 
-    def test_t09b_owned_nonzero_exit_refuses(self):
-        self.failure("native_execution_failed",
-                     lambda: self.run_small("raise SystemExit(7)", self.small_limits()))
-        self.assertTrue((self.work / "child.stderr").exists())
-
-        guard = self.runtime_fixture()
-        receipt, work = self.run_runtime_fixture(guard)
-        binding = receipt["runtime_binding"]
-        self.assertEqual(receipt["status"], "PASS")
-        self.assertTrue(binding["complete"])
-        self.assertTrue(binding["executable_observed"])
-        self.assertTrue(binding["initial_loader_observed"])
-        self.assertEqual(binding["required_libraries"], binding["observed_libraries"])
-        self.assertEqual(binding["remaining_tracees"], 0)
-        self.assertGreater(binding["mapping_events"], 0)
-        self.assertEqual((work / "child.stdout").read_bytes(), b"")
-        self.assertEqual((work / "child.stderr").read_bytes(), b"")
-
         observed, pin, targets, _ = self.discovery_observation("replace", capture_receipts=True)
         self.assertEqual(len(observed), 2)
         for row, name in zip(observed, ("bwa", "samtools")):
@@ -5756,6 +5801,193 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
             self.assertEqual(binding["seals"] & binding["required_seals"], 15)
             self.assertEqual(binding["required_seals"], 15)
             self.assertEqual(receipt["pass_fds"], [row["fd"], targets[name]])
+
+    def test_t09b_owned_nonzero_exit_refuses(self):
+        """Qualified live runtime control; select this node for the exact loader/libc checks."""
+        wanted = self.require_pinned_runtime()
+        guard = self.pinned_runtime_fixture(wanted)
+        self.failure("native_execution_failed",
+                     lambda: self.run_small("raise SystemExit(7)", self.small_limits()))
+        self.assertTrue((self.work / "child.stderr").exists())
+
+        receipt, work = self.run_runtime_fixture(guard)
+        binding = receipt["runtime_binding"]
+        self.assertEqual(receipt["status"], "PASS")
+        self.assertTrue(binding["complete"])
+        self.assertTrue(binding["executable_observed"])
+        self.assertTrue(binding["initial_loader_observed"])
+        self.assertEqual(binding["required_libraries"], binding["observed_libraries"])
+        self.assertEqual(binding["remaining_tracees"], 0)
+        self.assertGreater(binding["mapping_events"], 0)
+        self.assertEqual((work / "child.stdout").read_bytes(), b"")
+        self.assertEqual((work / "child.stderr").read_bytes(), b"")
+        self.check_pinned_image_mismatches(guard)
+        self.check_pinned_trace_deadlines(guard, wanted)
+
+    def check_pinned_image_mismatches(self, guard):
+        # These tiny native controls attest runtime image collection only.
+        # They do not execute an aligner or qualify the scientific fixture.
+        libraries = list(copy.deepcopy(guard.libraries))
+        libraries[1]["sha256"] = "0" * 64
+        self.failure("executor_identity_mismatch", lambda: self.run_runtime_fixture(
+            self.api._RuntimeGuard(guard.loader_fd, guard.executable_fd, guard.executable,
+                                   tuple(libraries), guard.profile_digest), label="wrong-library"))
+        self.failure("executor_identity_mismatch", lambda: self.run_runtime_fixture(
+            self.api._RuntimeGuard(guard.loader_fd, guard.executable_fd, guard.executable,
+                                   guard.libraries[:1], guard.profile_digest), label="missing-library"))
+        profile = json.loads((ROOT / "resources/executor-profiles/bwa-mem2-2.3-sse41-samtools-1.25-v1.json").read_text())
+        extra = next(row for row in profile["runtime_libraries"] if row["soname"] == "libz.so.1")
+        self.failure("executor_identity_mismatch", lambda: self.run_runtime_fixture(
+            self.api._RuntimeGuard(guard.loader_fd, guard.executable_fd, guard.executable,
+                                   (*guard.libraries, extra), guard.profile_digest), label="extra-library"))
+
+        # Redirect only this owned child to a private altered libc image.
+        # Appended bytes leave its ELF segments readable but change identity.
+        system_libc = self.pinned_runtime_paths["libc.so.6"].resolve(strict=True)
+        libc_bytes = system_libc.read_bytes()
+        admitted = next(row for row in guard.libraries if row["soname"] == "libc.so.6")
+        self.assertEqual(digest(libc_bytes), admitted["sha256"])
+        redirected_libraries = self.work / "redirected-libraries"
+        redirected_libraries.mkdir()
+        (redirected_libraries / "libc.so.6").write_bytes(libc_bytes + bytes((0,)))
+        original_bootstrap = self.api._NATIVE_BOOTSTRAP
+        marker = "os.execv(sys.argv[6],sys.argv[6:])\n"
+        self.assertEqual(original_bootstrap.count(marker), 1)
+        replacement = ("native=list(sys.argv[6:])\n"
+                       + "native[1:1]=['--library-path'," + ascii(str(redirected_libraries)) + "]\n"
+                       + "os.execv(native[0],native)\n")
+        redirected_bootstrap = original_bootstrap.replace(marker, replacement)
+        with patch.object(self.api, "_NATIVE_BOOTSTRAP", redirected_bootstrap):
+            self.failure("executor_identity_mismatch",
+                         lambda: self.run_runtime_fixture(guard, label="redirected-cohort"))
+        refusal_path = self.work / f"redirected-cohort-{self.counter}" / "child.stdout.receipt.json"
+        refusal = json.loads(refusal_path.read_text())
+        self.assertEqual(refusal["status"], "FAIL")
+        self.assertEqual(refusal["runtime_binding"]["status"], "FAIL")
+        self.assertFalse(refusal["runtime_binding"]["complete"])
+        self.assertEqual(refusal["bootstrap"]["code_sha256"], digest(redirected_bootstrap.encode("ascii")))
+        self.assertEqual(digest(system_libc.read_bytes()), admitted["sha256"])
+
+    def check_pinned_trace_deadlines(self, guard, wanted):
+        # An unavailable tracing primitive after a real exec cannot turn into
+        # an unverified success, and the stopped child must be reaped.
+        original_ptrace = self.api._RuntimeTrace._ptrace
+        original_popen = self.api.subprocess.Popen
+        child_pids = []
+
+        def deny_syscall_info(trace, request, tid, addr=0, data=0):
+            if request == 0x420E:
+                raise self.api._Failure("executor_unavailable")
+            return original_ptrace(trace, request, tid, addr, data)
+
+        def capture_child(*args, **kwargs):
+            proc = original_popen(*args, **kwargs)
+            child_pids.append(proc.pid)
+            return proc
+
+        with patch.object(self.api._RuntimeTrace, "_ptrace", deny_syscall_info), \
+                patch.object(self.api.subprocess, "Popen", side_effect=capture_child):
+            self.failure("executor_unavailable",
+                         lambda: self.run_runtime_fixture(guard, label="trace-unavailable"))
+        self.assertEqual(len(child_pids), 1)
+        for pid in child_pids:
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+        failure_path = self.work / f"trace-unavailable-{self.counter}" / "child.stdout.receipt.json"
+        refusal = json.loads(failure_path.read_text())
+        self.assertEqual(refusal["status"], "FAIL")
+        self.assertEqual(refusal["runtime_binding"]["status"], "FAIL")
+        self.assertFalse(refusal["runtime_binding"]["complete"])
+        self.assertEqual(refusal["runtime_binding"]["remaining_tracees"], 0)
+
+        # Final image verification is part of the command's effective deadline.
+        # The clock changes only after the real verifier has completed.
+        original_finish = self.api._RuntimeTrace.finish
+        original_monotonic = time.monotonic
+        original_rss = self.api._rss
+        for mode, command_wall, shared_wall, advance in (
+                ("command_deadline", 5, 30, 6.0),
+                ("shared_deadline", 60, 30, 31.0),
+                ("within_budget", 5, 30, 0.0),
+                ("rss_command_deadline", 5, 30, 6.0),
+                ("rss_shared_deadline", 60, 30, 31.0),
+                ("rss_within_budget", 5, 30, 0.125)):
+            with self.subTest(final_runtime_verification=mode):
+                work = self.work / ("post-verification-" + mode)
+                work.mkdir()
+                clock_offset, completed = [0.0], []
+                rss_armed, rss_observations = [False], []
+                child_pids.clear()
+
+                def finish_then_advance(trace):
+                    original_finish(trace)
+                    completed.append(trace)
+                    if mode.startswith("rss_"):
+                        rss_armed[0] = True
+                    else:
+                        clock_offset[0] = advance
+
+                def controlled_monotonic():
+                    return original_monotonic() + clock_offset[0]
+
+                def rss_then_advance(pid=None):
+                    observed = original_rss(pid)
+                    if rss_armed[0] and pid is None:
+                        rss_armed[0] = False
+                        rss_observations.append(observed)
+                        clock_offset[0] = advance
+                    return observed
+
+                shared_deadline = original_monotonic() + shared_wall
+                with patch.object(self.api._RuntimeTrace, "finish", new=finish_then_advance), \
+                        patch.object(self.api.time, "monotonic", side_effect=controlled_monotonic), \
+                        patch.object(self.api, "_rss", side_effect=rss_then_advance), \
+                        patch.object(self.api.subprocess, "Popen", side_effect=capture_child):
+                    def run_verified():
+                        return self.api._run_native(
+                            [f"/proc/self/fd/{guard.executable_fd}"], cwd=work,
+                            deadline=shared_deadline, limits=self.small_limits(wall=command_wall),
+                            stdout_path=work / "command.stdout", stderr_path=work / "command.stderr",
+                            runtime_guard=guard, execution_role="SCIENTIFIC_EXECUTOR",
+                            cpu=min(os.sched_getaffinity(0)))
+
+                    within_budget = mode in ("within_budget", "rss_within_budget")
+                    if within_budget:
+                        receipt = run_verified()
+                        self.assertEqual(receipt["status"], "PASS")
+                    else:
+                        self.failure("deadline_exceeded", run_verified)
+                self.assertEqual(len(completed), 1)
+                if mode.startswith("rss_"):
+                    self.assertFalse(rss_armed[0])
+                    self.assertEqual(len(rss_observations), 1)
+                    self.assertLessEqual(rss_observations[0], self.api.MAX_PARENT_RSS)
+                else:
+                    self.assertEqual(rss_observations, [])
+                self.assertEqual(len(child_pids), 1)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child_pids[0], 0)
+                saved = json.loads((work / "command.stdout.receipt.json").read_text())
+                self.assertEqual(saved["status"], "PASS" if within_budget else "FAIL")
+                self.assertTrue(saved["runtime_binding"]["complete"])
+                self.assertEqual(saved["runtime_binding"]["remaining_tracees"], 0)
+                if not within_budget:
+                    self.assertEqual(saved["diagnostic"], "deadline_exceeded")
+
+        sleep_guard = self.pinned_runtime_fixture(wanted, "sleep")
+        child_pids.clear()
+        with patch.object(self.api.subprocess, "Popen", side_effect=capture_child):
+            self.failure("deadline_exceeded",
+                         lambda: self.run_runtime_fixture(sleep_guard, label="traced-deadline",
+                                                          wall=1, arguments=("30",)))
+        self.assertEqual(len(child_pids), 1)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child_pids[0], 0)
+        failure_path = self.work / f"traced-deadline-{self.counter}" / "child.stdout.receipt.json"
+        refusal = json.loads(failure_path.read_text())
+        self.assertEqual(refusal["diagnostic"], "deadline_exceeded")
+        self.assertEqual(refusal["runtime_binding"]["remaining_tracees"], 0)
+        self.assertFalse(refusal["runtime_binding"]["complete"])
 
     def test_t10a_truncated_physical_bam_refuses(self):
         r1, r2 = fixture_pair()
@@ -6736,7 +6968,8 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
         # CONSTRUCTED_TEST_ONLY: drive supervisor failure/cleanup boundaries
         # with owned EOF pipes and no native child. Existing real-PID controls
         # below remain independent of these deliberately unreaped trace states.
-        failure_guard = self.runtime_fixture()
+        with patch.object(self.api, "_sealed_copy", side_effect=AssertionError("unexpected host runtime binding")):
+            failure_guard = self.constructed_runtime_fixture()
         worker_status = self.api._RuntimeTrace._status
 
         def constructed_command(error=None, *, abort=None, worker_exit=False,
@@ -7795,10 +8028,10 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
 
         # Observe a real same-group descendant before arming the timeout and
         # after product cleanup. Fixture cleanup cannot satisfy the product proof.
-        def live_owned_group(late_registration, group_number, *, graceful_control=False):
+        def live_owned_group(late_registration, group_number, *, graceful_control=False, force_leader_only=False):
             with self.subTest(live_descendant_timeout=not late_registration and not graceful_control,
                               graceful_descendant_receipt=graceful_control,
-                              late_launch_cleanup=late_registration):
+                              late_launch_cleanup=late_registration, leader_only=force_leader_only):
                 import ctypes
 
                 libc = ctypes.CDLL(None, use_errno=True)
@@ -7808,7 +8041,8 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 previous_subreaper = ctypes.c_int()
                 self.assertEqual(libc.prctl(37, ctypes.addressof(previous_subreaper), 0, 0, 0), 0)
                 self.assertIn(previous_subreaper.value, (0, 1))
-                group_work = self.work / f"live-descendant-{group_number}"
+                suffix = "-leader-only" if force_leader_only else ""
+                group_work = self.work / f"live-descendant-{group_number}{suffix}"
                 group_work.mkdir()
                 group_pids_path = group_work / "pids.json"
                 descendant_reaped_path = group_work / "descendant-reaped.json"
@@ -7828,6 +8062,20 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 subreaper_set = False
                 armed_at = [None]
                 observed_pids = None
+                proved_descendant = None
+                exact_descendant_exits = []
+                group_capable = False
+                original_send = signal.pidfd_send_signal
+
+                def observe_signal(fd, sig, info=None, flags=0):
+                    nonlocal group_capable
+                    if sig == 0 and flags == self.api._PIDFD_SIGNAL_PROCESS_GROUP:
+                        if force_leader_only:
+                            raise OSError(errno.EINVAL, "fixture kernel supports only a leader pidfd")
+                        result = original_send(fd, sig, info, flags)
+                        group_capable = True
+                        return result
+                    return original_send(fd, sig, info, flags)
 
                 class FixtureLaunchRetired(self.api._Failure):
                     """The fixture retired a launch before returning ownership."""
@@ -7943,18 +8191,23 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     return proc
 
                 def observe_owned_wait4(pid, options):
-                    with registration_lock:
-                        owned = tuple(created_pids)
-                    self.assertEqual(len(owned), 1)
-                    self.assertIn(pid, (owned[0], -owned[0]))
                     self.assertEqual(options, os.WNOHANG)
                     with registration_lock:
-                        proc = next(proc for proc in group_processes if proc.pid == abs(pid))
-                    observed = group_ownership.wait(
-                        proc, supervisor_owner, lambda: original_wait4(pid, options))
-                    if observed[0]:
-                        terminal_observations.append((observed[0], observed[1]))
-                    return observed
+                        self.assertEqual(len(created_pids), 1)
+                        leader = created_pids[0]
+                        if pid not in (leader, -leader):
+                            self.assertIsNotNone(proved_descendant)
+                            self.assertEqual(pid, proved_descendant)
+                            self.assertEqual(os.getpgid(pid), leader)
+                        proc = next(proc for proc in group_processes if proc.pid == leader)
+                        observed = group_ownership.wait(
+                            proc, supervisor_owner, lambda: original_wait4(pid, options))
+                        if observed[0]:
+                            terminal_observations.append((observed[0], observed[1]))
+                            if pid == proved_descendant:
+                                self.assertEqual(observed[0], pid)
+                                exact_descendant_exits.append(pid)
+                        return observed
 
                 def supervisor_now():
                     armed = armed_at[0]
@@ -7991,6 +8244,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     with patch.object(self.api.subprocess, "Popen", side_effect=capture_group_launch), \
                             patch.object(self.api, "_NATIVE_BOOTSTRAP", fixture_bootstrap), \
                             patch.object(self.api.os, "wait4", side_effect=observe_owned_wait4), \
+                            patch.object(signal, "pidfd_send_signal", side_effect=observe_signal), \
                             patch.object(self.api, "time", SimpleNamespace(
                                 monotonic=supervisor_now, sleep=time.sleep)), \
                             ExitStack() as group_cleanup:
@@ -8019,6 +8273,8 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                         self.assertGreater(descendant_pid, 0)
                         self.assertEqual(os.getpgid(descendant_pid), leader_pid)
                         os.kill(descendant_pid, 0)
+                        with registration_lock:
+                            proved_descendant = descendant_pid
                         if late_registration:
                             self.assertFalse(registration_done.is_set())
                             self.assertEqual(registered_processes(), ())
@@ -8055,6 +8311,11 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                                 self.assertEqual(len(descendant_statuses), 1)
                                 self.assertTrue(os.WIFSIGNALED(descendant_statuses[0]))
                                 self.assertEqual(os.WTERMSIG(descendant_statuses[0]), self.api.signal.SIGKILL)
+                                if not group_capable:
+                                    self.assertEqual(exact_descendant_exits, [descendant_pid])
+                            leader_statuses = [os.waitstatus_to_exitcode(status) for pid, status in terminal_observations
+                                               if pid == leader_pid]
+                            self.assertEqual(leader_statuses, [0 if graceful_control else -signal.SIGKILL])
                             # Both absence checks precede all fixture fallback signals.
                             for exited_pid in (leader_pid, descendant_pid):
                                 with self.assertRaises(ProcessLookupError):
@@ -8094,6 +8355,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     for exited_pid in (observed_pids["leader"], observed_pids["descendant"]):
                         with self.assertRaises(ProcessLookupError):
                             os.kill(exited_pid, 0)
+                return group_capable
 
         for late_registration, graceful_control in ((False, True), (False, False), (True, False)):
             self.counter += 1
@@ -8103,136 +8365,32 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 # Assertions in the forked actor must reach the watchdog;
                 # unittest's parent result object cannot cross this boundary.
                 self._outcome = None
-                live_owned_group(late_registration, group_number, graceful_control=graceful_control)
+                group_capable = live_owned_group(late_registration, group_number, graceful_control=graceful_control)
+                if group_capable and not late_registration and not graceful_control:
+                    self.assertFalse(live_owned_group(False, group_number, force_leader_only=True))
 
             outcome, recovered = _run_fixture_watchdog(actor)
             self.assertEqual((outcome, recovered), ("pass", 0),
                              "Fixture watchdog intervened; product cleanup was not proved")
 
 
-        # An unavailable tracing primitive after a real exec cannot turn into
-        # an unverified success, and the stopped child must be reaped.
-        guard = self.runtime_fixture()
-        original_ptrace = self.api._RuntimeTrace._ptrace
-        original_popen = self.api.subprocess.Popen
-        child_pids = []
-
-        def deny_syscall_info(trace, request, tid, addr=0, data=0):
-            if request == 0x420E:
-                raise self.api._Failure("executor_unavailable")
-            return original_ptrace(trace, request, tid, addr, data)
-
-        def capture_child(*args, **kwargs):
-            proc = original_popen(*args, **kwargs)
-            child_pids.append(proc.pid)
-            return proc
-
         # Constructor failure is a required-binding refusal before child creation.
         with patch.object(self.api, "_RuntimeTrace",
                           side_effect=self.api._Failure("executor_unavailable")), \
-                patch.object(self.api.subprocess, "Popen", side_effect=capture_child):
+                patch.object(self.api.subprocess, "Popen") as launch:
             self.failure("executor_unavailable",
-                         lambda: self.run_runtime_fixture(guard, label="trace-constructor"))
-        self.assertEqual(child_pids, [])
+                         lambda: self.run_runtime_fixture(failure_guard, label="trace-constructor"))
+        launch.assert_not_called()
         constructor_path = self.work / f"trace-constructor-{self.counter}" / "child.stdout.receipt.json"
         constructor_refusal = json.loads(constructor_path.read_text())
         self.assertEqual(constructor_refusal["status"], "FAIL")
         self.assertEqual(constructor_refusal["runtime_binding"]["status"], "FAIL")
         self.assertFalse(constructor_refusal["runtime_binding"]["complete"])
 
-        with patch.object(self.api._RuntimeTrace, "_ptrace", deny_syscall_info), \
-                patch.object(self.api.subprocess, "Popen", side_effect=capture_child):
-            self.failure("executor_unavailable",
-                         lambda: self.run_runtime_fixture(guard, label="trace-unavailable"))
-        self.assertEqual(len(child_pids), 1)
-        for pid in child_pids:
-            with self.assertRaises(ProcessLookupError):
-                os.kill(pid, 0)
-        failure_path = self.work / f"trace-unavailable-{self.counter}" / "child.stdout.receipt.json"
-        refusal = json.loads(failure_path.read_text())
-        self.assertEqual(refusal["status"], "FAIL")
-        self.assertEqual(refusal["runtime_binding"]["status"], "FAIL")
-        self.assertFalse(refusal["runtime_binding"]["complete"])
-        self.assertEqual(refusal["runtime_binding"]["remaining_tracees"], 0)
-
-        # Final image verification is part of the command's effective deadline.
-        # The clock changes only after the real verifier has completed.
-        original_finish = self.api._RuntimeTrace.finish
-        original_monotonic = time.monotonic
-        original_rss = self.api._rss
-        for mode, command_wall, shared_wall, advance in (
-                ("command_deadline", 5, 30, 6.0),
-                ("shared_deadline", 60, 30, 31.0),
-                ("within_budget", 5, 30, 0.0),
-                ("rss_command_deadline", 5, 30, 6.0),
-                ("rss_shared_deadline", 60, 30, 31.0),
-                ("rss_within_budget", 5, 30, 0.125)):
-            with self.subTest(final_runtime_verification=mode):
-                work = self.work / ("post-verification-" + mode)
-                work.mkdir()
-                clock_offset, completed = [0.0], []
-                rss_armed, rss_observations = [False], []
-                child_pids.clear()
-
-                def finish_then_advance(trace):
-                    original_finish(trace)
-                    completed.append(trace)
-                    if mode.startswith("rss_"):
-                        rss_armed[0] = True
-                    else:
-                        clock_offset[0] = advance
-
-                def controlled_monotonic():
-                    return original_monotonic() + clock_offset[0]
-
-                def rss_then_advance(pid=None):
-                    observed = original_rss(pid)
-                    if rss_armed[0] and pid is None:
-                        rss_armed[0] = False
-                        rss_observations.append(observed)
-                        clock_offset[0] = advance
-                    return observed
-
-                shared_deadline = original_monotonic() + shared_wall
-                with patch.object(self.api._RuntimeTrace, "finish", new=finish_then_advance), \
-                        patch.object(self.api.time, "monotonic", side_effect=controlled_monotonic), \
-                        patch.object(self.api, "_rss", side_effect=rss_then_advance), \
-                        patch.object(self.api.subprocess, "Popen", side_effect=capture_child):
-                    def run_verified():
-                        return self.api._run_native(
-                            [f"/proc/self/fd/{guard.executable_fd}"], cwd=work,
-                            deadline=shared_deadline, limits=self.small_limits(wall=command_wall),
-                            stdout_path=work / "command.stdout", stderr_path=work / "command.stderr",
-                            runtime_guard=guard, execution_role="SCIENTIFIC_EXECUTOR",
-                            cpu=min(os.sched_getaffinity(0)))
-
-                    within_budget = mode in ("within_budget", "rss_within_budget")
-                    if within_budget:
-                        receipt = run_verified()
-                        self.assertEqual(receipt["status"], "PASS")
-                    else:
-                        self.failure("deadline_exceeded", run_verified)
-                self.assertEqual(len(completed), 1)
-                if mode.startswith("rss_"):
-                    self.assertFalse(rss_armed[0])
-                    self.assertEqual(len(rss_observations), 1)
-                    self.assertLessEqual(rss_observations[0], self.api.MAX_PARENT_RSS)
-                else:
-                    self.assertEqual(rss_observations, [])
-                self.assertEqual(len(child_pids), 1)
-                with self.assertRaises(ProcessLookupError):
-                    os.kill(child_pids[0], 0)
-                saved = json.loads((work / "command.stdout.receipt.json").read_text())
-                self.assertEqual(saved["status"], "PASS" if within_budget else "FAIL")
-                self.assertTrue(saved["runtime_binding"]["complete"])
-                self.assertEqual(saved["runtime_binding"]["remaining_tracees"], 0)
-                if not within_budget:
-                    self.assertEqual(saved["diagnostic"], "deadline_exceeded")
-
         # The complete startup image set is required before any clone.
         # These controls construct the clone boundary; they do not claim
         # that the tiny true command creates threads.
-        trace = self.api._RuntimeTrace(guard, time.monotonic() + 10)
+        trace = self.api._RuntimeTrace(failure_guard, time.monotonic() + 10)
         self.addCleanup(trace.close)
         trace.seen = set(trace.expected) - {"libc.so.6"}
         self.failure("executor_identity_mismatch", lambda: trace._entry(12345, 56, (0, 0, 0, 0, 0, 0)))
@@ -8244,30 +8402,15 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
         trace._entry(12345, 56, (0, 0, 0, 0, 0, 0))
         self.assertTrue(trace.threaded)
         self.failure("executor_identity_mismatch",
-                     lambda: trace._entry(12345, 9, (0, 4096, 5, 2, guard.executable_fd, 0)))
+                     lambda: trace._entry(12345, 9, (0, 4096, 5, 2, failure_guard.executable_fd, 0)))
         self.failure("executor_identity_mismatch",
                      lambda: trace._entry(12345, 10, (4096, 4096, 5, 0, 0, 0)))
         self.failure("executor_identity_mismatch",
                      lambda: trace._entry(12345, 59, (0, 0, 0, 0, 0, 0)))
 
-        sleep_guard = self.runtime_fixture("sleep")
-        child_pids.clear()
-        with patch.object(self.api.subprocess, "Popen", side_effect=capture_child):
-            self.failure("deadline_exceeded",
-                         lambda: self.run_runtime_fixture(sleep_guard, label="traced-deadline",
-                                                          wall=1, arguments=("30",)))
-        self.assertEqual(len(child_pids), 1)
-        with self.assertRaises(ProcessLookupError):
-            os.kill(child_pids[0], 0)
-        failure_path = self.work / f"traced-deadline-{self.counter}" / "child.stdout.receipt.json"
-        refusal = json.loads(failure_path.read_text())
-        self.assertEqual(refusal["diagnostic"], "deadline_exceeded")
-        self.assertEqual(refusal["runtime_binding"]["remaining_tracees"], 0)
-        self.assertFalse(refusal["runtime_binding"]["complete"])
-
         # Construct a queued clone event at cleanup. The child must be
         # discovered and reaped even though ordinary draining never saw it.
-        cleanup = self.api._RuntimeTrace(guard, time.monotonic() + 10)
+        cleanup = self.api._RuntimeTrace(failure_guard, time.monotonic() + 10)
         self.addCleanup(cleanup.close)
         parent_tid, child_tid = 12345, 12346
         cleanup.start(parent_tid)
@@ -8304,7 +8447,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
 
         # SIGKILL may erase the parent creation event. Scoped group reaping
         # must still consume the otherwise unknown child's terminal status.
-        lost_event = self.api._RuntimeTrace(guard, time.monotonic() + 10)
+        lost_event = self.api._RuntimeTrace(failure_guard, time.monotonic() + 10)
         self.addCleanup(lost_event.close)
         lost_event.start(parent_tid)
         queued.extend([(parent_tid, self.api.signal.SIGKILL, None),
@@ -8326,6 +8469,57 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                          lambda syscall=syscall: trace._entry(12345, syscall, (0, 0, 0, 0, 0, 0)))
 
     def test_t15_bai_accounting_and_indexed_stream_must_match(self):
+        # One reference, three adjacent records and one linear window. A
+        # repeated chunk and ties on either endpoint are valid BAI entries.
+        index = self.work / "bounded-chunks.bai"
+        spans = [(start, start + 8, 0, 1, 1, 0, None) for start in (8, 16, 24)]
+
+        def write_chunks(chunks):
+            index.write_bytes(
+                b"BAI\x01" + struct.pack("<IIII", 1, 2, 0, len(chunks))
+                + b"".join(struct.pack("<QQ", *chunk) for chunk in chunks)
+                + struct.pack("<IIQQQQIQ", 37450, 2, 8, 32, 3, 0, 1, 8))
+
+        def validate_chunks(deadline):
+            self.api._validate_bai(index, [("ref", 16384)], {0: (0, 32)}, spans,
+                                   {8, 16, 24, 32}, 0, deadline)
+
+        ordered = [(8, 16), (8, 24), (8, 24), (16, 24), (16, 32)]
+        write_chunks(ordered)
+        validate_chunks(time.monotonic() + 10)
+        for label, inverted in (("end within tied start", [(8, 24), (8, 16), (16, 32)]),
+                                ("start", [(16, 32), (8, 24)])):
+            with self.subTest(chunk_order=label):
+                write_chunks(inverted)
+                self.failure("index_validation_failed", lambda: validate_chunks(time.monotonic() + 10))
+
+        # Expire the existing time or RSS allowance during a small, valid bin.
+        # A check only after the bin would produce the same error too late.
+        chunks = [(8, 32)] * 300
+        write_chunks(chunks)
+        original_u64 = self.api._BinaryReader.u64
+        for limit in ("deadline_exceeded", "resource_limit_exceeded"):
+            with self.subTest(chunk_budget=limit):
+                reads = 0
+
+                def counted_u64(reader):
+                    nonlocal reads
+                    reads += 1
+                    return original_u64(reader)
+
+                def clock():
+                    return 2.0 if reads >= 10 and limit == "deadline_exceeded" else 0.0
+
+                def rss():
+                    return self.api.MAX_PARENT_RSS + 1 if reads >= 10 and limit == "resource_limit_exceeded" else 0
+
+                with patch.object(self.api._BinaryReader, "u64", counted_u64), \
+                     patch.object(self.api.time, "monotonic", side_effect=clock), \
+                     patch.object(self.api, "_rss", side_effect=rss):
+                    self.failure(limit, lambda: validate_chunks(1.0))
+                self.assertGreaterEqual(reads, 10)
+                self.assertLess(reads, 2 * len(chunks), "Entire bin consumed after the limit changed")
+
         r1, r2 = fixture_pair()
         snapshot = self.snapshot(r1, r2)
         paths, _ = self.vectors(record_vectors(r1, r2))

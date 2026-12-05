@@ -1665,47 +1665,24 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
             allow_cutoff_wait = False
             ambiguous_direct_wait = trace is None and group_pin and leader_may_be_reaped and not reaped
 
-            def can_signal_pin():
-                if cleanup_deadline is None:
-                    return False
-                now = cleanup_time(retry_before=cleanup_deadline)
-                return now is not None and now < cleanup_deadline
-
             for attempt in range(2):
                 if ambiguous_direct_wait:
-                    # No consuming wait has completed in Python. Only a live
-                    # waitable child on the original pin can authorize a stop.
-                    if leader_pin is None:
-                        break
-                    if not can_signal_pin():
+                    now = cleanup_time(retry_before=cleanup_deadline) if cleanup_deadline is not None else None
+                    if now is None or now >= cleanup_deadline:
                         require_retirement_time = True
                         break
                     try:
-                        status = os.waitid(os.P_PIDFD, leader_pin, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-                    except (OSError, KeyboardInterrupt, SystemExit) as pin_error:
-                        note_cleanup_failure("leader_pidfd_proof", pin_error)
-                        break
-                    if status is not None:
-                        break
-                    if not can_signal_pin():
-                        require_retirement_time = True
-                        break
-                    try:
-                        # start_new_session made this child its session and group
-                        # leader. The kernel signals that pinned group directly.
+                        # The proved group-scoped pidfd still addresses its
+                        # original members even if wait4 consumed the leader.
                         signal.pidfd_send_signal(leader_pin, signal.SIGKILL, None, _PIDFD_SIGNAL_PROCESS_GROUP)
+                    except ProcessLookupError:
+                        pass  # No signalable member. Prove retirement separately.
                     except (KeyboardInterrupt, SystemExit) as pin_error:
                         note_cleanup_failure("signal_group", pin_error)
                         require_retirement_time = True
                         continue
                     except (OSError, _Failure) as pin_error:
                         note_cleanup_failure("signal_group", pin_error)
-                        if isinstance(pin_error, OSError) and pin_error.errno == errno.EINVAL and can_signal_pin():
-                            # Older kernels support only the exact leader.
-                            try:
-                                signal.pidfd_send_signal(leader_pin, signal.SIGKILL)
-                            except (OSError, KeyboardInterrupt, SystemExit) as leader_error:
-                                note_cleanup_failure("leader_pidfd_retry", leader_error)
                     break
                 try:
                     signal_owned_group(signal.SIGKILL)
@@ -3431,12 +3408,24 @@ def _bai_record_covered(bins, item):
 
 
 def _validate_bai(path, contigs, blocks, spans, boundaries, no_coordinate, deadline):
+    _remaining(deadline)
     raw = _read_bounded(path, MAX_BAI_BYTES, "index_validation_failed")
     reader = _BinaryReader(raw)
     _require(reader.take(4) == b"BAI\x01" and reader.u32() == len(contigs), "index_validation_failed")
+    since_check = 0
+
+    def budgeted(items):
+        nonlocal since_check
+        for item in items:
+            since_check += 1
+            if since_check == 256:
+                _remaining(deadline)
+                since_check = 0
+            yield item
+
     by_ref = defaultdict(list)
     span_starts, span_ends = {}, {}
-    for item in spans:
+    for item in budgeted(spans):
         span_starts[item[0]], span_ends[item[1]] = item, item
         if item[2] >= 0:
             by_ref[item[2]].append(item)
@@ -3453,7 +3442,8 @@ def _validate_bai(path, contigs, blocks, spans, boundaries, no_coordinate, deadl
         nbin = reader.u32()
         _require(nbin <= 37451, "index_validation_failed")
         normal, metadata, seen = {}, None, set()
-        for _ in range(nbin):
+        chunk_first = chunk_last = None
+        for _ in budgeted(range(nbin)):
             bid, count = reader.u32(), reader.u32()
             _require(bid <= 37450 and bid != 37449 and bid not in seen
                      and count <= (len(raw) - reader.pos) // 16, "index_validation_failed")
@@ -3464,7 +3454,7 @@ def _validate_bai(path, contigs, blocks, spans, boundaries, no_coordinate, deadl
                 metadata = (virtual(begin), virtual(end), mapped, unmapped)
             else:
                 chunks = []
-                for _ in range(count):
+                for _ in budgeted(range(count)):
                     begin, end = reader.u64(), reader.u64()
                     a, b = virtual(begin), virtual(end)
                     _require(begin < end and a < b, "index_validation_failed")
@@ -3474,46 +3464,54 @@ def _validate_bai(path, contigs, blocks, spans, boundaries, no_coordinate, deadl
                              and bid in _containing_bins(first_record[3], first_record[3] + first_record[4])
                              and bid in _containing_bins(last_record[3], last_record[3] + last_record[4]),
                              "index_validation_failed")
-                    chunks.append((a, b))
-                _require(chunks == sorted(chunks), "index_validation_failed")
+                    chunk = (a, b)
+                    _require(not chunks or chunks[-1] <= chunk, "index_validation_failed")
+                    if not chunks or chunks[-1] != chunk:
+                        chunks.append(chunk)
+                        chunk_first = a if chunk_first is None else min(chunk_first, a)
+                        chunk_last = b if chunk_last is None else max(chunk_last, b)
                 normal[bid] = chunks
         count = reader.u32()
         _require(count <= 2**17 and count <= (length + 16383) // 16384, "index_validation_failed")
-        linear = [reader.u64() for _ in range(count)]
-        # Match the pinned BAI loader: preserve leading zeros and fill later gaps
-        # from the right, leaving trailing zeros without a later offset unchanged.
-        first_nonzero = next((i for i, value in enumerate(linear) if value), len(linear))
-        for window in range(len(linear) - 1, first_nonzero, -1):
-            if linear[window - 1] == 0:
-                linear[window - 1] = linear[window]
-        linear_positions = [virtual(value) if value else None for value in linear]
-        nonzero = [value for value in linear_positions if value is not None]
-        _require(nonzero == sorted(nonzero), "index_validation_failed")
-        # A query may start in any earlier window and still overlap a record.
-        linear_prefix_max, largest = [], None
-        for value in linear_positions:
-            if value is not None:
-                largest = value if largest is None else max(largest, value)
-            linear_prefix_max.append(largest)
+        linear_bounds = []
+        first_offset = last_offset = None
+        first_window = count
+        for window in budgeted(range(count)):
+            value = reader.u64()
+            position = virtual(value) if value else None
+            linear_bounds.append(position)
+            if position is not None:
+                _require(last_offset is None or last_offset <= position, "index_validation_failed")
+                if first_offset is None:
+                    first_window, first_offset = window, position
+                last_offset = position
+        # The loader fills interior gaps from the right. For prefix queries,
+        # trailing gaps retain the last offset and leading gaps stay unset.
+        following = last_offset
+        for window in budgeted(range(count - 1, first_window, -1)):
+            if linear_bounds[window] is None:
+                linear_bounds[window] = following
+            else:
+                following = linear_bounds[window]
         placed = by_ref[rid]
-        mapped = sum(not (item[5] & 4) for item in placed)
-        unmapped = len(placed) - mapped
-        chunks = [chunk for values in normal.values() for chunk in values]
         if placed:
-            _require(metadata is not None and chunks and metadata[2:] == (mapped, unmapped),
+            first, last = placed[0][:2]
+            mapped = 0
+            for item in budgeted(placed):
+                first, last = min(first, item[0]), max(last, item[1])
+                mapped += not (item[5] & 4)
+            _require(metadata == (first, last, mapped, len(placed) - mapped)
+                     and (first, last) == (chunk_first, chunk_last)
+                     and (first_offset is None or first <= first_offset <= last_offset <= last),
                      "index_validation_failed")
-            first, last = min(x[0] for x in placed), max(x[1] for x in placed)
-            _require(metadata[:2] == (first, last)
-                     and metadata[:2] == (min(x[0] for x in chunks), max(x[1] for x in chunks))
-                     and all(first <= x <= last for x in nonzero), "index_validation_failed")
             for item in placed:
                 start, _, _, pos, width, _, _ = item
                 _remaining(deadline)
                 _require(_bai_record_covered(normal, item), "index_validation_failed")
                 # Placed unmapped records also have one-base index spans.
                 last_window = (pos + width - 1) >> 14
-                _require(last_window < len(linear), "index_validation_failed")
-                bound = linear_prefix_max[last_window]
+                _require(last_window < len(linear_bounds), "index_validation_failed")
+                bound = linear_bounds[last_window]
                 _require(bound is None or bound <= start, "index_validation_failed")
         else:
             _require(not normal and metadata is None and count == 0, "index_validation_failed")
@@ -3522,6 +3520,7 @@ def _validate_bai(path, contigs, blocks, spans, boundaries, no_coordinate, deadl
     effective_no_coordinate = reader.u64() if remaining else 0
     _require(effective_no_coordinate == no_coordinate, "index_validation_failed")
     _require(reader.pos == len(raw), "index_validation_failed")
+    _remaining(deadline)
 
 
 def _validate_alignment_outputs(snapshot, *, contigs, read_group, sam_path: Path,
