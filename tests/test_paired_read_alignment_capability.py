@@ -2299,12 +2299,12 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         class Guard:
             executable_fd, loader_fd = 71, 72
 
+        pid = 42001
+        usage = SimpleNamespace(ru_maxrss=0, ru_utime=0, ru_stime=0)
         for window in ('available', 'expired', 'oversleep', 'lost-status', 'long-pass'):
             with self.subTest(window=window), ExitStack() as mocks:
                 work = self.work / ('trace-retirement-' + window)
                 work.mkdir()
-                pid = 42001
-                usage = SimpleNamespace(ru_maxrss=0, ru_utime=0, ru_stime=0)
                 trace = self.api._RuntimeTrace.__new__(self.api._RuntimeTrace)
                 workers = {pid+1} if window == 'long-pass' else set()
                 trace.tids, trace.owned_tids = set(workers), set(workers)
@@ -2370,6 +2370,68 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 self.assertEqual(failure['unreaped_leader_pid'], None if leader_seen else pid)
                 self.assertEqual(receipt['exit_code'], -signal.SIGKILL if leader_seen else None)
                 self.assertEqual(len(pauses), {'expired': 1, 'available': 2, 'oversleep': 2}.get(window, 0))
+
+        # The trace cannot observe any other child before its leader is registered.
+        for window in ('popen', 'before registration', 'partial registration'):
+            with self.subTest(trace_handoff=window), ExitStack() as mocks:
+                work = self.work / window
+                work.mkdir()
+                primary = KeyboardInterrupt(window)
+                trace = self.api._RuntimeTrace.__new__(self.api._RuntimeTrace)
+                trace.leader = trace.leader_exit = trace.leader_usage = None
+                trace.tids, trace.owned_tids, trace.created_tracees = set(), set(), 0
+                register = trace.start
+
+                def interrupt(signum, frame):
+                    raise primary
+
+                def launch(*args, **kwargs):
+                    if window == 'popen':
+                        signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+                    return child
+
+                def start(child_pid):
+                    self.assertEqual(child_pid, pid)
+                    if window == 'popen':
+                        register(child_pid)
+                        return
+                    if window == 'partial registration':
+                        trace.leader = child_pid
+                        trace.tids.add(child_pid)
+                        trace.owned_tids.add(child_pid)
+                    raise primary
+
+                stream = SimpleNamespace(fileno=self.fail, close=lambda: None)
+                child = SimpleNamespace(pid=pid, stdout=stream, stderr=stream)
+                previous = signal.signal(signal.SIGINT, interrupt)
+                mocks.callback(signal.signal, signal.SIGINT, previous)
+                mocks.enter_context(patch.object(self.api, '_RuntimeGuard', Guard))
+                mocks.enter_context(patch.object(self.api.fcntl, 'fcntl', return_value=255))
+                mocks.enter_context(patch.object(self.api, '_RuntimeTrace', return_value=trace))
+                registered = mocks.enter_context(patch.object(trace, 'start', side_effect=start))
+                mocks.enter_context(patch.object(trace, 'receipt', side_effect=lambda: {
+                    'tracees_created': trace.created_tracees, 'remaining_tracees': len(trace.tids)}))
+                mocks.enter_context(patch.object(trace, 'close'))
+                mocks.enter_context(patch.object(self.api.subprocess, 'Popen', side_effect=launch))
+                group = mocks.enter_context(patch.object(self.api, '_signal_group'))
+                signal_tid = mocks.enter_context(patch.object(os, 'kill'))
+                wait = mocks.enter_context(patch.object(os, 'wait4', side_effect=[
+                    (pid, signal.SIGKILL, usage), ChildProcessError()]))
+                with self.assertRaises(KeyboardInterrupt) as caught:
+                    self.api._run_native(['/proc/self/fd/71'], cwd=work, deadline=time.monotonic()+5,
+                        limits=self.small_limits(), stdout_path=work/'out', stderr_path=work/'err',
+                        runtime_guard=Guard())
+                self.assertIs(caught.exception, primary)
+                self.assertIs(signal.getsignal(signal.SIGINT), interrupt)
+                registered.assert_called_once_with(pid)
+                group.assert_called_once_with(pid, signal.SIGKILL)
+                signal_tid.assert_called_once_with(pid, signal.SIGKILL)
+                self.assertEqual([entry.args for entry in wait.call_args_list],
+                                 [(-pid, os.WNOHANG | trace._WALL)] * 2)
+                self.assertTrue(trace.retirement_verified)
+                receipt = json.loads((work/'out.receipt.json').read_bytes())
+                self.assertEqual((receipt['status'], receipt['exit_code']), ('FAIL', -signal.SIGKILL))
+                self.assertEqual(receipt['runtime_binding'], {'tracees_created': 1, 'remaining_tracees': 0})
 
     def test_traced_retirement_preserves_pause_cancellation_at_clock_checks(self):
         for interrupted_read, expired in ((1, False), (2, False), (1, True), (2, True), ("every", False)):
@@ -2930,7 +2992,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 trace.tids, trace.owned_tids = set(), set()
                 trace.leader_exit, trace.leader_usage = None, None
                 now, consumed = 100, False
-                group_error, tid_error = KeyboardInterrupt("group stop"), SystemExit("TID stop")
+                tid_error = SystemExit("TID stop")
                 signals, waits = [], []
                 delivered = set()
 
@@ -2979,14 +3041,14 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                      patch.object(trace, "close"), patch.object(self.api.fcntl, "fcntl", return_value=255), \
                      patch.object(self.api.subprocess, "Popen", return_value=proc), patch.object(self.api.os, "set_blocking"), \
                      patch.object(self.api.selectors, "DefaultSelector"), patch.object(self.api.os, "wait4", side_effect=wait), \
-                     patch.object(self.api, "_signal_group", side_effect=group_error) as group, \
+                     patch.object(self.api, "_signal_group") as group, \
                      patch.object(self.api.os, "kill", side_effect=stop), \
                      patch.object(self.api, "time", SimpleNamespace(monotonic=lambda: now, sleep=pause)), \
-                     self.assertRaises(KeyboardInterrupt) as caught:
+                     self.assertRaises(SystemExit) as caught:
                     self.api._run_native(["/proc/self/fd/71"], cwd=work, deadline=end, limits=self.small_limits(),
                         stdout_path=work/"out", stderr_path=work/"err", runtime_guard=Guard())
-                self.assertIs(caught.exception, group_error)
-                group.assert_called_once_with(leader, signal.SIGKILL)
+                self.assertIs(caught.exception, tid_error)
+                group.assert_not_called()
                 self.assertEqual(signals.count(leader), 1 if outcome == "expired" else 2)
                 self.assertLessEqual(signals.count(worker), 1)
                 if outcome != "expired":
@@ -3176,11 +3238,13 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                     trace._cleanup_status(leader, 0, usage, self.fail, self.fail)
                     raise primary
 
-                def signal_group(pid, sig):
+                retire = trace.kill_and_reap
+
+                def retire_at_window(deadline):
                     nonlocal now
-                    self.assertEqual((pid, sig), (leader, signal.SIGKILL))
+                    self.assertEqual(deadline, cutoff)
                     now = cutoff if window == 'expired entry' else cutoff - 1
-                    raise OSError('group signal failed')  # Require a separate cleanup receipt in every case.
+                    return retire(deadline)
 
                 def wait(target, flags):
                     nonlocal now, pending
@@ -3215,15 +3279,18 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 mocks.enter_context(patch.object(self.api.selectors, 'DefaultSelector'))
                 mocks.enter_context(patch.object(self.api.os, 'set_blocking'))
                 mocks.enter_context(patch.object(trace, 'drain', side_effect=drain))
-                mocks.enter_context(patch.object(trace, 'receipt', return_value={}))
+                mocks.enter_context(patch.object(trace, 'kill_and_reap', side_effect=retire_at_window))
+                # Keep a cleanup receipt even when the empty-group proof succeeds.
+                mocks.enter_context(patch.object(trace, 'receipt', side_effect=OSError('binding receipt')))
                 mocks.enter_context(patch.object(trace, 'close'))
-                mocks.enter_context(patch.object(self.api, '_signal_group', side_effect=signal_group))
+                numeric = mocks.enter_context(patch.object(self.api, '_signal_group'))
                 mocks.enter_context(patch.object(self.api, 'time', SimpleNamespace(monotonic=clock, sleep=self.fail)))
                 group_wait = mocks.enter_context(patch.object(self.api.os, 'wait4', side_effect=wait))
                 with self.assertRaises(KeyboardInterrupt) as caught:
                     self.api._run_native(['/proc/self/fd/71'], cwd=work, deadline=120, limits=self.small_limits(),
                                          stdout_path=work/'out', stderr_path=work/'err', runtime_guard=Guard())
                 self.assertIs(caught.exception, primary)
+                numeric.assert_not_called()
                 group_wait.assert_called_once_with(-leader, os.WNOHANG | trace._WALL)
                 receipt = json.loads((work/'out.receipt.json').read_bytes())
                 self.assertEqual((receipt['status'], receipt['exit_code']), ('FAIL', 0))
@@ -3238,9 +3305,10 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
 
     def test_leader_pin_handoff_closes_acquired_fd_before_propagating_sigint(self):
         pid = 42001
-        for interrupt_restore, fail_close in ((False, False), (True, True)):
-            with self.subTest(interrupt_restore=interrupt_restore, fail_close=fail_close):
-                work = self.work/str(fail_close)
+        for window, interrupt_restore, fail_close in (
+                ("popen", False, False), ("pin", False, False), ("pin", True, True)):
+            with self.subTest(window=window, interrupt_restore=interrupt_restore, fail_close=fail_close):
+                work = self.work / f"{window}-{fail_close}"
                 work.mkdir()
                 first = KeyboardInterrupt("pin handoff")
                 second = SystemExit("SIGINT during restoration")
@@ -3263,8 +3331,14 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                     nonlocal pin
                     self.assertEqual(target, pid)
                     pin = os.open(os.devnull, os.O_RDONLY)
-                    signal.raise_signal(signal.SIGINT)
+                    if window == "pin":
+                        signal.raise_signal(signal.SIGINT)
                     return pin
+
+                def launch(*args, **kwargs):
+                    if window == "popen":
+                        signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+                    return child
 
                 def close(fd):
                     nonlocal pin_closed
@@ -3281,10 +3355,10 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 mask = signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
                 try:
                     with patch.object(signal, "signal", side_effect=install_handler), \
-                         patch.object(self.api.subprocess, "Popen", return_value=child), \
+                         patch.object(self.api.subprocess, "Popen", side_effect=launch), \
                          patch.object(os, "pidfd_open", side_effect=open_pin), patch.object(os, "close", side_effect=close), \
                          patch.object(self.api, "_signal_group") as stop, \
-                         patch.object(os, "wait4", return_value=(pid, signal.SIGKILL, usage)), \
+                         patch.object(os, "wait4", return_value=(pid, signal.SIGKILL, usage)) as wait, \
                          patch.object(self.api, "_group_usage", return_value=(0, 0, [])), \
                          self.assertRaises(KeyboardInterrupt) as caught:
                         self.api._run_native([sys.executable, "-c", "pass"], cwd=work, deadline=time.monotonic()+5,
@@ -3293,6 +3367,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                     self.assertIs(signal.getsignal(signal.SIGINT), interrupt)
                     self.assertNotIn(signal.SIGINT, signal.pthread_sigmask(signal.SIG_BLOCK, ()))
                     stop.assert_called_once_with(pid, signal.SIGKILL)
+                    wait.assert_called_once_with(-pid, os.WNOHANG)
                     self.assertTrue(pin_closed, "returned leader pin remained open after cancellation")
                     self.assertEqual(delivered, [signal.SIGINT] * (2 if interrupt_restore else 1))
                     receipt = json.loads((work/"out.receipt.json").read_bytes())
@@ -3571,7 +3646,18 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                         first, second = KeyboardInterrupt("group signal"), SystemExit("clock")
                         initial = self.api._Failure("deadline_exceeded")
                         sent, reads, waits, scans, tid_signals = [], [], [], [], []
+                        trace_after_exit = traced and already_reaped
+                        retirement_deadlines = []
                         def clock():
+                            if retirement_deadlines:
+                                reads.append(None)
+                                self.assertLessEqual(len(reads), 12, "unbounded retirement clock retries")
+                                if outcome == "unavailable" and len(reads) <= 2:
+                                    raise second
+                                if outcome in ("recovered", "at_cutoff") and len(reads) == 1:
+                                    raise second
+                                return (101 if outcome == "recovered" else
+                                        cutoff + 1 if outcome == "past_cutoff" else cutoff)
                             if not sent:
                                 return 100
                             reads.append(None)
@@ -3594,6 +3680,10 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                             sent.append((group, signum))
                             raise first if len(sent) == 1 else second
                         def wait(target, flags):
+                            if retirement_deadlines:
+                                self.assertEqual((target, flags), (-pid, os.WNOHANG | trace._WALL))
+                                waits.append(target)
+                                raise ChildProcessError
                             if not sent:
                                 self.assertEqual((target, flags), (pid, os.WNOHANG))
                                 return pid, 0, usage
@@ -3627,7 +3717,22 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                         m.enter_context(patch.object(self.api.os, "set_blocking"))
                         m.enter_context(patch.object(self.api.os, "wait4", side_effect=wait))
                         m.enter_context(patch.object(self.api.os, "kill", side_effect=lambda *args: tid_signals.append(args)))
-                        m.enter_context(patch.object(self.api, "_signal_group", side_effect=stop))
+                        numeric = m.enter_context(patch.object(self.api, "_signal_group", side_effect=stop))
+                        if not traced:
+                            pins = []
+
+                            def open_pin(child_pid):
+                                self.assertEqual(child_pid, pid)
+                                pins.append(os.open(os.devnull, os.O_RDONLY))
+                                return pins[-1]
+
+                            def send_pin(fd, sig, info, flags):
+                                self.assertEqual((fd, info, flags),
+                                                 (pins[0], None, self.api._PIDFD_SIGNAL_PROCESS_GROUP))
+                                stop(pid, sig)
+
+                            m.enter_context(patch.object(os, "pidfd_open", side_effect=open_pin))
+                            m.enter_context(patch.object(signal, "pidfd_send_signal", side_effect=send_pin))
                         m.enter_context(patch.object(self.api, "_group_usage", side_effect=members))
                         m.enter_context(patch.object(self.api, "time", SimpleNamespace(monotonic=clock, sleep=self.fail)))
                         if traced:
@@ -3637,14 +3742,37 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                             m.enter_context(patch.object(trace, "drain", side_effect=drain))
                             m.enter_context(patch.object(trace, "receipt", return_value={}))
                             m.enter_context(patch.object(trace, "close"))
-                            retire = m.enter_context(patch.object(trace, "kill_and_reap", wraps=trace.kill_and_reap))
-                        with self.assertRaises(KeyboardInterrupt) as caught:
+                            original_retire = trace.kill_and_reap
+                            def retire_trace(deadline, **kwargs):
+                                if trace_after_exit:
+                                    retirement_deadlines.append(deadline)
+                                return original_retire(deadline, **kwargs)
+                            retire = m.enter_context(patch.object(trace, "kill_and_reap", side_effect=retire_trace))
+                        expected = (second if outcome in ("recovered", "unavailable", "at_cutoff")
+                                    else initial) if trace_after_exit else first
+                        with self.assertRaises(type(expected)) as caught:
                             self.api._run_native(["/proc/self/fd/71"], cwd=work, deadline=cutoff,
                                 limits=self.small_limits(), stdout_path=work/"out", stderr_path=work/"err",
                                 runtime_guard=Guard() if traced else None)
+                        self.assertIs(caught.exception, expected)
+                        if trace_after_exit:
+                            numeric.assert_not_called()
+                            self.assertEqual(tid_signals, [])
+                            self.assertEqual(retirement_deadlines, [cutoff])
+                            self.assertEqual(waits, [] if outcome == "unavailable" else [-pid])
+                            self.assertEqual(trace.retirement_verified, outcome != "unavailable")
+                            receipt = json.loads((work/"out.receipt.json").read_bytes())
+                            self.assertEqual((receipt["status"], receipt["diagnostic"], receipt["exit_code"]),
+                                             ("FAIL", initial.code, 0))
+                            if expected is second:
+                                failure = receipt["cleanup_failure"]
+                                self.assertEqual(failure["reaping_verified"], outcome != "unavailable")
+                                self.assertIsNone(failure["unreaped_leader_pid"])
+                            continue
                         recovered = outcome == "recovered" or (
                             outcome == "known_cutoff" and not traced and not already_reaped)
-                        self.assertIs(caught.exception, first)
+                        if already_reaped:
+                            numeric.assert_not_called()
                         self.assertEqual(sent, [(pid, signal.SIGKILL)] * (
                             2 if outcome == "second_signal_interrupted" else 1))
                         self.assertEqual(waits, [-pid] * ((2 if traced else 1) if recovered else 0))
@@ -3662,9 +3790,11 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
     def test_untraced_expired_entry_confirms_group_after_adopted_wait(self):
         pid, worker = 42001, 42002
         usage = SimpleNamespace(ru_maxrss=0, ru_utime=0, ru_stime=0)
-        for outcome in ('empty', 'survivor', 'interrupted', 'timely', 'wait_crosses', 'scan_crosses'):
-            with self.subTest(outcome=outcome):
-                work = self.work / outcome
+        cases = [(outcome, True) for outcome in
+                 ('empty', 'survivor', 'interrupted', 'timely', 'wait_crosses', 'scan_crosses')]
+        for outcome, have_pin in [*cases, ('empty', False)]:
+            with self.subTest(outcome=outcome, have_pin=have_pin):
+                work = self.work / f"{outcome}-{have_pin}"
                 work.mkdir()
                 stream = SimpleNamespace(fileno=lambda: 0, close=lambda: None)
                 proc = SimpleNamespace(pid=pid, stdout=stream, stderr=stream)
@@ -3697,9 +3827,20 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                     if outcome == 'scan_crosses':
                         clock[0] = 106.035
                     return 0, 0, [worker+1] if outcome == 'survivor' else []
+                acquired = []
+
+                def open_pin(child):
+                    self.assertEqual(child, pid)
+                    if not have_pin:
+                        raise OSError(self.api.errno.ENOSYS, 'pidfd unavailable')
+                    acquired.append(os.open(os.devnull, os.O_RDONLY))
+                    return acquired[-1]
+
                 with patch.object(self.api.subprocess, 'Popen', return_value=proc), \
                      patch.object(self.api.selectors, 'DefaultSelector') as selectors, \
-                     patch.object(self.api.os, 'set_blocking'), patch.object(self.api, '_signal_group'), \
+                     patch.object(self.api.os, 'set_blocking'), patch.object(self.api, '_signal_group') as numeric, \
+                     patch.object(os, 'pidfd_open', side_effect=open_pin), \
+                     patch.object(signal, 'pidfd_send_signal') as pinned, \
                      patch.object(self.api.os, 'wait4', side_effect=wait), \
                      patch.object(self.api, '_group_usage', side_effect=members), \
                      patch.object(self.api.time, 'monotonic', side_effect=lambda: clock[0]), \
@@ -3710,6 +3851,16 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                     with self.assertRaises(KeyboardInterrupt if outcome == 'interrupted' else self.api._Failure) as caught:
                         self.api._run_native([sys.executable, '-c', 'pass'], cwd=work, deadline=130,
                             limits=self.small_limits(wall=1), stdout_path=work/'out', stderr_path=work/'err')
+                numeric.assert_not_called()
+                if have_pin:
+                    delivered = [args.args for args in pinned.call_args_list]
+                    self.assertGreaterEqual(len(delivered), 1)
+                    self.assertEqual(delivered[0], (acquired[0], signal.SIGTERM, None,
+                                                    self.api._PIDFD_SIGNAL_PROCESS_GROUP))
+                    self.assertTrue(all(args == (acquired[0], signal.SIGKILL, None,
+                                                 self.api._PIDFD_SIGNAL_PROCESS_GROUP) for args in delivered[1:]))
+                else:
+                    pinned.assert_not_called()
                 self.assertEqual(waits, [(pid, 101), (-pid, entry)])
                 normal_scans = [101] if early else [101, entry]
                 self.assertEqual(scans, normal_scans + ([] if outcome in ('interrupted', 'wait_crosses') else [entry]))
@@ -6348,7 +6499,8 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                                 cleanup_error=None, signal_error=None, close_error=None,
                                 empty_tracked=False, traced=True, wait_mode="timeout",
                                 wait_error=None, group_mode="empty", leader_already_reaped=False,
-                                shutdown_timeout=False, adopted_order=(), pipe_close_error=None):
+                                shutdown_timeout=False, adopted_order=(), pipe_close_error=None,
+                                fail_during_registration=False):
             self.counter += 1
             work = self.work / ("constructed-supervision-" + str(self.counter))
             work.mkdir()
@@ -6357,7 +6509,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
             usage = SimpleNamespace(ru_maxrss=0, ru_utime=0.0, ru_stime=0.0)
             trace = SimpleNamespace(
                 leader=None, leader_exit=None, leader_usage=None, complete=False,
-                tids=set(), owned_tids=set(), pending={})
+                tids=set(), owned_tids=set(), pending={}, created_tracees=0)
             state = SimpleNamespace(trace=trace, stages=[], waits=[], wait_times=[],
                                     sleep_delays=[], launches=0, group_observations=[],
                                     wait_children=[], cleanup_deadlines=[], signal_observations=[],
@@ -6372,6 +6524,8 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 trace.leader = child
                 trace.tids.update((pid, worker))
                 trace.owned_tids.update(trace.tids)
+                if fail_during_registration:
+                    raise error
 
             def drain():
                 drains[0] += 1
@@ -6717,7 +6871,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                         "diagnostic": "native_execution_failed",
                         "errno": cleanup_error.errno if isinstance(cleanup_error, OSError) else None,
                     }])
-                    self.assertEqual(state.stages, ["signal_group", "kill_and_reap", "trace_close"])
+                    self.assertEqual(state.stages, ["kill_and_reap", "trace_close"])
                     self.assertEqual(state.launches, 1)
 
         with self.subTest(cleanup_failure="empty_known_tracees_does_not_prove_group_empty"):
@@ -6738,7 +6892,8 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
             with self.subTest(cleanup_stages=stages):
                 error = self.api._Failure("deadline_exceeded")
                 invoke, work, state = constructed_command(
-                    error, signal_error=OSError(5, "Constructed signal failure") if "signal_group" in stages else None,
+                    error, fail_during_registration=True,
+                    signal_error=OSError(5, "Constructed signal failure") if "signal_group" in stages else None,
                     cleanup_error=self.api._Failure("native_execution_failed") if "kill_and_reap" in stages else None,
                     close_error=OSError(5, "Constructed close failure") if "trace_close" in stages else None)
                 with self.assertRaises(self.api._Failure) as caught:
@@ -7079,6 +7234,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
         live_clock = time.monotonic
 
         def captured_wait4(pid, options):
+            self.assertEqual(options, os.WNOHANG)
             with launch_lock:
                 try:
                     observed = original_wait4(pid, options)

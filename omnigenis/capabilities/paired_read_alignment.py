@@ -1343,6 +1343,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
     effective_deadline = min(deadline, started + wall)
     environment["OMNIGENIS_NATIVE_DEADLINE"] = repr(effective_deadline)
     proc, usage, code, trace = None, None, None, None
+    trace_registered = False
     initiating_error = None
     reaped, killed_at, last_disk = False, None, started
     leader_may_be_reaped = False
@@ -1353,6 +1354,18 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
     retirement_cancellation = None
     cleanup_deadline = None
     remaining_group_member_ids, group_exit_verified = None, False
+
+    def signal_owned_group(signum):
+        if not reaped and not leader_may_be_reaped and (trace is None or trace.leader_exit is None):
+            # The unconsumed session leader still reserves this numeric group ID.
+            _signal_group(proc.pid, signum)
+        elif reaped and leader_pin is not None and members != []:
+            # Once wait4 consumed the leader, only the original kernel handle
+            # can address its surviving group, even if the number is reused.
+            try:
+                signal.pidfd_send_signal(leader_pin, signum, None, _PIDFD_SIGNAL_PROCESS_GROUP)
+            except ProcessLookupError:
+                pass
 
     def note_cleanup_failure(stage, error):
         nonlocal retirement_cancellation, omitted_errors
@@ -1398,48 +1411,50 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
             except OSError:
                 raise _Failure("executor_unavailable") from None
             _remaining(effective_deadline)
-            proc = subprocess.Popen(bootstrap_argv, cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False,
-                                    start_new_session=True, pass_fds=pass_fds)
-            if trace is not None:
-                trace.start(proc.pid)
-            else:
-                # Pin before our first consuming wait. A later lookup by PID
-                # cannot recover this identity after an interrupted wait4.
-                # Python runs SIGINT handlers on the main thread even if a
-                # different thread receives the OS signal. Defer its handler
-                # through the store so the finalizer always owns a returned fd.
-                previous = signal.getsignal(signal.SIGINT)
-                defer = threading.current_thread() is threading.main_thread() and callable(previous)
-                pending = None
+            # Popen can already own a child while reading its exec-status pipe.
+            # Keep exceptions from the main thread's SIGINT handler pending until
+            # this frame owns the result. The child's signal mask stays unchanged.
+            previous = signal.getsignal(signal.SIGINT)
+            defer = threading.current_thread() is threading.main_thread() and callable(previous)
+            pending = None
+            handoff = "native_launch"
 
-                def defer_interrupt(signum, frame):
-                    nonlocal pending
-                    try:
-                        previous(signum, frame)
-                    except BaseException as interrupt:
-                        if pending is None:
-                            pending = interrupt
-                        else:
-                            note_cleanup_failure("leader_pidfd_handoff", interrupt)
-
+            def defer_interrupt(signum, frame):
+                nonlocal pending
                 try:
-                    if defer:
-                        signal.signal(signal.SIGINT, defer_interrupt)
+                    previous(signum, frame)
+                except BaseException as interrupt:
+                    if pending is None:
+                        pending = interrupt
+                    else:
+                        note_cleanup_failure(handoff + "_handoff", interrupt)
+
+            try:
+                if defer:
+                    signal.signal(signal.SIGINT, defer_interrupt)
+                proc = subprocess.Popen(bootstrap_argv, cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False,
+                                        start_new_session=True, pass_fds=pass_fds)
+                if trace is not None:
+                    handoff = "trace_registration"
+                    trace.start(proc.pid)
+                    trace_registered = True
+                else:
+                    handoff = "leader_pidfd"
                     try:
                         leader_pin = os.pidfd_open(proc.pid)
                     except OSError:
                         pass  # Without the pin, ambiguous retirement still refuses a retry.
-                finally:
-                    if defer:
-                        try:
-                            signal.signal(signal.SIGINT, previous)
-                        except BaseException as restore_error:
-                            if pending is None:
-                                raise
-                            note_cleanup_failure("leader_pidfd_restore", restore_error)
-                        if pending is not None:
-                            raise pending
+            finally:
+                if defer:
+                    try:
+                        signal.signal(signal.SIGINT, previous)
+                    except BaseException as restore_error:
+                        if pending is None:
+                            raise
+                        note_cleanup_failure(handoff + "_restore", restore_error)
+                    if pending is not None:
+                        raise pending
             for stream, target, name, maximum in (
                 (proc.stdout, out, "stdout_bytes", limits.stdout_bytes),
                 (proc.stderr, err, "stderr_bytes", limits.stderr_bytes),
@@ -1478,6 +1493,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                         pid, wait_status, child_usage = os.wait4(proc.pid, os.WNOHANG)
                         leader_may_be_reaped = bool(pid)
                         if pid:
+                            members = None  # A pre-wait sample cannot establish that the group is empty now.
                             reaped, just_reaped, usage = True, True, child_usage
                             proc.returncode = os.waitstatus_to_exitcode(wait_status)
                             receipt["exit_code"] = proc.returncode
@@ -1496,12 +1512,15 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     if _owned_size(cwd, index_view=index_view) > limits.disk_bytes or shutil.disk_usage(cwd).free < limits.free_disk_bytes:
                         code = code or "resource_limit_exceeded"
                     last_disk = time.monotonic()
+                if code and reaped and trace is not None and trace.tids:
+                    # Retire the remaining tracees while the cleanup budget is available.
+                    raise _Failure(code)
                 if code and killed_at is None:
                     killed_at = time.monotonic()
                     cleanup_deadline = killed_at + 5
-                    _signal_group(proc.pid, signal.SIGTERM)
+                    signal_owned_group(signal.SIGTERM)
                 if killed_at is not None and time.monotonic() - killed_at > 1:
-                    _signal_group(proc.pid, signal.SIGKILL)
+                    signal_owned_group(signal.SIGKILL)
                 if reaped and not selector.get_map() and not members and (trace is None or not trace.tids):
                     break
                 if cleanup_deadline is not None and time.monotonic() >= cleanup_deadline:
@@ -1585,7 +1604,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                                 note_cleanup_failure("leader_pidfd_retry", leader_error)
                     break
                 try:
-                    _signal_group(proc.pid, signal.SIGKILL)
+                    signal_owned_group(signal.SIGKILL)
                 except (KeyboardInterrupt, SystemExit) as cleanup_error:
                     note_cleanup_failure("signal_group", cleanup_error)
                     # A second attempt is safe while this unreaped direct child
@@ -1605,6 +1624,13 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
             if trace is not None:
                 try:
                     _require(cleanup_deadline is not None, "native_execution_failed")
+                    if not trace_registered:
+                        # start() performs no waits. Popen still owns this live
+                        # or waitable leader, including a bootstrap at a ptrace stop.
+                        trace.leader = proc.pid
+                        trace.tids.add(proc.pid)
+                        trace.owned_tids.add(proc.pid)
+                        trace.created_tracees = max(trace.created_tracees, len(trace.owned_tids))
                     if require_retirement_time:
                         trace.kill_and_reap(cleanup_deadline, require_time_on_entry=True)
                     else:
