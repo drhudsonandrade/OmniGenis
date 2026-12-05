@@ -3371,6 +3371,89 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 if window == "unavailable":
                     self.assertEqual(read.call_count, 2)
 
+        worker, pidfd = adopted, 73
+        for gap in ("before consume", "after consume", "before bookkeeping", "still running"):
+            with self.subTest(worker_wait=gap), ExitStack() as mocks:
+                trace = self.api._RuntimeTrace.__new__(self.api._RuntimeTrace)
+                trace.leader, trace.leader_exit = leader, None
+                trace.tids, trace.owned_tids = {leader, worker}, {leader, worker}
+                trace.pending, trace.created_tracees = {}, 2
+                states = {leader: "running", worker: "running" if gap == "still running" else "terminal"}
+                cancelled = KeyboardInterrupt(gap)
+                signaled, recovered = [], []
+                retiring = False
+
+                def kill(tid, sig):
+                    self.assertEqual(sig, signal.SIGKILL)
+                    self.assertNotEqual(states[tid], "collected", "A collected TID is no longer signalable")
+                    signaled.append(tid)
+                    states[tid] = "terminal"
+
+                def waitid(kind, ident, flags):
+                    if kind == os.P_PGID:
+                        self.assertEqual(ident, leader)
+                        tid = worker if states[worker] == "terminal" else leader
+                    elif kind == os.P_PIDFD:
+                        self.assertEqual(ident, pidfd)
+                        tid = worker
+                    else:
+                        self.assertEqual(kind, os.P_PID)
+                        tid = ident
+                    if states[tid] != "terminal":
+                        return None
+                    if not flags & os.WNOWAIT:
+                        self.assertEqual(kind, os.P_PIDFD)
+                        recovered.append(tid)
+                        states[tid] = "collected"
+                    return SimpleNamespace(si_pid=tid, si_code=os.CLD_KILLED, si_status=signal.SIGKILL)
+
+                def wait4(tid, flags):
+                    if states[tid] == "running":
+                        return 0, 0, None
+                    self.assertEqual(states[tid], "terminal")
+                    if tid == worker and not retiring and gap == "before consume":
+                        raise cancelled
+                    states[tid] = "collected"
+                    if tid == worker and not retiring and gap == "after consume":
+                        raise cancelled
+                    return tid, signal.SIGKILL, None
+
+                def clock():
+                    nonlocal clock_reads
+                    clock_reads += 1
+                    self.assertLess(clock_reads, 80)
+                    return 100 + clock_reads / 100
+
+                clock_reads = 0
+                mocks.enter_context(patch.object(self.api.time, "monotonic", side_effect=clock))
+                mocks.enter_context(patch.object(self.api.os, "waitid", side_effect=waitid))
+                mocks.enter_context(patch.object(self.api.os, "wait4", side_effect=wait4))
+                mocks.enter_context(patch.object(self.api.os, "kill", side_effect=kill))
+                mocks.enter_context(patch.object(self.api, "_signal_group", side_effect=kill))
+                mocks.enter_context(patch.object(self.api, "_group_usage", side_effect=lambda pgid: (
+                    0, 0, [tid for tid, state in states.items() if state != "collected"])))
+                mocks.enter_context(patch.object(Path, "read_text", return_value=f"Tgid:\t{worker}\n"))
+                mocks.enter_context(patch.object(self.api.os, "pidfd_open", return_value=pidfd))
+                mocks.enter_context(patch.object(self.api.os, "getpgid", return_value=leader))
+                close_fd = mocks.enter_context(patch.object(self.api.os, "close"))
+                if gap == "still running":
+                    self.assertEqual(trace.drain(), 0)
+                else:
+                    with patch.object(trace, "_status", side_effect=cancelled), \
+                         self.assertRaises(KeyboardInterrupt) as caught:
+                        trace.drain()
+                    self.assertIs(caught.exception, cancelled)
+                retiring = True
+                trace.kill_and_reap(cutoff)
+                self.assertTrue(trace.retirement_verified)
+                self.assertEqual(trace.leader_exit, -signal.SIGKILL)
+                self.assertEqual(states, {leader: "collected", worker: "collected"})
+                self.assertFalse(trace.tids)
+                self.assertEqual(worker in signaled, gap == "still running")
+                self.assertEqual(recovered, [worker] if gap == "before consume" else [])
+                if recovered:
+                    close_fd.assert_called_once_with(pidfd)
+
     def test_traced_empty_group_receipt_preserves_expired_entry_proof(self):
         class Guard:
             executable_fd, loader_fd = 71, 72
@@ -5820,8 +5903,10 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
             self.assertEqual(binding["required_seals"], 15)
             self.assertEqual(receipt["pass_fds"], [row["fd"], targets[name]])
 
+    @unittest.skipUnless(os.environ.get("OMNIGENIS_QUALIFY_PINNED_RUNTIME") == "1",
+                         "Set OMNIGENIS_QUALIFY_PINNED_RUNTIME=1 to qualify the pinned loader and libc")
     def test_t09b_owned_nonzero_exit_refuses(self):
-        """Qualified live runtime control; select this node for the exact loader/libc checks."""
+        """Qualify the live loader and libc when explicitly requested."""
         wanted = self.require_pinned_runtime()
         guard = self.pinned_runtime_fixture(wanted)
         self.failure("native_execution_failed",
@@ -9972,12 +10057,14 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
         # Only the final seal rename admitted within the shared allowance may
         # complete after its cutoff. Earlier expiry still produces one refusal.
         original_save_terminal = self.api._save_terminal
-        for mode in ("expires_before_terminal_admission", "terminal_rename_finishes_late"):
+        for mode in ("expires_before_terminal_admission", "result_unlink_denied",
+                     "workspace_becomes_readonly", "terminal_rename_finishes_late"):
             with self.subTest(terminal_deadline_boundary=mode):
                 clock = [time.monotonic()]
                 initial_time = clock[0]
                 shared_cutoff = initial_time + shared_deadline_seconds
                 admitted_at, observed_deadlines = [], []
+                denied_result_unlinks, replacement_attempts = [], []
 
                 def timing_observation(resources, workspace, deadline, profiles):
                     observed_deadlines.append(("observation", deadline))
@@ -10004,9 +10091,25 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                         if mode == "terminal_rename_finishes_late":
                             clock[0] = shared_cutoff + 1
                     renamed = original_rename(src, dst, *args, **kwargs)
-                    if Path(dst).name == "result.json" and mode == "expires_before_terminal_admission":
+                    if Path(dst).name == "result.json" and mode != "terminal_rename_finishes_late":
                         clock[0] = shared_cutoff + 1
                     return renamed
+
+                def timing_unlink(path, *args, **kwargs):
+                    if clock[0] > shared_cutoff and path.parent == control_workspaces[-1]:
+                        if path.name == "result.json" and mode in ("result_unlink_denied", "workspace_becomes_readonly"):
+                            denied_result_unlinks.append(json.loads(path.read_bytes())["canonical_status"])
+                            raise PermissionError("Constructed unsealed result removal denial")
+                        if mode == "workspace_becomes_readonly" and path.exists():
+                            raise OSError(30, "Constructed read-only workspace")
+                    return original_unlink(path, *args, **kwargs)
+
+                def timing_write(path, value, **kwargs):
+                    if kwargs.get("replace") and path.name == "result.json":
+                        replacement_attempts.append(value["canonical_status"])
+                    if mode == "workspace_becomes_readonly" and clock[0] > shared_cutoff:
+                        raise OSError(30, "Constructed read-only workspace")
+                    return original_private_json(path, value, **kwargs)
 
                 with ExitStack() as stack:
                     stack.enter_context(patch.object(self.api, "_observe_resources", side_effect=timing_observation))
@@ -10018,6 +10121,8 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     stack.enter_context(patch.object(self.api.time, "monotonic", side_effect=lambda: clock[0]))
                     stack.enter_context(patch.object(self.api, "_save_terminal", side_effect=timing_save))
                     stack.enter_context(patch.object(self.api.os, "rename", side_effect=timing_rename))
+                    stack.enter_context(patch.object(Path, "unlink", new=timing_unlink))
+                    stack.enter_context(patch.object(self.api, "_private_json", side_effect=timing_write))
                     finalized = self.api.align_paired_fastq(
                         r1, r2, bound_profile(r1, r2), execution_profile=execution_profile(),
                         resources=self.unused_resources())
@@ -10039,6 +10144,13 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     self.assertFalse(committed_valid(workspace))
                     self.assertEqual(exported["canonical_payload"]["diagnostics"],
                                      [{"code": "deadline_exceeded"}])
+                if mode in ("result_unlink_denied", "workspace_becomes_readonly"):
+                    self.assertEqual(denied_result_unlinks, ["VALID"])
+                    self.assertEqual(replacement_attempts, ["INVALID"])
+                if mode == "workspace_becomes_readonly":
+                    self.assertEqual(json.loads((workspace / "result.json").read_bytes())["canonical_status"], "VALID")
+                    self.assertFalse((workspace / "terminal.json").exists())
+                    continue
                 self.assertEqual(json.loads((workspace / "result.json").read_text()), exported)
                 terminal = json.loads((workspace / "terminal.json").read_text())
                 self.assertEqual(terminal["status"], exported["canonical_status"])

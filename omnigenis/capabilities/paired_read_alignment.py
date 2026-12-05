@@ -1028,7 +1028,7 @@ class _RuntimeTrace:
 
     def _status(self, tid, status, usage):
         if os.WIFEXITED(status) or os.WIFSIGNALED(status):
-            self.tids.remove(tid)
+            self.tids.discard(tid)
             self.pending.pop(tid, None)
             code = os.waitstatus_to_exitcode(status)
             if tid == self.leader:
@@ -1146,12 +1146,8 @@ class _RuntimeTrace:
             if report is None:
                 return 0, 0, None
             target = report.si_pid
-        if target != self.leader:
-            if target not in self.tids:
-                return self._wait_discovered(target, flags, time_left)
-            if time_left is not None:
-                _require(time_left(), "native_execution_failed")
-            return os.wait4(target, flags)
+        if target != self.leader and target not in self.tids:
+            return self._wait_discovered(target, flags, time_left)
         # Select only stops here. A trace stop may become a terminal exit
         # between a peek and a consuming wait4.
         report = os.waitid(os.P_PID, target, flags | os.WEXITED | os.WSTOPPED | os.WNOWAIT)
@@ -1172,6 +1168,12 @@ class _RuntimeTrace:
         _require(report.si_code in (os.CLD_EXITED, os.CLD_KILLED, os.CLD_DUMPED), "native_execution_failed")
         if time_left is not None:
             _require(time_left(), "native_execution_failed")
+        if target != self.leader:
+            # An exit peek still reserves this TID. Drop numeric signal authority
+            # before consuming the exit. If interrupted first, the retained
+            # group can rediscover the pending status and verify its ownership.
+            self.tids.discard(target)
+            return os.wait4(target, flags)
         # The terminal leader still reserves its session and group number.
         # Under SIGKILL no concurrent fork can outlive the post-signal census.
         members = set(_group_usage(target)[2])
@@ -3969,6 +3971,7 @@ def _save_terminal(workspace, result, started, *, replace=False, deadline=None, 
     is final; no refusal-capable acceptance check follows it.
     """
     _require(not replace or not result.is_valid, "promotion_failed")
+    result_replaced = False
     if result.is_valid:
         _require(deadline is not None and maximum is not None
                  and not (workspace / "result.json").exists()
@@ -3979,16 +3982,27 @@ def _save_terminal(workspace, result, started, *, replace=False, deadline=None, 
             # Seal removal is mandatory before touching another canonical document.
             (workspace / "terminal.json").unlink(missing_ok=True)
             cleanup_error, cancellation_error, notes = None, None, []
+            result_unlink_error = None
             for name in ("result.json", "result.pending", "terminal.pending",
                          "result.json.replacement", "terminal.json.replacement"):
                 try:
                     (workspace / name).unlink(missing_ok=True)
                 except BaseException as error:
-                    if cleanup_error is None:
+                    if name == "result.json" and isinstance(error, OSError):
+                        result_unlink_error = error
+                    elif cleanup_error is None:
                         cleanup_error = error
                     if cancellation_error is None and isinstance(error, (KeyboardInterrupt, SystemExit)):
                         cancellation_error = error
                     notes.append("_save_terminal.unlink_" + name + ": " + type(error).__name__[:64])
+            if result_unlink_error is not None and cancellation_error is None:
+                # The seal is gone. A refused unlink can still permit atomic replacement.
+                try:
+                    _private_json(workspace / "result.json", result.to_dict(), replace=True)
+                    result_replaced = True
+                except Exception as error:
+                    cleanup_error = result_unlink_error
+                    notes.append("_save_terminal.replace_result: " + type(error).__name__[:64])
             if cancellation_error is not None:
                 cleanup_error = cancellation_error
             if cleanup_error is not None:
@@ -4001,7 +4015,8 @@ def _save_terminal(workspace, result, started, *, replace=False, deadline=None, 
                     pass
                 raise cleanup_error
         result_path, terminal_path = workspace / "result.json", workspace / "terminal.json"
-    _private_json(result_path, result.to_dict())
+    if not result_replaced:
+        _private_json(result_path, result.to_dict())
     _private_json(terminal_path, {
         "capability_id": CAPABILITY_ID,
         "status": result.to_dict()["canonical_status"],
