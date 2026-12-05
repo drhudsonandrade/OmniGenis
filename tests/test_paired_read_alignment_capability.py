@@ -5685,6 +5685,30 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
         paths, _ = self.vectors(records)
         self.assertEqual(self.validate(snapshot, paths)["primary"], 6)
 
+        # The sorted BAM and both readbacks agree. Only the source @SQ varies.
+        plain_header = header
+        name, length = CONTIGS[0]
+        sq = f"@SQ\tSN:{name}\tLN:{length}".encode()
+        uri = b"\tUR:file:fixture-A"
+
+        def sorted_header_with_uri(*args, **kwargs):
+            return plain_header(*args, **kwargs).replace(sq + b"\n", sq + uri + b"\n", 1)
+
+        with patch(__name__ + ".header", new=sorted_header_with_uri):
+            with_uri, _ = self.vectors(records)
+        original_source = paths["sam_path"].read_bytes()
+        reordered = f"@SQ\tLN:{length}\tSN:{name}".encode() + uri
+        for source_sq, derived, valid in ((reordered, with_uri, True),
+                                          (sq, with_uri, False),
+                                          (sq + uri, paths, False),
+                                          (sq + b"\tUR:file:fixture-B", with_uri, False)):
+            with self.subTest(source_sq=source_sq, sorted_has_uri=derived is with_uri):
+                derived["sam_path"].write_bytes(original_source.replace(sq + b"\n", source_sq + b"\n", 1))
+                if valid:
+                    self.assertEqual(self.validate(snapshot, derived)["primary"], 6)
+                else:
+                    self.failure("header_reference_mismatch", lambda: self.validate(snapshot, derived))
+
         # Source SAM and physical BAM carry distinct binary32 identities even
         # when the full and indexed SAM readbacks print the same six digits.
         adjacent = struct.unpack("<f", bytes.fromhex("0100003f"))[0]
@@ -7226,6 +7250,29 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     with patch.object(self.api, "_rss", return_value=self.api.MAX_PARENT_RSS - len(packed) + 1):
                         self.failure("resource_limit_exceeded", lambda: decoder(raw))
                     self.assertEqual(decoder(raw), (("Za", "B", (subtype, packed)),))
+
+        # Padding consumes no query bases but every retained operation uses memory.
+        raw = b"1M" + b"1P" * 256
+        expected = ((1, "M"),) + ((1, "P"),) * 256
+        self.assertEqual(self.api._cigar_ops(raw), expected)
+        original_integer = self.api._integer
+        for completed_ops, headroom in ((0, 1), (0, 8192), (256, 1),
+                                        (len(expected), sys.getsizeof(expected) - 1)):
+            with self.subTest(cigar_memory_after=completed_ops, headroom=headroom):
+                parsed = 0
+
+                def parse_length(*args, **kwargs):
+                    nonlocal parsed
+                    parsed += 1
+                    return original_integer(*args, **kwargs)
+
+                def rss():
+                    return self.api.MAX_PARENT_RSS - headroom if parsed >= completed_ops else 0
+
+                with patch.object(self.api, "_rss", side_effect=rss), \
+                        patch.object(self.api, "_integer", side_effect=parse_length):
+                    self.failure("resource_limit_exceeded", lambda: self.api._cigar_ops(raw))
+                self.assertEqual(parsed, completed_ops)
 
         # Resource sampling reads usage only after establishing group ownership.
         owned_pid, unrelated_pid, vanished_pid, pgid = 41001, 41002, 41003, 41000
@@ -10523,12 +10570,46 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     self.assertEqual(terminal["artifact_ids"], [])
                     self.assertFalse(list(workspace.glob("*.pending")))
 
-        for mode in ("success", "optional_log_failure", "late_size", "late_deadline",
+        real_verify_bindings, real_open_read, real_rss = (
+            self.api._verify_output_bindings, self.api._open_read, self.api._rss)
+        for mode in ("success", "joint_artifact_limit", "artifact_overhead_limit",
+                     "optional_log_failure", "late_size", "late_deadline",
                      "size_cleanup_denied", "deadline_cleanup_denied", "interrupted_commit",
                      "canonical_refusal_failure"):
             clock = [time.monotonic()]
             success_written = [False]
             failures = {"optional": 0, "cleanup": 0, "commit": 0, "canonical": 0}
+
+            final_artifacts, payload_reads = {}, []
+
+            def observe_final_bindings(bindings, deadline):
+                real_verify_bindings(bindings, deadline)
+                if any(path.name == "alignment.bam.bai" for path in bindings):
+                    for path, binding in bindings.items():
+                        if path.name in ("alignment.bam", "alignment.bam.bai"):
+                            final_artifacts[path] = binding["size_bytes"]
+
+            def artifact_rss(pid=None):
+                if final_artifacts and pid is None:
+                    headroom = sum(final_artifacts.values())
+                    if mode == "joint_artifact_limit":
+                        headroom -= 1
+                    elif mode == "success":
+                        headroom += 1024 * 1024
+                    return self.api.MAX_PARENT_RSS - headroom
+                return real_rss(pid)
+
+            def observe_payload_reads(path, maximum, code):
+                stream = real_open_read(path, maximum, code)
+                if path in final_artifacts:
+                    read = stream.read
+
+                    def tracked_read(size):
+                        payload_reads.append((path.name, size))
+                        return read(size)
+
+                    stream.read = tracked_read
+                return stream
 
             def controlled_private_json(path, value, **kwargs):
                 if path.name == "promotion-refusal.json" and mode == "optional_log_failure":
@@ -10573,6 +10654,10 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 stack.enter_context(patch.object(self.api, "_run_native",
                                                 side_effect=AssertionError("No native unit execution")))
                 stack.enter_context(patch.object(self.api.time, "monotonic", side_effect=lambda: clock[0]))
+                if mode in ("success", "joint_artifact_limit", "artifact_overhead_limit"):
+                    stack.enter_context(patch.object(self.api, "_verify_output_bindings", new=observe_final_bindings))
+                    stack.enter_context(patch.object(self.api, "_open_read", new=observe_payload_reads))
+                    stack.enter_context(patch.object(self.api, "_rss", new=artifact_rss))
                 stack.enter_context(patch.object(self.api, "_private_json", side_effect=controlled_private_json))
                 stack.enter_context(patch.object(self.api, "_owned_size", side_effect=controlled_owned_size))
                 stack.enter_context(patch.object(Path, "unlink", new=controlled_unlink))
@@ -10584,6 +10669,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
             exported = finalized.to_dict()
             if mode == "success":
                 self.assertTrue(finalized.is_valid)
+                self.assertEqual(payload_reads, [("alignment.bam", len(bam)), ("alignment.bam.bai", len(bai))])
                 self.assertTrue(committed_valid(workspace))
                 self.assertEqual(finalized.artifacts, first.artifacts)
                 self.assertFalse((workspace / "promotion-refusal.json").exists())
@@ -10622,6 +10708,10 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 self.assertFalse(finalized.is_valid)
                 self.assertEqual(finalized.artifacts, ())
                 self.assertIsNone(sealed_success(workspace))
+            if mode in ("joint_artifact_limit", "artifact_overhead_limit"):
+                self.assertEqual(len(final_artifacts), 2)
+                self.assertEqual(payload_reads, [], "Read a final payload before checking joint headroom")
+                self.assertEqual(exported["canonical_payload"]["diagnostics"], [{"code": "resource_limit_exceeded"}])
             if mode in ("size_cleanup_denied", "deadline_cleanup_denied"):
                 self.assertGreater(failures["cleanup"], 0)
                 expected_code = ("resource_limit_exceeded" if mode == "size_cleanup_denied"

@@ -116,7 +116,7 @@ _CODES = frozenset((
 ))
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _TAG = re.compile(r"[A-Za-z][A-Za-z0-9]\Z")
-_CIGAR = re.compile(r"([1-9][0-9]*)([MIDNSHP=X])")
+_CIGAR = re.compile(rb"([1-9][0-9]{0,11})([MIDNSHP=X])")
 _COMPLEMENT = bytes.maketrans(b"=ACMGRSVTWYHKDBN", b"=TGKCYSBAWRDMHVN")
 
 
@@ -2924,6 +2924,7 @@ def _check_header(lines, contigs, read_group, *, sorted_required, normalized):
     _require(lines and sum(len(line) + 1 for line in lines) <= MAX_HEADER_BYTES,
              "header_reference_mismatch")
     sq, groups, programs, hd = [], [], [], []
+    reference = iter(contigs)
     for line in lines:
         kind = line.split(b"\t", 1)[0]
         _require(kind in (b"@HD", b"@SQ", b"@RG", b"@PG"), "header_reference_mismatch")
@@ -2932,14 +2933,15 @@ def _check_header(lines, contigs, read_group, *, sorted_required, normalized):
             _require(set(values) <= {"SN", "LN", "UR"} and "SN" in values and "LN" in values,
                      "header_reference_mismatch")
             length = _integer(values["LN"].encode(), 1, 2**29 - 1, "header_reference_mismatch")
-            sq.append((values["SN"], length))
+            _require(next(reference, None) == (values["SN"], length), "header_reference_mismatch")
+            sq.append(tuple(sorted(values.items())))
         elif kind == b"@RG":
             groups.append(values)
         elif kind == b"@PG":
             programs.append(values)
         else:
             hd.append(values)
-    _require(tuple(sq) == tuple(contigs) and groups == [read_group]
+    _require(next(reference, None) is None and groups == [read_group]
              and len(hd) <= 1 and len(programs) == 1, "header_reference_mismatch")
     if hd:
         _require(hd[0].get("VN") == "1.6", "header_reference_mismatch")
@@ -3057,22 +3059,35 @@ def _cigar_ops(raw, deadline=None):
     if raw == b"*":
         return ()
     _require(len(raw) <= MAX_RECORD_BYTES and raw.isascii(), "malformed_output")
-    text = raw.decode("ascii")
-    operations = []
+    # Count only operation codes. Numeric fields and the accepted ASCII alphabet
+    # cannot overlap, so this sizes the list without first expanding any tokens.
+    if deadline is not None:
+        _remaining(deadline)
+    count = sum(raw.count(op) for op in b"MIDNSHP=X")
+    _require(count, "malformed_output")
+    slots = count * struct.calcsize("P")
+    # Account for the exact-sized list, the final tuple, and every operation.
+    # On pinned 64-bit CPython each pair and its 28-bit PyLong occupy at most
+    # 64 + 32 bytes. The one-character operation strings are cached.
+    pair_bytes = 96
+    tuple_bytes = sys.getsizeof(()) + slots
+    _array_budget(sys.getsizeof([]) + slots + count * pair_bytes + tuple_bytes, deadline)
+    operations = [None] * count
     cursor = query_bases = 0
-    while cursor < len(text):
-        if deadline is not None and len(operations) % 256 == 0:
-            _remaining(deadline)
-        match = _CIGAR.match(text, cursor)
+    for i in range(count):
+        if i % 256 == 0:
+            _array_budget(min(count - i, 256) * pair_bytes, deadline)
+        match = _CIGAR.match(raw, cursor)
         _require(match is not None, "malformed_output")
-        n, op = match.groups()
-        length = _integer(n.encode(), 1, 2**28 - 1)
+        length = _integer(match[1], 1, 2**28 - 1)
+        op = chr(raw[match.end() - 1])
         if op in "MIS=X":
             query_bases += length
             _require(query_bases <= MAX_READ_BASES, "record_out_of_bounds")
-        operations.append((length, op))
+        operations[i] = (length, op)
         cursor = match.end()
-    _require(operations, "malformed_output")
+    _require(cursor == len(raw), "malformed_output")
+    _array_budget(tuple_bytes, deadline)
     return tuple(operations)
 
 
@@ -4068,6 +4083,32 @@ def _verify_output_bindings(bindings, deadline):
         _require(observed == expected, "promotion_failed")
 
 
+def _read_bound_artifacts(bam_path, bai_path, bindings, deadline):
+    def read_payload(path, stream):
+        _remaining(deadline)
+        before = _fingerprint(os.fstat(stream.fileno()))
+        binding = bindings[path]
+        _require(before == binding["fingerprint"] and before[2] == binding["size_bytes"],
+                 "promotion_failed")
+        raw = stream.read(before[2])
+        _require(len(raw) == before[2] and _fingerprint(os.fstat(stream.fileno())) == before,
+                 "malformed_output")
+        _require(_sha(raw) == binding["sha256"], "promotion_failed")
+        return raw
+
+    with _owned_context(_open_read(bam_path, MAX_BAM_BYTES, "malformed_output"), "bam.close") as bam, \
+            _owned_context(_open_read(bai_path, MAX_BAI_BYTES, "malformed_output"), "bai.close") as bai:
+        # Both bytes objects survive promotion. Charge the actual stream buffers
+        # and room for each bytes header and allocator page rounding before reading.
+        page = os.sysconf("SC_PAGE_SIZE")
+        needed = sys.getsizeof(bam) + sys.getsizeof(bai)
+        for path in (bam_path, bai_path):
+            size = bindings[path]["size_bytes"] + sys.getsizeof(b"")
+            needed += ((size + page - 1) // page) * page
+        _array_budget(needed, deadline)
+        return read_payload(bam_path, bam), read_payload(bai_path, bai)
+
+
 def _final_identity_readback(bindings, observed):
     for path, expected in bindings.items():
         _require(_fingerprint(path.lstat()) == expected["fingerprint"], "promotion_failed")
@@ -4362,10 +4403,7 @@ def align_paired_fastq(
         _verify_snapshot(snapshot, deadline)
         _capacity(workspace, profiles)
         _verify_output_bindings(bindings, deadline)
-        bam_bytes = _read_bounded(bam_path, MAX_BAM_BYTES)
-        bai_bytes = _read_bounded(bai_path, MAX_BAI_BYTES)
-        _require(_sha(bam_bytes) == bindings[bam_path]["sha256"]
-                 and _sha(bai_bytes) == bindings[bai_path]["sha256"], "promotion_failed")
+        bam_bytes, bai_bytes = _read_bound_artifacts(bam_path, bai_path, bindings, deadline)
         _final_identity_readback(bindings, observed)
         _remaining(deadline)
         profile = json.loads(snapshot.profile_json)
