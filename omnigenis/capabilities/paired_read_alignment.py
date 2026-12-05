@@ -847,6 +847,10 @@ def _signal_group(pgid, sig):
 _NATIVE_BOOTSTRAP = (
     "import math,os,resource,select,signal,sys,time\n"
     "cutoff=float(os.environ.pop('OMNIGENIS_NATIVE_DEADLINE'))\n"
+    "with os.fdopen(int(os.environ.pop('OMNIGENIS_NATIVE_READY_FD')),'wb',buffering=0) as ready:\n"
+    " if os.getpgrp()!=os.getpid() or os.getsid(0)!=os.getpid():raise SystemExit(125)\n"
+    " if time.monotonic()>=cutoff:raise SystemExit(124)\n"
+    " if ready.write(b'R')!=1:raise SystemExit(125)\n"
     "with os.fdopen(int(os.environ.pop('OMNIGENIS_NATIVE_START_FD')),'rb',buffering=0) as gate:\n"
     " poll=select.poll();poll.register(gate,select.POLLIN)\n"
     " left=cutoff-time.monotonic()\n"
@@ -1609,19 +1613,30 @@ class _NativeChild:
     returncode: int | None = None
     signal_pin: int | None = None
     launch_error: BaseException | None = None
+    ready_status: object | None = None
+    bootstrap_ready: bool = False
 
     def await_exec(self, deadline):
-        # The supervisor already owns the PID. EOF proves that the bootstrap
-        # exec closed its status descriptor; setup failures write an error.
+        # Exec-status EOF can also mean the child died before creating its
+        # session. Require the bootstrap's separate positive acknowledgement.
         with selectors.DefaultSelector() as selector:
             selector.register(self.exec_status, selectors.EVENT_READ)
             _require(selector.select(_remaining(deadline)), "deadline_exceeded")
             _remaining(deadline)
             _require(not os.read(self.exec_status.fileno(), 1), "native_execution_failed")
         self.exec_status.close()
+        _require(self.ready_status is not None, "native_execution_failed")
+        with selectors.DefaultSelector() as selector:
+            selector.register(self.ready_status, selectors.EVENT_READ)
+            _require(selector.select(_remaining(deadline)), "deadline_exceeded")
+            _remaining(deadline)
+            _require(os.read(self.ready_status.fileno(), 1) == b"R", "native_execution_failed")
+        self.bootstrap_ready = True
+        self.ready_status.close()
 
     def authorize_start(self, signal_pin, deadline):
         # A successful signal-zero probe on this child precedes the one-byte grant.
+        _require(self.bootstrap_ready, "native_execution_failed")
         signal.pidfd_send_signal(signal_pin, 0)
         _remaining(deadline)
         _require(os.write(self.start_writer, b"1") == 1, "native_execution_failed")
@@ -1716,15 +1731,18 @@ def _launch_native(argv, *, cwd, env, pass_fds):
         start_r, start_w = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
         child_ends.callback(os.close, start_r)
         start_owner.callback(os.close, start_w)
-        child = _NativeChild(0, stdout, stderr, status, child_ends, owned, start_w, start_owner)
-        launch_env = {**env, "OMNIGENIS_NATIVE_START_FD": str(start_r)}
+        ready, ready_w = pipe()
+        child = _NativeChild(0, stdout, stderr, status, child_ends, owned, start_w, start_owner,
+                             ready_status=ready)
+        launch_env = {**env, "OMNIGENIS_NATIVE_START_FD": str(start_r),
+                      "OMNIGENIS_NATIVE_READY_FD": str(ready_w)}
         arguments = tuple(os.fsencode(arg) for arg in argv)
         environment = tuple(os.fsencode(k) + b"=" + os.fsencode(v) for k, v in launch_env.items())
         _require(arguments and all(b"\0" not in item for item in (*arguments, *environment)),
                  "native_execution_failed")
         c_argv = (ctypes.c_char_p * (len(arguments) + 1))(*arguments)
         c_envp = (ctypes.c_char_p * (len(environment) + 1))(*environment)
-        keep = tuple(sorted({*pass_fds, status_w, start_r}))
+        keep = tuple(sorted({*pass_fds, status_w, start_r, ready_w}))
         c_keep = (ctypes.c_int * len(keep))(*keep)
         result = (ctypes.c_int * 2)(-1, -1)
 
@@ -1891,7 +1909,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
         if (not reaped and not leader_may_be_reaped
                 and (trace is None or (trace.leader_exit is None and
                                        getattr(trace, "leader_wait_started", False) is not True))):
-            if isinstance(proc, _NativeChild) and not proc.exec_status.closed and signum == signal.SIGKILL:
+            if isinstance(proc, _NativeChild) and not proc.bootstrap_ready and signum == signal.SIGKILL:
                 # Before bootstrap readiness the start grant has never been
                 # issued. Only this direct child can exist, even across setsid.
                 # Its birth pidfd is independent of all process-number reuse.
@@ -2158,9 +2176,10 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     try:
                         if leader_pin is None:
                             leader_pin = os.pidfd_open(proc.pid)
-                        # Signal zero checks group-scoped support without delivering a signal.
-                        signal.pidfd_send_signal(leader_pin, 0, None, _PIDFD_SIGNAL_PROCESS_GROUP)
-                        group_pin = True
+                        # Native children must acknowledge their new session first.
+                        if not isinstance(proc, _NativeChild):
+                            signal.pidfd_send_signal(leader_pin, 0, None, _PIDFD_SIGNAL_PROCESS_GROUP)
+                            group_pin = True
                     except OSError:
                         pass  # Keep the leader waitable when its group cannot be pinned.
             finally:
@@ -2181,8 +2200,8 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                         group_pin = True
                     except OSError:
                         pass  # A leader-only pidfd remains usable on Linux 6.8.
-                # Only the parent can release the waiting bootstrap, after it
-                # owns a usable retirement handle and has observed interpreter exec.
+                # Release only after the bootstrap confirms its own session,
+                # while the supervisor retains a usable retirement handle.
                 proc.authorize_start(proc.signal_pin, effective_deadline)
             for stream, target, name, maximum in (
                 (proc.stdout, out, "stdout_bytes", limits.stdout_bytes),
@@ -2251,6 +2270,10 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     break
                 if cleanup_deadline is not None and time.monotonic() >= cleanup_deadline:
                     raise _Failure(code or "native_execution_failed")
+            # A retained refusal has no successful output to make durable.
+            # Enter cleanup before any additional flush or blocking fsync.
+            if code is not None:
+                raise _Failure(code)
             out.flush()
             err.flush()
             os.fsync(out.fileno())
@@ -3875,8 +3898,14 @@ def _bam_record(reader, contigs, *, deadline=None):
     _require(1 <= lname <= 255 and 0 <= lseq <= MAX_READ_BASES, "record_out_of_bounds")
     name = block.take(lname)
     _require(name.endswith(b"\0") and b"\0" not in name[:-1], "malformed_output")
+    _require(ncigar <= (len(block.data) - block.pos) // 4, "truncated_output")
+    # Use the long-CIGAR per-operation allowance for decoded pairs, list
+    # growth and tuple slots, including fixed headers and RSS page rounding.
+    _array_budget(_payload_pages(ncigar * 128, sys.getsizeof([]) + sys.getsizeof(())), deadline)
     operations = []
-    for _ in range(ncigar):
+    for i in range(ncigar):
+        if i and i % 1024 == 0:
+            _array_budget(0, deadline)
         value = block.u32()
         _require((value & 15) <= 8 and value >> 4 > 0, "malformed_output")
         operations.append((value >> 4, "MIDNSHP=X"[value & 15]))
@@ -3905,6 +3934,7 @@ def _bam_record(reader, contigs, *, deadline=None):
         _require(sum(n for n, op in operations if op in "MDN=X") == placeholder_span
                  and sum(n for n, op in operations if op in "MIS=X") == lseq, "record_out_of_bounds")
         tags = tuple(item for item in tags if item[0] != "CG")
+    _array_budget(_payload_pages(len(operations) * struct.calcsize("P"), sys.getsizeof(())), deadline)
     record = _check_record(_Record(name[:-1], flag, rid, pos, mapq, tuple(operations),
                                   nrid, npos, tlen, sequence, quality, tags), contigs)
     width = sum(n for n, op in record.cigar if op in "MDN=X") if not flag & 4 else 0
