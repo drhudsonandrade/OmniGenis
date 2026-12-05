@@ -3076,15 +3076,11 @@ def _cigar_ops(raw, deadline=None):
     return tuple(operations)
 
 
-def _float_value(value):
-    # The pinned HTSlib text formatter uses six significant digits (%g).
-    # Normalize binary32 and its SAM rendering identically; native text streams
-    # are also compared in full, including all auxiliary values.
+def _float_bytes(value):
     try:
-        v = struct.unpack("<f", struct.pack("<f", float(value)))[0]
+        return struct.pack("<f", float(value))
     except (ValueError, OverflowError, struct.error):
         raise _Failure("malformed_output") from None
-    return format(v, ".6g")
 
 
 _ARRAY_TYPES = {"c": ("<b", -(2**7), 2**7 - 1), "C": ("<B", 0, 2**8 - 1),
@@ -3092,19 +3088,59 @@ _ARRAY_TYPES = {"c": ("<b", -(2**7), 2**7 - 1), "C": ("<B", 0, 2**8 - 1),
                 "i": ("<i", -(2**31), 2**31 - 1), "I": ("<I", 0, 2**32 - 1)}
 
 
-def _sam_tags(parts):
+def _array_budget(size, deadline):
+    if deadline is not None:
+        _require(time.monotonic() < deadline, "deadline_exceeded")
+    _require(size <= MAX_PARENT_RSS - _rss(), "resource_limit_exceeded")
+
+
+def _sam_array(raw, deadline):
+    # Keep packed elements instead of simultaneously retaining split text and Python objects.
+    subtype = raw[5:6].decode("ascii")
+    _require(subtype in _ARRAY_TYPES or subtype == "f", "malformed_output")
+    _require(len(raw) == 6 or raw[6:7] == b",", "malformed_output")
+    count = raw.count(b",", 6)
+    fmt = "<f" if subtype == "f" else _ARRAY_TYPES[subtype][0]
+    width = struct.calcsize(fmt)
+    _array_budget(count * width, deadline)
+    packed = bytearray(count * width)
+    start = 7
+    for i in range(count):
+        if i and i % 1024 == 0:
+            _array_budget(0, deadline)
+        end = raw.find(b",", start)
+        if end < 0:
+            end = len(raw)
+        if subtype == "f":
+            # A long decimal needs scratch space for the token and its conversion.
+            if end - start > 128:
+                _array_budget(2 * (end - start) + 1, deadline)
+            packed[i * width:(i + 1) * width] = _float_bytes(raw[start:end])
+        else:
+            _require(end - start <= 12, "malformed_output")
+            _, lower, upper = _ARRAY_TYPES[subtype]
+            struct.pack_into(fmt, packed, i * width, _integer(raw[start:end], lower, upper))
+        start = end + 1
+    _array_budget(len(packed), deadline)
+    return subtype, bytes(packed)
+
+
+def _sam_tags(parts, deadline=None):
     tags, seen = [], set()
     for raw in parts:
-        values = raw.split(b":", 2)
-        _require(len(values) == 3, "malformed_output")
-        tag, kind, data = (x.decode("ascii") for x in values)
+        _require(len(raw) >= 5 and raw[2:3] == raw[4:5] == b":", "malformed_output")
+        tag, kind = raw[:2].decode("ascii"), raw[3:4].decode("ascii")
         _require(_TAG.fullmatch(tag) and tag not in seen, "malformed_output")
         seen.add(tag)
+        if kind == "B":
+            tags.append((tag, kind, _sam_array(raw, deadline)))
+            continue
+        data = raw[5:].decode("ascii")
         if kind == "i":
             value = _integer(data.encode(), -(2**31), 2**32 - 1)
         elif kind == "f":
             _require(len(data) <= 128, "malformed_output")
-            value = _float_value(data)
+            value = _float_bytes(data)
         elif kind == "A":
             _require(len(data) == 1 and 33 <= ord(data) <= 126, "malformed_output")
             value = data
@@ -3114,15 +3150,6 @@ def _sam_tags(parts):
         elif kind == "H":
             _require(len(data) % 2 == 0 and re.fullmatch("[0-9A-F]*", data), "malformed_output")
             value = data
-        elif kind == "B":
-            items = data.split(",")
-            subtype = items[0]
-            _require(subtype in _ARRAY_TYPES or subtype == "f", "malformed_output")
-            if subtype == "f":
-                value = (subtype, tuple(_float_value(x) for x in items[1:]))
-            else:
-                _, lower, upper = _ARRAY_TYPES[subtype]
-                value = (subtype, tuple(_integer(x.encode(), lower, upper) for x in items[1:]))
         else:
             raise _Failure("malformed_output")
         tags.append((tag, kind, value))
@@ -3197,17 +3224,36 @@ def _parse_sam_record(line, contigs, contig_names, deadline=None):
         _integer(fields[8], -(2**31), 2**31 - 1),
         None if fields[9] == b"*" else fields[9].upper(),
         None if fields[10] == b"*" else fields[10],
-        _sam_tags(fields[11:]),
+        _sam_tags(fields[11:], deadline),
     )
     return _check_record(record, contigs)
 
 
-def _record_hash(r):
+def _record_hash(r, *, readback_deadline=None):
+    # Only a SAM text readback loses precision in the pinned HTSlib %g formatter.
+    tags = []
+    for tag, kind, value in r.tags:
+        if kind == "f":
+            if readback_deadline is not None:
+                value = _float_bytes(format(struct.unpack("<f", value)[0], ".6g"))
+            value = value.hex()
+        elif kind == "B":
+            subtype, packed = value
+            if subtype == "f" and readback_deadline is not None:
+                digest = hashlib.sha256()
+                for i, (number,) in enumerate(struct.iter_unpack("<f", packed)):
+                    if i % 1024 == 0:
+                        _remaining(readback_deadline)
+                    digest.update(_float_bytes(format(number, ".6g")))
+                value = (subtype, digest.hexdigest())
+            else:
+                value = (subtype, _sha(packed))
+        tags.append((tag, kind, value))
     return hashlib.sha256(_canonical([
         r.qname.decode("ascii"), r.flag, r.rid, r.pos, r.mapq, r.cigar,
         r.next_rid, r.next_pos, r.tlen,
         None if r.sequence is None else r.sequence.decode("ascii"),
-        None if r.quality is None else r.quality.decode("ascii"), r.tags,
+        None if r.quality is None else r.quality.decode("ascii"), tags,
     ])).digest()
 
 
@@ -3333,8 +3379,9 @@ class _BgzfReader:
         self.stream.close()
 
 
-def _bam_tags(raw):
+def _bam_tags(raw, deadline=None, *, start=0):
     r, tags, seen = _BinaryReader(raw), [], set()
+    r.pos = start
     while r.pos < len(raw):
         tag, kind = r.take(2).decode("ascii"), r.take(1).decode("ascii")
         _require(_TAG.fullmatch(tag) and tag not in seen, "malformed_output")
@@ -3343,7 +3390,7 @@ def _bam_tags(raw):
             value = r.unpack(_ARRAY_TYPES[kind][0])[0]
             kind = "i"
         elif kind == "f":
-            value = _float_value(r.unpack("<f")[0])
+            value = r.take(4)
         elif kind == "A":
             value = r.take(1).decode("ascii")
             _require(33 <= ord(value) <= 126, "malformed_output")
@@ -3362,8 +3409,8 @@ def _bam_tags(raw):
             fmt = "<f" if subtype == "f" else _ARRAY_TYPES[subtype][0]
             size = struct.calcsize(fmt)
             _require(count <= (len(raw) - r.pos) // size, "truncated_output")
-            values = tuple(x[0] for x in struct.iter_unpack(fmt, r.take(count * size)))
-            value = (subtype, tuple(_float_value(x) for x in values) if subtype == "f" else values)
+            _array_budget(count * size, deadline)
+            value = (subtype, r.take(count * size))
         else:
             raise _Failure("malformed_output")
         tags.append((tag, kind, value))
@@ -3411,7 +3458,7 @@ def _containing_bins(begin, end):
     return values
 
 
-def _bam_record(reader, contigs):
+def _bam_record(reader, contigs, *, deadline=None):
     start = reader.pos
     length_bytes = reader.read(4, at_eof=True)
     if not length_bytes:
@@ -3437,13 +3484,17 @@ def _bam_record(reader, contigs):
     else:
         _require(all(q <= 93 for q in qualities), "malformed_output")
         quality = bytes(q + 33 for q in qualities)
-    tags = _bam_tags(block.take(len(block.data) - block.pos))
+    tags = _bam_tags(block.data, deadline, start=block.pos)
     cg = next((value for tag, kind, value in tags if tag == "CG" and kind == "B"), None)
     if cg is not None and len(operations) == 2 and operations[0] == (lseq, "S") and operations[1][1] == "N":
-        _require(cg[0] == "I" and len(cg[1]) > 65535, "malformed_output")
+        _require(cg[0] == "I" and len(cg[1]) // 4 > 65535, "malformed_output")
+        # Account for the decoded (length, op) pairs and both list and tuple slots.
+        _array_budget((len(cg[1]) // 4) * 128, deadline)
         placeholder_span = operations[1][0]
         operations = []
-        for value in cg[1]:
+        for i, (value,) in enumerate(struct.iter_unpack("<I", cg[1])):
+            if i and i % 1024 == 0:
+                _array_budget(0, deadline)
             _require((value & 15) <= 8 and value >> 4 > 0, "malformed_output")
             operations.append((value >> 4, "MIDNSHP=X"[value & 15]))
         _require(sum(n for n, op in operations if op in "MDN=X") == placeholder_span
@@ -3469,7 +3520,7 @@ def _primary_link(record):
     return record.qname, other, own, bool(record.flag & 2), -record.tlen
 
 
-def _source_sam_proof(snapshot, records):
+def _source_sam_proof(snapshot, records, *, readback_deadline=None):
     """Bind native read blocks to exact input occurrences, retaining all multiplicities."""
     semantic, projected, recoveries = Counter(), Counter(), Counter()
     ordinal, last_mate, primary_seen, first_link = -1, None, False, None
@@ -3500,7 +3551,9 @@ def _source_sam_proof(snapshot, records):
         _require(record.sequence is None or record.sequence == expected_seq, code)
         _require(record.quality is None or record.quality == expected_qual, code)
         projected_key = _record_hash(record)
-        projected[projected_key] += 1
+        view_key = (projected_key if readback_deadline is None
+                    else _record_hash(record, readback_deadline=readback_deadline))
+        projected[view_key] += 1
         # A secondary record may intentionally omit both fields. Never fill it.
         if (not record.flag & 256 and record.quality is None
                 and record.sequence is not None and len(record.sequence) == 1
@@ -3631,7 +3684,7 @@ def _restore_sam_quality_sentinels(snapshot, *, contigs, read_group, sam_path, b
             previous = None
             while True:
                 _remaining(deadline)
-                item = _bam_record(captured, contigs)
+                item = _bam_record(captured, contigs, deadline=deadline)
                 if item is None:
                     break
                 record, _ = item
@@ -3901,7 +3954,8 @@ def _validate_alignment_outputs(snapshot, *, contigs, read_group, sam_path: Path
     try:
         source = _iter_sam(sam_path, contigs, read_group, deadline, contig_names=contig_names)
         source_header = next(source)
-        source_records, projected_records, recoveries = _source_sam_proof(snapshot, source)
+        source_records, projected_records, recoveries = _source_sam_proof(
+            snapshot, source, readback_deadline=deadline)
         indexed = _iter_sam(indexed_path, contigs, read_group, deadline, sorted_required=True,
                             contig_names=contig_names)
         indexed_header = next(indexed)
@@ -3922,20 +3976,20 @@ def _validate_alignment_outputs(snapshot, *, contigs, read_group, sam_path: Path
         previous = None
         while True:
             _remaining(deadline)
-            item = _bam_record(physical, contigs)
+            item = _bam_record(physical, contigs, deadline=deadline)
             if item is None:
                 break
             record, span = item
             decoded = next(native, None)
-            if decoded is not None and record != decoded:
+            _require(decoded is not None, "malformed_output")
+            decoded_key = _record_hash(decoded)
+            if _record_hash(record, readback_deadline=deadline) != decoded_key:
                 projected = replace(record, quality=None)
-                key = _record_hash(projected)
                 _require(record.quality == b"*" and record.sequence is not None
-                         and len(record.sequence) == 1 and decoded == projected,
+                         and len(record.sequence) == 1
+                         and _record_hash(projected, readback_deadline=deadline) == decoded_key,
                          "malformed_output")
-                _consume_record(recoveries, key, "malformed_output")
-            else:
-                _require(decoded is not None, "malformed_output")
+                _consume_record(recoveries, _record_hash(projected), "malformed_output")
             key = (record.rid if record.rid >= 0 else len(contigs), record.pos)
             _require(previous is None or previous <= key, "coordinate_order_mismatch")
             previous = key

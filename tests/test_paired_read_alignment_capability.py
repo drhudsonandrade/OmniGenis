@@ -5685,6 +5685,38 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
         paths, _ = self.vectors(records)
         self.assertEqual(self.validate(snapshot, paths)["primary"], 6)
 
+        # Source SAM and physical BAM carry distinct binary32 identities even
+        # when the full and indexed SAM readbacks print the same six digits.
+        adjacent = struct.unpack("<f", bytes.fromhex("0100003f"))[0]
+        records[0]["tags"].extend([("Zf", "f", adjacent), ("Za", "B", ("f", [adjacent, -0.0, adjacent]))])
+        source, _ = self.vectors(records)
+        for changed in (None, "scalar", "array"):
+            with self.subTest(changed_float=changed):
+                physical = copy.deepcopy(records)
+                if changed == "scalar":
+                    physical[0]["tags"][-2] = ("Zf", "f", 0.5)
+                elif changed == "array":
+                    physical[0]["tags"][-1] = ("Za", "B", ("f", [adjacent, -0.0, 0.5]))
+                paths, _ = self.vectors(physical)
+                paths["sam_path"] = source["sam_path"]
+                for view in ("decoded_path", "indexed_path"):
+                    text = paths[view].read_bytes().replace(str(adjacent).encode(), b"0.5")
+                    paths[view].write_bytes(text)
+                if changed is None:
+                    self.assertEqual(self.validate(snapshot, paths)["primary"], 6)
+                else:
+                    self.failure("primary_accounting_mismatch", lambda: self.validate(snapshot, paths))
+
+        # A wrong readback may itself round to the expected display value.
+        # Check the observed value, including when its bits match physical BAM.
+        for view, diagnostic in (("decoded_path", "malformed_output"), ("indexed_path", "index_validation_failed")):
+            with self.subTest(incorrect_readback=view):
+                paths, _ = self.vectors(records)
+                for name in ("decoded_path", "indexed_path"):
+                    if name != view:
+                        paths[name].write_bytes(paths[name].read_bytes().replace(str(adjacent).encode(), b"0.5"))
+                self.failure(diagnostic, lambda: self.validate(snapshot, paths))
+
     def test_t06_changed_owned_snapshot_refuses(self):
         snapshot = self.snapshot()
         before = snapshot.r1_path.read_bytes()
@@ -7183,6 +7215,18 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
 
 
     def test_t14a_owned_child_memory_exhaustion_refuses(self):
+        # The declared record fits. The decoded auxiliary payload exceeds the
+        # remaining adapter RSS allowance by one byte in either input format.
+        for subtype, fmt, items in (("i", "i", [2, -1, 2]), ("f", "f", [0.25, -0.0, 0.25])):
+            packed = struct.pack("<3" + fmt, *items)
+            sam = ("Za:B:" + subtype + "," + ",".join(map(str, items))).encode()
+            bam = b"ZaB" + subtype.encode() + struct.pack("<I", len(items)) + packed
+            for decoder, raw in ((self.api._sam_tags, [sam]), (self.api._bam_tags, bam)):
+                with self.subTest(auxiliary=subtype, decoder=decoder.__name__):
+                    with patch.object(self.api, "_rss", return_value=self.api.MAX_PARENT_RSS - len(packed) + 1):
+                        self.failure("resource_limit_exceeded", lambda: decoder(raw))
+                    self.assertEqual(decoder(raw), (("Za", "B", (subtype, packed)),))
+
         # Resource sampling reads usage only after establishing group ownership.
         owned_pid, unrelated_pid, vanished_pid, pgid = 41001, 41002, 41003, 41000
         fields = ["S"] + ["0"] * 12
@@ -8675,7 +8719,6 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 owned_token, stale_token = object(), object()
                 kernel_reaped, allow_retirement, fallback_started = (
                     threading.Event(), threading.Event(), threading.Event())
-                fallback_done = threading.Event()
                 fake_calls, owner_errors, stale_claims = [], [], []
 
                 def fake_signal_group(pid, signum):
@@ -8705,8 +8748,6 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                             fake_ownership.wait(fake_proc, stale_token, fake_proc.pid, constructed_last_wait)
                     except BaseException as error:
                         owner_errors.append(error)
-                    finally:
-                        fallback_done.set()
 
                 owner_actor = threading.Thread(target=owned_wait_then_retire, daemon=True)
                 fallback_actor = threading.Thread(target=stale_fallback, daemon=True)
@@ -8722,10 +8763,11 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 try:
                     owner_actor.start()
                     self.assertTrue(kernel_reaped.wait(2), "Constructed last wait was not reached")
+                    if fake_ownership.lock.acquire(blocking=False):
+                        fake_ownership.lock.release()
+                        self.fail("Owner released the registry lock at the last-wait barrier")
                     fallback_actor.start()
                     self.assertTrue(fallback_started.wait(2), "Constructed fallback did not start")
-                    self.assertFalse(fallback_done.wait(0.01),
-                                     "Fallback bypassed the held reap-to-retirement lock")
                 finally:
                     allow_retirement.set()
                     if owner_actor.ident is not None:
@@ -9148,15 +9190,20 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
             self.counter += 1
             group_number = self.counter
 
+            check_leader_only = not late_registration and not graceful_control
+
             def actor():
                 # Assertions in the forked actor must reach the watchdog;
                 # unittest's parent result object cannot cross this boundary.
                 self._outcome = None
                 group_capable = live_owned_group(late_registration, group_number, graceful_control=graceful_control)
-                if group_capable and not late_registration and not graceful_control:
+                if group_capable and check_leader_only:
                     self.assertFalse(live_owned_group(False, group_number, force_leader_only=True))
 
-            outcome, recovered = _run_fixture_watchdog(actor)
+            # Each route has its own startup and post-arm cutoffs. The outer
+            # watchdog also allows time to retire the fixture for each route.
+            watchdog_budget = 24 * (2 if check_leader_only else 1)
+            outcome, recovered = _run_fixture_watchdog(actor, budget=watchdog_budget)
             self.assertEqual((outcome, recovered), ("pass", 0),
                              "Fixture watchdog intervened; product cleanup was not proved")
 
@@ -10309,20 +10356,35 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 finally:
                     native_streams = pristine_streams
 
-        # Only a matching canonical result and final terminal digest constitute
-        # a committed success. Pending documents remain uncommitted evidence.
+        # Test the seal separately on refusal. A missing BAM or BAI must not
+        # conceal an incorrectly committed VALID result.
         original_private_json = self.api._private_json
         original_owned_size = self.api._owned_size
         original_unlink = Path.unlink
         original_rename = self.api.os.rename
 
+        def sealed_success(workspace):
+            if not (workspace / "result.json").is_file() or not (workspace / "terminal.json").is_file():
+                return None
+            stored = json.loads((workspace / "result.json").read_bytes())
+            terminal = json.loads((workspace / "terminal.json").read_bytes())
+            if (stored["canonical_status"] == terminal["status"] == "VALID"
+                    and terminal["result_sha256"] == digest(canonical(stored))):
+                return stored, terminal
+            return None
+
         def committed_valid(workspace):
-            if not (workspace / "result.json").exists() or not (workspace / "terminal.json").exists():
+            documents = sealed_success(workspace)
+            if documents is None:
                 return False
-            stored = json.loads((workspace / "result.json").read_text())
-            terminal = json.loads((workspace / "terminal.json").read_text())
-            return (stored["canonical_status"] == terminal["status"] == "VALID"
-                    and terminal["result_sha256"] == digest(canonical(stored)))
+            stored, terminal = documents
+            alignment = stored["canonical_payload"]["accepted_alignment"]
+            artifacts = ((workspace / "alignment.bam", alignment["bam_artifact"]),
+                         (workspace / "alignment.bam.bai", alignment["bai_artifact"]))
+            if terminal.get("artifact_ids") != [manifest["artifact_id"] for _, manifest in artifacts]:
+                return False
+            return all(path.is_file() and self.api.verify_artifact_bytes(manifest, path.read_bytes()).passed
+                       for path, manifest in artifacts)
 
         # Refusal persistence is best effort after an initiating failure.
         # A partial result without a terminal seal is never saved success.
@@ -10362,7 +10424,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                         promotion.assert_not_called()
                         workspace = refusal_workspaces[0]
                         self.assertFalse((workspace / "terminal.json").exists())
-                        self.assertFalse(committed_valid(workspace))
+                        self.assertIsNone(sealed_success(workspace))
                         self.assertFalse((workspace / "promotion-refusal.json").exists())
                         if write_name == "result.json":
                             self.assertFalse((workspace / "result.json").exists())
@@ -10406,7 +10468,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     self.assertEqual(len(refusal_workspaces), 1)
                     promotion.assert_not_called()
                     workspace = refusal_workspaces[0]
-                    self.assertFalse(committed_valid(workspace))
+                    self.assertIsNone(sealed_success(workspace))
                     self.assertFalse((workspace / "result.pending").exists())
                     self.assertFalse((workspace / "terminal.pending").exists())
                     self.assertFalse((workspace / "promotion-refusal.json").exists())
@@ -10453,7 +10515,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                                      else "malformed_output")
                     self.assertEqual(refused.to_dict(), self.api._refusal(expected_code).to_dict())
                     workspace = control_workspaces[-1]
-                    self.assertFalse(committed_valid(workspace))
+                    self.assertIsNone(sealed_success(workspace))
                     self.assertEqual(json.loads((workspace / "result.json").read_text()), refused.to_dict())
                     terminal = json.loads((workspace / "terminal.json").read_text())
                     self.assertEqual(terminal["status"], "INVALID")
@@ -10526,10 +10588,40 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 self.assertEqual(finalized.artifacts, first.artifacts)
                 self.assertFalse((workspace / "promotion-refusal.json").exists())
                 self.assertFalse(list(workspace.glob("*.pending")))
+                with tempfile.TemporaryDirectory(dir=self.work) as directory:
+                    saved = Path(directory)
+                    for name in ("result.json", "terminal.json", "alignment.bam", "alignment.bam.bai"):
+                        (saved / name).write_bytes((workspace / name).read_bytes())
+                    for name in ("alignment.bam", "alignment.bam.bai"):
+                        with self.subTest(saved_artifact=name):
+                            path = saved / name
+                            original = path.read_bytes()
+                            path.unlink()
+                            self.assertFalse(committed_valid(saved), "Accepted a missing artifact")
+                            path.write_bytes(original[:-1])
+                            self.assertFalse(committed_valid(saved), "Accepted a truncated artifact")
+                            path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+                            self.assertFalse(committed_valid(saved), "Accepted a changed digest")
+                            path.write_bytes(original)
+                    self.assertTrue(committed_valid(saved))
+                    seal_path = saved / "terminal.json"
+                    seal = json.loads(seal_path.read_bytes())
+                    seal_path.write_bytes(canonical(dict(seal, artifact_ids=seal["artifact_ids"][::-1])))
+                    self.assertFalse(committed_valid(saved), "Accepted reversed artifact IDs")
+                    seal_path.write_bytes(canonical(dict(seal, result_sha256="0" * 64)))
+                    self.assertFalse(committed_valid(saved), "Accepted the wrong result digest")
+                    # Keep the digest seal valid to isolate the manifest size rule.
+                    result_path = saved / "result.json"
+                    saved_result = json.loads(result_path.read_bytes())
+                    saved_result["canonical_payload"]["accepted_alignment"]["bam_artifact"]["size_bytes"] += 1
+                    encoded = canonical(saved_result)
+                    result_path.write_bytes(encoded + b"\n")
+                    seal_path.write_bytes(canonical(dict(seal, result_sha256=digest(encoded))))
+                    self.assertFalse(committed_valid(saved), "Accepted an incorrect manifest byte count")
             else:
                 self.assertFalse(finalized.is_valid)
                 self.assertEqual(finalized.artifacts, ())
-                self.assertFalse(committed_valid(workspace))
+                self.assertIsNone(sealed_success(workspace))
             if mode in ("size_cleanup_denied", "deadline_cleanup_denied"):
                 self.assertGreater(failures["cleanup"], 0)
                 expected_code = ("resource_limit_exceeded" if mode == "size_cleanup_denied"
@@ -10603,7 +10695,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
             self.assertTrue((rollback_workspace / "result.pending").exists())
             self.assertFalse((rollback_workspace / "terminal.pending").exists())
             self.assertFalse((rollback_workspace / "terminal.json").exists())
-            self.assertFalse(committed_valid(rollback_workspace))
+            self.assertIsNone(sealed_success(rollback_workspace))
         finally:
             if rollback_workspace is not None:
                 original_unlink(rollback_workspace / "result.pending", missing_ok=True)
@@ -10748,7 +10840,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     self.assertEqual(admitted_at, [])
                     self.assertFalse(finalized.is_valid)
                     self.assertEqual(finalized.artifacts, ())
-                    self.assertFalse(committed_valid(workspace))
+                    self.assertIsNone(sealed_success(workspace))
                     self.assertEqual(exported["canonical_payload"]["diagnostics"],
                                      [{"code": "deadline_exceeded"}])
                 if mode in ("result_unlink_denied", "workspace_becomes_readonly"):
