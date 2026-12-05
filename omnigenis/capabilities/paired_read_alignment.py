@@ -678,6 +678,82 @@ def _private_json(path, value, *, replace=False):
         os.replace(target, path)
 
 
+def _store_command_receipt(path, receipt, deadline):
+    if receipt["status"] != "PASS":
+        _private_json(path, receipt)
+        return
+
+    failure = None
+
+    def remember(error):
+        nonlocal failure
+        if failure is None:
+            failure = error
+            return
+        if isinstance(error, (KeyboardInterrupt, SystemExit)) and not isinstance(failure, (KeyboardInterrupt, SystemExit)):
+            failure, error = error, failure
+        failure.add_note("_run_native.receipt: " + type(error).__name__)
+
+    def attempt(action, *args, **kwargs):
+        try:
+            action(*args, **kwargs)
+        except BaseException as error:
+            remember(error)
+            return False
+        return True
+
+    directory = held = identity = None
+    try:
+        # Keep unconfirmed PASS bytes outside the canonical path through fsync.
+        directory = tempfile.TemporaryDirectory(prefix=".command-receipt-", dir=path.parent)
+        pending = Path(directory.name) / path.name
+        _remaining(deadline)
+        _private_json(pending, receipt)
+        _remaining(deadline)
+        held = pending.open("r+b", buffering=0)
+        identity = os.fstat(held.fileno())
+        os.link(pending, path)  # Publish exclusively, retaining the writable inode.
+    except BaseException as error:
+        remember(error)
+    if directory is not None:
+        attempt(directory.cleanup)
+    if failure is None:
+        attempt(_remaining, deadline)
+    if held is not None:
+        if failure is not None:
+            attempt(held.truncate, 0)
+        if not attempt(held.close) and not held.closed:
+            # The stream still owns this descriptor after the interrupted close.
+            attempt(held.truncate, 0)
+            attempt(held.close)
+    if failure is None and attempt(_remaining, deadline):
+        return
+
+    def published_inode():
+        try:
+            return identity is not None and os.path.samestat(identity, path.lstat())
+        except FileNotFoundError:
+            return False
+        except BaseException as error:
+            remember(error)
+            return False
+
+    owned = published_inode()
+    if owned or isinstance(failure, _Failure):
+        receipt["status"] = "FAIL"
+        receipt["diagnostic"] = failure.code if isinstance(failure, _Failure) else "native_execution_failed"
+        if not attempt(_private_json, path, receipt, replace=owned) and published_inode():
+            # Replacing, unlinking and truncating have independent failure modes.
+            if not attempt(path.unlink) and published_inode():
+                try:
+                    with path.open("r+b", buffering=0) as stream:
+                        if os.path.samestat(identity, os.fstat(stream.fileno())):
+                            stream.truncate(0)
+                except BaseException as error:
+                    remember(error)
+    raise failure
+
+
 def _group_usage(pgid):
     rss, cpu, members = 0, 0.0, []
     ticks = os.sysconf("SC_CLK_TCK")
@@ -743,6 +819,8 @@ class _RuntimeGuard:
 class _RuntimeTrace:
     """Collect image identities at kernel stops, including brief commands."""
     _WALL = 0x40000000
+    _WNOTHREAD = 0x20000000
+    leader_wait_started = False
     _OPTIONS = 1 | 2 | 4 | 8 | 16 | 0x100000
     _ARCH = 0xC000003E
 
@@ -1012,12 +1090,139 @@ class _RuntimeTrace:
         self.owned_tids.add(pid)
         self.created_tracees = 1
 
+    def _wait_discovered(self, tid, flags, time_left):
+        # A group peek or /proc enumeration proposes a number. Before consuming
+        # anything, bind a waitable object to the original, still-reserved PGID.
+        pidfd = None
+        options = flags | os.WEXITED | os.WSTOPPED
+        try:
+            status = Path(f"/proc/{tid}/status").read_text(encoding="ascii", errors="surrogateescape")
+            fields = dict(row.split(":", 1) for row in status.splitlines() if ":" in row)
+            if int(fields["Tgid"]) == tid:
+                pidfd = os.pidfd_open(tid)
+                kind, ident = os.P_PIDFD, pidfd
+            else:
+                # On Linux 6.8 a pidfd cannot address a nonleader thread.
+                # Only our own tracer thread can supply its pending ptrace
+                # status. Exclude waitable children of sibling host threads.
+                if int(fields["TracerPid"]) != threading.get_native_id():
+                    return 0, 0, None
+                kind, ident = os.P_PID, tid
+                options |= self._WNOTHREAD
+            pending = os.waitid(kind, ident, options | os.WNOWAIT)
+            if pending is None or pending.si_pid != tid or os.getpgid(tid) != self.leader:
+                return 0, 0, None
+            if time_left is not None:
+                _require(time_left(), "native_execution_failed")
+            result = os.waitid(kind, ident, options)
+            if result is None:
+                return 0, 0, None
+            _require(result.si_pid == tid, "native_execution_failed")
+        except (FileNotFoundError, ProcessLookupError, ChildProcessError):
+            return 0, 0, None
+        finally:
+            if pidfd is not None:
+                os.close(pidfd)
+        if result.si_code in (os.CLD_TRAPPED, os.CLD_STOPPED):
+            status = (result.si_status << 8) | 0x7f
+        elif result.si_code == os.CLD_EXITED:
+            status = result.si_status << 8
+        else:
+            _require(result.si_code in (os.CLD_KILLED, os.CLD_DUMPED), "native_execution_failed")
+            status = result.si_status | (0x80 if result.si_code == os.CLD_DUMPED else 0)
+        return tid, status, None
+
+    def _wait_owned(self, target, flags, *, retiring=False, time_left=None):
+        """Keep the leader waitable until its private group has been retired."""
+        if self.leader_wait_started or self.leader_exit is not None:
+            if self.leader_exit is None:
+                raise _Failure("native_execution_failed")
+            if target < 0 or target == self.leader:
+                raise ChildProcessError()
+        if target < 0:
+            # Peek before selecting a TID. A consuming group wait could release
+            # the last reservation by returning the terminal leader itself.
+            report = os.waitid(os.P_PGID, self.leader, flags | os.WSTOPPED | os.WEXITED | os.WNOWAIT)
+            if report is None:
+                return 0, 0, None
+            target = report.si_pid
+        if target != self.leader:
+            if target not in self.tids:
+                return self._wait_discovered(target, flags, time_left)
+            if time_left is not None:
+                _require(time_left(), "native_execution_failed")
+            return os.wait4(target, flags)
+        # Select only stops here. A trace stop may become a terminal exit
+        # between a peek and a consuming wait4.
+        report = os.waitid(os.P_PID, target, flags | os.WEXITED | os.WSTOPPED | os.WNOWAIT)
+        if report is None:
+            return 0, 0, None
+        if report.si_code in (os.CLD_TRAPPED, os.CLD_STOPPED):
+            if time_left is not None:
+                _require(time_left(), "native_execution_failed")
+            try:
+                stop = os.waitid(os.P_PID, target, flags | os.WSTOPPED)
+            except ChildProcessError:
+                # A fatal signal can turn the pending stop into a zombie. The
+                # next iteration must peek again with WEXITED enabled.
+                return 0, 0, None
+            if stop is None:
+                return 0, 0, None
+            return target, (stop.si_status << 8) | 0x7f, None
+        _require(report.si_code in (os.CLD_EXITED, os.CLD_KILLED, os.CLD_DUMPED), "native_execution_failed")
+        if time_left is not None:
+            _require(time_left(), "native_execution_failed")
+        # The terminal leader still reserves its session and group number.
+        # Under SIGKILL no concurrent fork can outlive the post-signal census.
+        members = set(_group_usage(target)[2])
+        _require(target in members, "native_execution_failed")
+        others = members - {target}
+        if not others or retiring:
+            if time_left is not None:
+                _require(time_left(), "native_execution_failed")
+            _signal_group(target, signal.SIGKILL)
+            if time_left is not None:
+                _require(time_left(), "native_execution_failed")
+            members = set(_group_usage(target)[2])
+            _require(target in members, "native_execution_failed")
+            others = members - {target}
+        if others:
+            if not retiring and others.issubset(self.tids):
+                terminal_codes = (os.CLD_EXITED, os.CLD_KILLED, os.CLD_DUMPED)
+                for tid in others:
+                    end = os.waitid(os.P_PID, tid, flags | os.WEXITED | os.WNOWAIT)
+                    _require(end is not None and end.si_code in terminal_codes, "native_execution_failed")
+                return 0, 0, None  # drain the already-terminal siblings before their leader
+            _require(retiring, "native_execution_failed")
+            # /proc lists thread-group leaders. A lost clone stop can leave
+            # an unregistered TID waitable under one of those processes.
+            for pid in others:
+                try:
+                    tasks = os.listdir(f"/proc/{pid}/task")
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                for name in tasks:
+                    tid = int(name)
+                    if tid not in self.tids:
+                        observed = self._wait_discovered(tid, flags, time_left)
+                        if observed[0]:
+                            return observed
+            return 0, 0, None
+        if self.tids - {target}:
+            return 0, 0, None
+        if time_left is not None:
+            _require(time_left(), "native_execution_failed")
+        # A cancellation can land after the kernel consumed the status.
+        # From this point no numeric operation may retry against this leader.
+        self.leader_wait_started = True
+        return os.wait4(target, flags)
+
     def drain(self):
         events = 0
         while events < 256:
             progress = False
             for tid in tuple(self.tids):
-                waited, status, usage = os.wait4(tid, os.WNOHANG | self._WALL)
+                waited, status, usage = self._wait_owned(tid, os.WNOHANG | self._WALL)
                 if waited:
                     self._status(waited, status, usage)
                     progress = True
@@ -1103,7 +1308,8 @@ class _RuntimeTrace:
                 return time.monotonic() < end
         progress = group_empty = False
         try:
-            waited, status, usage = os.wait4(-self.leader, os.WNOHANG | self._WALL)
+            waited, status, usage = self._wait_owned(-self.leader, os.WNOHANG | self._WALL,
+                                                     retiring=True, time_left=time_left)
         except ChildProcessError:
             group_empty = True
         else:
@@ -1114,7 +1320,8 @@ class _RuntimeTrace:
             if time.monotonic() >= end:
                 break
             try:
-                waited, status, usage = os.wait4(tid, os.WNOHANG | self._WALL)
+                waited, status, usage = self._wait_owned(tid, os.WNOHANG | self._WALL,
+                                                         retiring=True, time_left=time_left)
             except ChildProcessError:
                 self.tids.discard(tid)
                 continue
@@ -1127,6 +1334,7 @@ class _RuntimeTrace:
         self.retirement_verified = False
         if self.leader is None:
             return
+        _require(not self.leader_wait_started or self.leader_exit is not None, "native_execution_failed")
         cancellation = None
 
         def remember(error):
@@ -1361,7 +1569,9 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
 
     def signal_owned_group(signum):
         nonlocal retained_group_killed
-        if not reaped and not leader_may_be_reaped and (trace is None or trace.leader_exit is None):
+        if (not reaped and not leader_may_be_reaped
+                and (trace is None or (trace.leader_exit is None and
+                                       getattr(trace, "leader_wait_started", False) is not True))):
             # The unconsumed session leader still reserves this numeric group ID.
             _signal_group(proc.pid, signum)
             if signum == signal.SIGKILL and trace is None and not group_pin:
@@ -1403,6 +1613,9 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
 
     def group_sample():
         nonlocal retained_sample
+        if trace is not None and getattr(trace, "leader_wait_started", False) is True:
+            _require(trace.leader_exit is not None, "native_execution_failed")
+            return 0, 0.0, []
         if trace is None and not group_pin and reaped:
             # Keep the last measured group sample, taken after the owned group
             # received SIGKILL. A numeric lookup now could see a new group.
@@ -1900,7 +2113,8 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                 cleanup_errors.pop()
                 omitted_errors += 1
                 receipt["cleanup_failure"]["omitted_errors"] = omitted_errors
-            _private_json(stdout_path.with_name(stdout_path.name + ".receipt.json"), receipt)
+            _store_command_receipt(stdout_path.with_name(stdout_path.name + ".receipt.json"),
+                                   receipt, effective_deadline)
         except BaseException as storage_error:
             if preserved_error is None or (
                     isinstance(storage_error, (KeyboardInterrupt, SystemExit)) and first_cancellation is None):

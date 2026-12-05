@@ -2461,7 +2461,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                         clock[0] = 105.1
                         return
                     raise SystemExit(2)
-                def wait(target, options):
+                def wait(target, options, **_options):
                     self.assertLessEqual(clock[0], 105, 'started a new wait after cutoff')
                     waits.append(target)
                     self.assertIn(target, {pid, -pid} | workers)
@@ -2486,7 +2486,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 child = SimpleNamespace(pid=pid, stdout=stream, stderr=stream)
                 with patch.object(self.api.subprocess, 'Popen', return_value=child), \
                      patch.object(self.api, '_signal_group') as group_signal, \
-                     patch.object(self.api.os, 'kill') as signal_tid, patch.object(self.api.os, 'wait4', side_effect=wait), \
+                     patch.object(self.api.os, 'kill') as signal_tid, patch.object(trace, '_wait_owned', side_effect=wait), \
                      patch.object(self.api.time, 'monotonic', side_effect=lambda: clock[0]), \
                      patch.object(self.api.time, 'sleep', side_effect=pause), self.assertRaises(KeyboardInterrupt) as caught:
                     self.api._run_native(['/proc/self/fd/71'], cwd=work, deadline=105, limits=self.small_limits(),
@@ -2549,7 +2549,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 mocks.enter_context(patch.object(self.api.subprocess, 'Popen', side_effect=launch))
                 group = mocks.enter_context(patch.object(self.api, '_signal_group'))
                 signal_tid = mocks.enter_context(patch.object(os, 'kill'))
-                wait = mocks.enter_context(patch.object(os, 'wait4', side_effect=[
+                wait = mocks.enter_context(patch.object(trace, '_wait_owned', side_effect=[
                     (pid, signal.SIGKILL, usage), ChildProcessError()]))
                 with self.assertRaises(KeyboardInterrupt) as caught:
                     self.api._run_native(['/proc/self/fd/71'], cwd=work, deadline=time.monotonic()+5,
@@ -2808,13 +2808,13 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         for outcome in ("uninterrupted", "delivered", "twice_interrupted", "at_cutoff", "past_cutoff"):
             with self.subTest(outcome=outcome):
                 trace = self.api._RuntimeTrace.__new__(self.api._RuntimeTrace)
-                trace.leader, trace.leader_exit = leader, 0
-                trace.tids, trace.owned_tids, trace.created_tracees = set(), {leader}, 1
+                trace.leader, trace.leader_exit = leader, None
+                trace.tids, trace.owned_tids, trace.created_tracees = {leader}, {leader}, 1
                 first, second = KeyboardInterrupt("worker stop"), SystemExit("worker retry")
                 now, observed, delivered = 100, False, False
                 events = []
 
-                def wait(target, flags):
+                def wait(target, flags, **_options):
                     nonlocal observed
                     self.assertEqual(flags, os.WNOHANG | trace._WALL)
                     events.append(("wait", target))
@@ -2824,12 +2824,19 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                         return worker, (signal.SIGSTOP << 8) | 0x7f, None
                     if not delivered:
                         return 0, 0, None
-                    if worker in trace.tids:
+                    if worker in trace.tids and target in (-leader, worker):
                         return worker, signal.SIGKILL, None
+                    if target == leader and worker in trace.tids:
+                        return 0, 0, None
+                    if trace.leader_exit is None:
+                        return leader, 0, None
                     raise ChildProcessError()
 
                 def stop(tid, sig):
                     nonlocal now, delivered
+                    if tid == leader:
+                        self.assertEqual(sig, signal.SIGKILL)
+                        return
                     self.assertEqual((tid, sig), (worker, signal.SIGKILL))
                     self.assertIn(tid, trace.tids)
                     self.assertIn(tid, trace.owned_tids)
@@ -2847,7 +2854,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                     now = cutoff
 
                 with patch.object(self.api, "time", SimpleNamespace(monotonic=lambda: now, sleep=pause)), \
-                     patch.object(self.api.os, "wait4", side_effect=wait), patch.object(self.api.os, "kill", side_effect=stop):
+                     patch.object(trace, "_wait_owned", side_effect=wait), patch.object(self.api.os, "kill", side_effect=stop):
                     if outcome == "uninterrupted":
                         trace.kill_and_reap(cutoff)
                     else:
@@ -2861,8 +2868,8 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                     self.assertEqual(len(events), 2)
                 retired = outcome in ("uninterrupted", "delivered")
                 self.assertEqual(trace.retirement_verified, retired)
-                self.assertEqual(trace.tids, set() if retired else {worker})
-                self.assertEqual(trace.leader_exit, 0)
+                self.assertEqual(trace.tids, set() if retired else {leader, worker})
+                self.assertEqual(trace.leader_exit, 0 if retired else None)
 
     @_fixture_group_capable_pin()
     def test_cleanup_error_sample_fits_command_receipt_and_counts_omissions(self):
@@ -2939,7 +2946,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 trace.ctypes, trace.leader, trace.leader_exit, trace.leader_usage = ctypes, leader, None, None
                 trace.tids, trace.owned_tids, trace.new_tids, trace.created_tracees = {leader}, {leader}, set(), 1
 
-                def wait(target, flags):
+                def wait(target, flags, **_options):
                     nonlocal now, consumed
                     self.assertEqual(flags, os.WNOHANG | trace._WALL)
                     if not consumed:
@@ -2974,7 +2981,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                             now = end
 
                 with patch.object(self.api.time, "monotonic", side_effect=lambda: now), \
-                     patch.object(self.api.os, "wait4", side_effect=wait), patch.object(self.api.os, "kill", side_effect=stop), \
+                     patch.object(trace, "_wait_owned", side_effect=wait), patch.object(self.api.os, "kill", side_effect=stop), \
                      patch.object(trace, "_ptrace", side_effect=ptrace):
                     if boundary == "timely":
                         trace.kill_and_reap(end)
@@ -2997,13 +3004,13 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         for case in ('uninterrupted', 'retry succeeds', 'twice interrupted', 'invalidated', 'cutoff'):
             with self.subTest(case=case):
                 trace = self.api._RuntimeTrace.__new__(self.api._RuntimeTrace)
-                trace.ctypes, trace.leader, trace.leader_exit = ctypes, leader, 0
-                trace.tids, trace.owned_tids, trace.new_tids, trace.created_tracees = set(), {leader}, set(), 1
+                trace.ctypes, trace.leader, trace.leader_exit = ctypes, leader, None
+                trace.tids, trace.owned_tids, trace.new_tids, trace.created_tracees = {leader}, {leader}, set(), 1
                 now, reported = 100, False
                 reads, signals, live = [], [], {reporter, child}
                 primary, secondary = KeyboardInterrupt('event read'), SystemExit('event retry')
 
-                def wait(target, flags):
+                def wait(target, flags, **_options):
                     nonlocal now, reported
                     self.assertEqual(flags, os.WNOHANG | trace._WALL)
                     if not reported:
@@ -3020,6 +3027,10 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                         if tid in live and target in (tid, -leader):
                             live.remove(tid)
                             return tid, signal.SIGKILL, None
+                    if target == leader and live:
+                        return 0, 0, None
+                    if not live and trace.leader_exit is None:
+                        return leader, 0, None
                     raise ChildProcessError()
 
                 def ptrace(request, tid, address, data):
@@ -3041,10 +3052,11 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                     self.assertLess(now, cutoff)
                     self.assertEqual(sig, signal.SIGKILL)
                     self.assertIn(tid, trace.owned_tids)
-                    signals.append(tid)
+                    if tid != leader:
+                        signals.append(tid)
 
                 with patch.object(self.api.time, 'monotonic', side_effect=lambda: now), \
-                     patch.object(self.api.os, 'wait4', side_effect=wait), patch.object(self.api.os, 'kill', side_effect=stop), \
+                     patch.object(trace, '_wait_owned', side_effect=wait), patch.object(self.api.os, 'kill', side_effect=stop), \
                      patch.object(trace, '_ptrace', side_effect=ptrace):
                     if case == 'uninterrupted':
                         trace.kill_and_reap(cutoff)
@@ -3057,7 +3069,8 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 self.assertEqual(signals, expected)
                 self.assertEqual(len(reads), 1 if case in ('uninterrupted', 'cutoff') else 2)
                 self.assertEqual(trace.retirement_verified, case != 'cutoff')
-                self.assertEqual(trace.tids, {reporter} if case == 'cutoff' else set())
+                self.assertEqual(trace.tids, {leader, reporter} if case == 'cutoff' else set())
+                self.assertEqual(trace.leader_exit, None if case == 'cutoff' else 0)
 
     def test_interrupted_clock_resumes_consumed_trace_stop(self):
         leader, child, end = 42001, 42002, 105
@@ -3082,7 +3095,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                         raise error
                     return now
 
-                def wait(target, flags):
+                def wait(target, flags, **_options):
                     nonlocal phase
                     if phase == "entry":
                         self.assertEqual(target, -leader)
@@ -3106,7 +3119,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                         phase = "leader" if tid == child else "sent"
 
                 with patch.object(self.api.time, "monotonic", side_effect=clock), \
-                     patch.object(self.api.os, "wait4", side_effect=wait), patch.object(self.api.os, "kill", side_effect=stop), \
+                     patch.object(trace, "_wait_owned", side_effect=wait), patch.object(self.api.os, "kill", side_effect=stop), \
                      patch.object(trace, "_ptrace", side_effect=ptrace), self.assertRaises(KeyboardInterrupt) as caught:
                     trace.kill_and_reap(end)
                 self.assertIs(caught.exception, first)
@@ -3133,7 +3146,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 signals, waits = [], []
                 delivered = set()
 
-                def wait(target, flags):
+                def wait(target, flags, **_options):
                     nonlocal consumed
                     self.assertEqual(flags, os.WNOHANG | trace._WALL)
                     if not consumed:
@@ -3177,7 +3190,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                      patch.object(trace, "_status", side_effect=refuse), patch.object(trace, "receipt", return_value={}), \
                      patch.object(trace, "close"), patch.object(self.api.fcntl, "fcntl", return_value=255), \
                      patch.object(self.api.subprocess, "Popen", return_value=proc), patch.object(self.api.os, "set_blocking"), \
-                     patch.object(self.api.selectors, "DefaultSelector"), patch.object(self.api.os, "wait4", side_effect=wait), \
+                     patch.object(self.api.selectors, "DefaultSelector"), patch.object(trace, "_wait_owned", side_effect=wait), \
                      patch.object(self.api, "_signal_group") as group, \
                      patch.object(self.api.os, "kill", side_effect=stop), \
                      patch.object(self.api, "time", SimpleNamespace(monotonic=lambda: now, sleep=pause)), \
@@ -3238,7 +3251,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                         raise second
                     return now
 
-                def wait(target, flags):
+                def wait(target, flags, **_options):
                     self.assertEqual(flags, os.WNOHANG | trace._WALL)
                     waits.append(target)
                     if target == -leader and trace.leader_exit is None:
@@ -3254,7 +3267,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                      patch.object(self.api.fcntl, "fcntl", return_value=255), \
                      patch.object(self.api.subprocess, "Popen", return_value=child), \
                      patch.object(self.api, "_signal_group", side_effect=stop_group) as stop, \
-                     patch.object(self.api.os, "kill", side_effect=stop_tid), patch.object(self.api.os, "wait4", side_effect=wait), \
+                     patch.object(self.api.os, "kill", side_effect=stop_tid), patch.object(trace, "_wait_owned", side_effect=wait), \
                      patch.object(self.api, "time", SimpleNamespace(monotonic=clock, sleep=self.fail)), \
                      self.assertRaises(KeyboardInterrupt if transition == "cancel" else self.api._Failure) as caught:
                     self.api._run_native(["/proc/self/fd/71"], cwd=work, deadline=cutoff, limits=self.small_limits(),
@@ -3333,26 +3346,28 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 first, second = KeyboardInterrupt("entry clock"), SystemExit("retry clock")
                 now = cutoff - 1 if window == "available" else cutoff + 1
                 clock_events = iter([first, second] if window == "unavailable" else [first, now])
+                clock_reads = 0
 
                 def clock():
+                    nonlocal clock_reads
+                    clock_reads += 1
+                    self.assertLessEqual(clock_reads, 16, "Retirement must finish within the constructed schedule")
                     event = next(clock_events, now)
                     if isinstance(event, BaseException):
                         raise event
                     return event
 
-                statuses = [ChildProcessError()]
-                if window in ("available", "expired_child"):
-                    statuses.insert(0, (adopted, signal.SIGKILL, None))
                 with patch.object(self.api.time, "monotonic", side_effect=clock) as read, \
-                     patch.object(self.api.os, "wait4", side_effect=statuses) as wait, \
+                     patch.object(self.api.os, "wait4",
+                                  side_effect=[(adopted, signal.SIGKILL, None), ChildProcessError()]) as wait, \
+                     patch.object(self.api.os, "waitid") as peek, \
                      self.assertRaises(KeyboardInterrupt) as caught:
                     trace.kill_and_reap(cutoff)
                 self.assertIs(caught.exception, first)
-                expected_waits = {"available": 2, "expired_empty": 1, "expired_child": 1, "unavailable": 0}
-                self.assertEqual([call.args for call in wait.call_args_list],
-                                 [(-leader, os.WNOHANG | trace._WALL)] * expected_waits[window])
-                self.assertEqual(trace.retirement_verified, window in ("available", "expired_empty"))
-                self.assertEqual(adopted in trace.owned_tids, window in ("available", "expired_child"))
+                wait.assert_not_called()
+                peek.assert_not_called()
+                self.assertEqual(trace.retirement_verified, window != "unavailable")
+                self.assertNotIn(adopted, trace.owned_tids)
                 if window == "unavailable":
                     self.assertEqual(read.call_count, 2)
 
@@ -3384,7 +3399,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                     now = cutoff if window == 'expired entry' else cutoff - 1
                     return retire(deadline)
 
-                def wait(target, flags):
+                def wait(target, flags, **_options):
                     nonlocal now, pending
                     self.assertEqual((target, flags), (-leader, os.WNOHANG | trace._WALL))
                     if group_wait.call_count > 1:
@@ -3423,13 +3438,14 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 mocks.enter_context(patch.object(trace, 'close'))
                 numeric = mocks.enter_context(patch.object(self.api, '_signal_group'))
                 mocks.enter_context(patch.object(self.api, 'time', SimpleNamespace(monotonic=clock, sleep=self.fail)))
-                group_wait = mocks.enter_context(patch.object(self.api.os, 'wait4', side_effect=wait))
+                group_wait = mocks.enter_context(patch.object(trace, '_wait_owned', side_effect=wait))
                 with self.assertRaises(KeyboardInterrupt) as caught:
                     self.api._run_native(['/proc/self/fd/71'], cwd=work, deadline=120, limits=self.small_limits(),
                                          stdout_path=work/'out', stderr_path=work/'err', runtime_guard=Guard())
                 self.assertIs(caught.exception, primary)
                 numeric.assert_not_called()
-                group_wait.assert_called_once_with(-leader, os.WNOHANG | trace._WALL)
+                self.assertEqual(group_wait.call_count, 1)
+                self.assertEqual(group_wait.call_args.args, (-leader, os.WNOHANG | trace._WALL))
                 receipt = json.loads((work/'out.receipt.json').read_bytes())
                 self.assertEqual((receipt['status'], receipt['exit_code']), ('FAIL', 0))
                 cleanup = receipt['cleanup_failure']
@@ -3969,6 +3985,8 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                             m.enter_context(patch.object(self.api, "_RuntimeGuard", Guard))
                             m.enter_context(patch.object(self.api, "_RuntimeTrace", return_value=trace))
                             m.enter_context(patch.object(self.api.fcntl, "fcntl", return_value=255))
+                            m.enter_context(patch.object(trace, "_wait_owned",
+                                                        side_effect=lambda target, flags, **opts: wait(target, flags)))
                             m.enter_context(patch.object(trace, "drain", side_effect=drain))
                             m.enter_context(patch.object(trace, "receipt", return_value={}))
                             m.enter_context(patch.object(trace, "close"))
@@ -7183,6 +7201,122 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
         self.assertEqual(eof_command()["status"], "PASS")
         self.assertEqual(eof_state.readers_closed_at_return, (True, True))
 
+        # The constructed command has one second, while the shared deadline is 130.
+        for boundary in ("on time", "trace close", "durable write", "publication", "late final close",
+                         "failed final close", "interrupted final close", "late publication with truncate denied",
+                         "late publication with refusal write denied", "write interrupt",
+                         "write interrupt with cleanup failure"):
+            with self.subTest(command_receipt_boundary=boundary):
+                invoke, work, state = constructed_command()
+                path = work / "command.stdout.receipt.json"
+                interrupt = KeyboardInterrupt("Constructed receipt interruption after fsync")
+                close_error = OSError("Constructed close failure after release")
+                write_statuses, held_closes = [], []
+                real_close, real_link = state.trace.close, os.link
+                real_cleanup, real_open = tempfile.TemporaryDirectory.cleanup, Path.open
+
+                def close_trace():
+                    real_close()
+                    if boundary == "trace close":
+                        state.clock[0] = 101.0
+
+                def write_receipt(target, value, **kwargs):
+                    if value["status"] == "FAIL" and boundary == "late publication with refusal write denied":
+                        raise PermissionError("Constructed refusal storage failure")
+                    original_private_json(target, value, **kwargs)
+                    write_statuses.append(value["status"])
+                    if value["status"] == "PASS":
+                        if boundary == "durable write":
+                            state.clock[0] = 101.0
+                        elif boundary.startswith("write interrupt"):
+                            raise interrupt
+
+                def publish_receipt(source, target, **kwargs):
+                    real_link(source, target, **kwargs)
+                    if target == path and (boundary == "publication" or boundary.startswith("late publication")):
+                        state.clock[0] = 101.0
+
+                def clean_directory(directory):
+                    real_cleanup(directory)
+                    if boundary == "write interrupt with cleanup failure":
+                        raise OSError("Constructed directory cleanup failure")
+
+                def open_receipt(target, mode="r", *args, **kwargs):
+                    if target == path and "+" in mode and boundary == "late publication with refusal write denied":
+                        raise PermissionError("Constructed canonical reopen denial")
+                    stream = real_open(target, mode, *args, **kwargs)
+                    if target == path or target.name != path.name or mode != "r+b":
+                        return stream
+
+                    class HeldReceipt:
+                        def fileno(self):
+                            return stream.fileno()
+
+                        @property
+                        def closed(self):
+                            return stream.closed
+
+                        def truncate(self, length):
+                            if boundary == "late publication with truncate denied":
+                                raise PermissionError("Constructed held-descriptor truncation failure")
+                            return stream.truncate(length)
+
+                        def close(self):
+                            held_closes.append(True)
+                            if boundary == "interrupted final close" and len(held_closes) == 1:
+                                raise interrupt
+                            stream.close()
+                            if boundary == "late final close":
+                                state.clock[0] = 101.0
+                            elif boundary == "failed final close":
+                                raise close_error
+
+                    return HeldReceipt()
+
+                with patch.object(state.trace, "close", side_effect=close_trace), \
+                        patch.object(self.api, "_private_json", side_effect=write_receipt), \
+                        patch.object(os, "link", side_effect=publish_receipt), \
+                        patch.object(tempfile.TemporaryDirectory, "cleanup", new=clean_directory), \
+                        patch.object(Path, "open", new=open_receipt):
+                    if boundary == "on time":
+                        received = invoke()
+                        self.assertEqual(json.loads(path.read_bytes()), received)
+                        self.assertEqual(received["status"], "PASS")
+                        self.assertEqual(write_statuses, ["PASS"])
+                    elif boundary.startswith("write interrupt"):
+                        with self.assertRaises(KeyboardInterrupt) as caught:
+                            invoke()
+                        self.assertIs(caught.exception, interrupt)
+                        self.assertFalse(path.exists())
+                        if boundary == "write interrupt with cleanup failure":
+                            self.assertIn("_run_native.receipt: OSError", interrupt.__notes__)
+                    elif boundary == "late publication with refusal write denied":
+                        with self.assertRaises(self.api._Failure) as refused:
+                            invoke()
+                        self.assertEqual(refused.exception.code, "deadline_exceeded")
+                        self.assertIn("_run_native.receipt: PermissionError", refused.exception.__notes__)
+                        self.assertFalse(path.exists())
+                    elif boundary in ("failed final close", "interrupted final close"):
+                        expected = close_error if boundary == "failed final close" else interrupt
+                        with self.assertRaises(type(expected)) as caught:
+                            invoke()
+                        self.assertIs(caught.exception, expected)
+                        self.assertEqual(len(held_closes), 1 if boundary == "failed final close" else 2)
+                        failure = json.loads(path.read_bytes())
+                        self.assertEqual((failure["status"], failure["diagnostic"]), ("FAIL", "native_execution_failed"))
+                    else:
+                        with self.assertRaises(self.api._Failure) as refused:
+                            invoke()
+                        self.assertEqual(refused.exception.code, "deadline_exceeded")
+                        if boundary == "late publication with truncate denied":
+                            self.assertIn("_run_native.receipt: PermissionError", refused.exception.__notes__)
+                        failure = json.loads(path.read_bytes())
+                        self.assertEqual((failure["status"], failure["diagnostic"]), ("FAIL", "deadline_exceeded"))
+                        self.assertEqual(write_statuses, ["FAIL"] if boundary == "trace close" else ["PASS", "FAIL"])
+                self.assertEqual(state.launches, 1)
+                self.assertEqual(state.readers_closed_at_return, (True, True))
+                self.assertEqual(list(work.glob(".command-receipt-*")), [])
+
         # Inspect the real pipe readers before the fixture can close them itself.
         for stop in ("second_registration", "before_first_drain"):
             with self.subTest(interrupted_pipe_readers=stop):
@@ -8423,21 +8557,68 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
         ]
         killed = set()
 
+        def observe(idtype, tid, options):
+            self.assertTrue(options & cleanup._WALL)
+            self.assertTrue(options & os.WNOHANG)
+            if idtype == os.P_PGID:
+                self.assertEqual(tid, parent_tid)
+                self.assertTrue(options & os.WNOWAIT)
+            elif idtype == os.P_PIDFD:
+                self.assertEqual(tid, 71)
+                tid = child_tid
+            else:
+                self.assertEqual(idtype, os.P_PID)
+            for i, (pid, status, _) in enumerate(queued):
+                if idtype != os.P_PGID and tid != pid:
+                    continue
+                stopped = os.WIFSTOPPED(status)
+                if not (options & (os.WSTOPPED if stopped else os.WEXITED)):
+                    continue
+                if not options & os.WNOWAIT:
+                    self.assertTrue(stopped or idtype == os.P_PIDFD)
+                    queued.pop(i)
+                return SimpleNamespace(si_pid=pid, si_code=os.CLD_TRAPPED if stopped else os.CLD_KILLED,
+                                       si_status=status >> 8 if stopped else signal.SIGKILL)
+            return None
+
         def queued_wait(tid, options):
             self.assertTrue(options & cleanup._WALL)
-            self.assertIn(tid, (-parent_tid, parent_tid, child_tid))
-            if tid != -parent_tid:
-                return (0, 0, None)
-            if not queued:
-                raise ChildProcessError
-            return queued.pop(0)
+            self.assertIn(tid, (parent_tid, child_tid))
+            for i, (pid, status, _) in enumerate(queued):
+                if tid == pid:
+                    if tid == parent_tid:
+                        self.assertFalse(os.WIFSTOPPED(status))
+                        self.assertEqual({entry[0] for entry in queued}, {parent_tid})
+                    return queued.pop(i)
+            return (0, 0, None)
+
+        def group_usage(pgid):
+            self.assertEqual(pgid, parent_tid)
+            self.assertIn(parent_tid, [r[0] for r in queued])
+            return (0, 0, sorted({r[0] for r in queued}))
+
+        def task_ids(path):
+            self.assertEqual(path, f"/proc/{child_tid}/task")
+            return [str(child_tid)]
+
+        def fence(pgid, sig):
+            self.assertEqual((pgid, sig), (parent_tid, signal.SIGKILL))
+            self.assertIn(parent_tid, [r[0] for r in queued])
 
         def cleanup_ptrace(request, tid, addr=0, data=0):
             if request == 0x4201:
                 cleanup.ctypes.cast(data, cleanup.ctypes.POINTER(cleanup.ctypes.c_ulong)).contents.value = child_tid
             return 0
 
-        with patch.object(self.api.os, "kill", side_effect=lambda tid, sig: killed.add(tid)), \
+        with patch.object(self.api.os, "waitid", side_effect=observe), \
+                patch.object(Path, "read_text", return_value=f"Tgid:\t{child_tid}\n"), \
+                patch.object(self.api.os, "pidfd_open", return_value=71), \
+                patch.object(self.api.os, "getpgid", return_value=parent_tid), \
+                patch.object(self.api.os, "close"), \
+                patch.object(self.api, "_group_usage", side_effect=group_usage), \
+                patch.object(self.api.os, "listdir", side_effect=task_ids), \
+                patch.object(self.api, "_signal_group", side_effect=fence), \
+                patch.object(self.api.os, "kill", side_effect=lambda tid, sig: killed.add(tid)), \
                 patch.object(self.api.os, "wait4", side_effect=queued_wait), \
                 patch.object(cleanup, "_ptrace", side_effect=cleanup_ptrace):
             cleanup.kill_and_reap()
@@ -8453,17 +8634,81 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
         queued.extend([(parent_tid, self.api.signal.SIGKILL, None),
                        (child_tid, self.api.signal.SIGKILL, None)])
         killed.clear()
-        with patch.object(self.api.os, "kill", side_effect=lambda tid, sig: killed.add(tid)), \
+        with patch.object(self.api.os, "waitid", side_effect=observe), \
+                patch.object(Path, "read_text", return_value=f"Tgid:\t{child_tid}\n"), \
+                patch.object(self.api.os, "pidfd_open", return_value=71), \
+                patch.object(self.api.os, "getpgid", return_value=parent_tid), \
+                patch.object(self.api.os, "close"), \
+                patch.object(self.api, "_group_usage", side_effect=group_usage), \
+                patch.object(self.api.os, "listdir", side_effect=task_ids), \
+                patch.object(self.api, "_signal_group", side_effect=fence), \
+                patch.object(self.api.os, "kill", side_effect=lambda tid, sig: killed.add(tid)), \
                 patch.object(self.api.os, "wait4", side_effect=queued_wait):
             lost_event.kill_and_reap()
         self.assertFalse(queued)
         self.assertFalse(lost_event.tids)
         self.assertEqual(lost_event.owned_tids, {parent_tid, child_tid})
-        # An expired allowance still observes an already-empty owned group
-        # once, without permitting another cleanup interval or a blocking wait.
-        with patch.object(self.api.os, "wait4", side_effect=queued_wait) as final_wait:
+        # The final wait released the original group. A new waitable child
+        # with the same numeric leader ID belongs to an unrelated session.
+        queued.append((parent_tid, 0, None))
+        with patch.object(self.api.os, "wait4", side_effect=queued_wait) as final_wait, \
+                patch.object(self.api.os, "waitid", side_effect=observe) as final_peek:
             lost_event.kill_and_reap(time.monotonic() - 1)
-        final_wait.assert_called_once_with(-parent_tid, os.WNOHANG | lost_event._WALL)
+        final_wait.assert_not_called()
+        final_peek.assert_not_called()
+        self.assertEqual(queued, [(parent_tid, 0, None)])
+        self.assertEqual(lost_event.leader_exit, -signal.SIGKILL)
+        # SIGKILL can replace a peeked trace stop before WSTOPPED consumes
+        # it. Only the subsequent terminal observation can release the leader.
+        switching = self.api._RuntimeTrace(failure_guard, time.monotonic() + 10)
+        self.addCleanup(switching.close)
+        switching.start(parent_tid)
+        terminal_usage = object()
+        wait_flags = os.WNOHANG | switching._WALL
+        transitions = [SimpleNamespace(si_code=os.CLD_TRAPPED), ChildProcessError(),
+                       SimpleNamespace(si_code=os.CLD_KILLED)]
+        with patch.object(os, "waitid", side_effect=transitions) as waitid, \
+                patch.object(self.api, "_group_usage", return_value=(0, 0, [parent_tid])) as census, \
+                patch.object(self.api, "_signal_group") as kill_group, \
+                patch.object(os, "wait4", return_value=(parent_tid, signal.SIGKILL, terminal_usage)) as last:
+            self.assertEqual(switching._wait_owned(parent_tid, wait_flags), (0, 0, None))
+            self.assertFalse(switching.leader_wait_started)
+            last.assert_not_called()
+            self.assertEqual(switching._wait_owned(parent_tid, wait_flags), (parent_tid, signal.SIGKILL, terminal_usage))
+            with self.assertRaises(self.api._Failure):
+                switching._wait_owned(-parent_tid, wait_flags)
+        peek_flags = wait_flags | os.WSTOPPED | os.WEXITED | os.WNOWAIT
+        self.assertEqual([call.args for call in waitid.call_args_list],
+                         [(os.P_PID, parent_tid, peek_flags), (os.P_PID, parent_tid, wait_flags | os.WSTOPPED),
+                          (os.P_PID, parent_tid, peek_flags)])
+        last.assert_called_once_with(parent_tid, wait_flags)
+        kill_group.assert_called_once_with(parent_tid, signal.SIGKILL)
+        self.assertEqual(census.call_count, 2)
+        for is_thread in (False, True):
+            for in_group in (False, True):
+                with self.subTest(discovered_thread=is_thread, original_group=in_group):
+                    probe = self.api._RuntimeTrace.__new__(self.api._RuntimeTrace)
+                    probe.leader, probe.leader_exit, probe.tids = parent_tid, None, {parent_tid}
+                    flags = os.WNOHANG | probe._WALL
+                    tgid = child_tid - 1 if is_thread else child_tid
+                    status = f"Tgid:\t{tgid}\nTracerPid:\t{threading.get_native_id()}\n"
+                    reports = []
+
+                    def waitid(kind, ident, opts):
+                        self.assertEqual((kind, ident), (os.P_PID, child_tid) if is_thread else (os.P_PIDFD, 71))
+                        self.assertEqual(bool(opts & probe._WNOTHREAD), is_thread)
+                        reports.append(bool(opts & os.WNOWAIT))
+                        return SimpleNamespace(si_pid=child_tid, si_code=os.CLD_KILLED, si_status=signal.SIGKILL)
+
+                    with patch.object(Path, "read_text", return_value=status), \
+                            patch.object(os, "pidfd_open", return_value=71) as opened, patch.object(os, "close") as closed, \
+                            patch.object(os, "getpgid", return_value=parent_tid if in_group else parent_tid+3), \
+                            patch.object(os, "waitid", side_effect=waitid):
+                        row = probe._wait_discovered(child_tid, flags, lambda: True)
+                    self.assertEqual(row, (child_tid, signal.SIGKILL, None) if in_group else (0, 0, None))
+                    self.assertEqual(reports, [True, False] if in_group else [True])
+                    self.assertEqual((opened.call_count, closed.call_count), (0, 0) if is_thread else (1, 1))
+
         for syscall in (109, 112):
             self.failure("executor_identity_mismatch",
                          lambda syscall=syscall: trace._entry(12345, syscall, (0, 0, 0, 0, 0, 0)))
