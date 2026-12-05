@@ -1348,6 +1348,10 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
     reaped, killed_at, last_disk = False, None, started
     leader_may_be_reaped = False
     leader_pin = None
+    group_pin = False
+    retained_terminal = False
+    retained_group_killed = False
+    retained_sample = None
     last_usage, members = started - 0.025, []
     cleanup_errors, trace_reaping_verified = [], False
     omitted_errors = 0
@@ -1356,10 +1360,13 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
     remaining_group_member_ids, group_exit_verified = None, False
 
     def signal_owned_group(signum):
+        nonlocal retained_group_killed
         if not reaped and not leader_may_be_reaped and (trace is None or trace.leader_exit is None):
             # The unconsumed session leader still reserves this numeric group ID.
             _signal_group(proc.pid, signum)
-        elif reaped and leader_pin is not None and members != []:
+            if signum == signal.SIGKILL and trace is None and not group_pin:
+                retained_group_killed = True
+        elif reaped and group_pin and members != []:
             # Once wait4 consumed the leader, only the original kernel handle
             # can address its surviving group, even if the number is reused.
             try:
@@ -1393,6 +1400,102 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     return None
                 return observed
         return None
+
+    def group_sample():
+        nonlocal retained_sample
+        if trace is None and not group_pin and reaped:
+            # Keep the last measured group sample, taken after the owned group
+            # received SIGKILL. A numeric lookup now could see a new group.
+            _require(retained_sample is not None, "native_execution_failed")
+            return retained_sample
+        if retained_sample is not None:
+            sample, retained_sample = retained_sample, None
+            return sample
+        if trace is None and not group_pin:
+            _require(not leader_may_be_reaped, "native_execution_failed")
+        return _group_usage(proc.pid)
+
+    def wait_untraced(target):
+        nonlocal leader_may_be_reaped, retained_terminal, retained_sample
+        if group_pin:
+            if target > 0:
+                leader_may_be_reaped = True
+            result = os.wait4(target, os.WNOHANG)
+            if target > 0:
+                leader_may_be_reaped = bool(result[0])
+            return result
+
+        pending_wait = (0, 0, None)
+        if reaped:
+            return pending_wait
+        # Losing the leader or interrupting its consuming wait leaves no
+        # numeric identity for a retry. Preserve the unknown outcome.
+        _require(not leader_may_be_reaped, "native_execution_failed")
+
+        def within_cutoff():
+            if cleanup_deadline is None:
+                return True
+            now = cleanup_time(retry_before=cleanup_deadline)
+            return now is not None and now <= cleanup_deadline
+
+        options = os.WEXITED | os.WNOHANG | os.WNOWAIT
+        retained_sample = None
+        if not retained_terminal:
+            try:
+                status = os.waitid(os.P_PID, proc.pid, options)
+            except ChildProcessError:
+                leader_may_be_reaped = True
+                raise
+            if status is None:
+                return pending_wait
+            retained_terminal = True
+
+        # The terminal, unconsumed leader reserves its group's numeric ID on
+        # kernels both with and without group-scoped pidfds.
+        retained_sample = _group_usage(proc.pid)
+        if not retained_group_killed and all(pid == proc.pid for pid in retained_sample[2]):
+            # A fork can change the group during /proc enumeration. SIGKILL to
+            # the reserved group also covers concurrent forks on Linux. The
+            # terminal leader's status is fixed; only the subsequent census
+            # can authorize the final wait.
+            if not within_cutoff():
+                return pending_wait
+            retained_sample = None
+            signal_owned_group(signal.SIGKILL)
+            if not within_cutoff():
+                return pending_wait
+            retained_sample = _group_usage(proc.pid)
+        rss, cpu_used, observed = retained_sample
+        siblings = [pid for pid in observed if pid != proc.pid]
+        if siblings:
+            if killed_at is not None or target < 0:
+                for sibling in siblings:
+                    if not within_cutoff():
+                        break
+                    try:
+                        # Only an adopted terminal child can be consumed. Check
+                        # its group *after* observing the waitable child so a
+                        # stale sample cannot admit an unrelated child.
+                        status = os.waitid(os.P_PID, sibling, options)
+                        if status is None or os.getpgid(sibling) != proc.pid:
+                            continue
+                        if not within_cutoff():
+                            break
+                        retained_sample = None
+                        result = os.wait4(sibling, os.WNOHANG)
+                    except (ChildProcessError, ProcessLookupError):
+                        continue
+                    return result if target < 0 else pending_wait
+            return pending_wait
+        if not within_cutoff():
+            return pending_wait
+        retained_sample = None
+        leader_may_be_reaped = True
+        result = os.wait4(proc.pid, os.WNOHANG)
+        leader_may_be_reaped = bool(result[0])
+        if result[0]:
+            retained_sample = (rss, cpu_used, [])
+        return result
 
     bootstrap_argv = [sys.executable, "-I", "-S", "-B", "-c", _NATIVE_BOOTSTRAP,
                       str(cpu), str(limits.address_space_bytes), str(cpu_limit), str(limits.file_bytes),
@@ -1443,8 +1546,11 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     handoff = "leader_pidfd"
                     try:
                         leader_pin = os.pidfd_open(proc.pid)
+                        # Signal zero checks group-scoped support without delivering a signal.
+                        signal.pidfd_send_signal(leader_pin, 0, None, _PIDFD_SIGNAL_PROCESS_GROUP)
+                        group_pin = True
                     except OSError:
-                        pass  # Without the pin, ambiguous retirement still refuses a retry.
+                        pass  # Keep the leader waitable when its group cannot be pinned.
             finally:
                 if defer:
                     try:
@@ -1489,24 +1595,22 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                             proc.returncode = trace.leader_exit
                             receipt["exit_code"] = proc.returncode
                     else:
-                        leader_may_be_reaped = True
-                        pid, wait_status, child_usage = os.wait4(proc.pid, os.WNOHANG)
-                        leader_may_be_reaped = bool(pid)
+                        pid, wait_status, child_usage = wait_untraced(proc.pid)
                         if pid:
                             members = None  # A pre-wait sample cannot establish that the group is empty now.
                             reaped, just_reaped, usage = True, True, child_usage
                             proc.returncode = os.waitstatus_to_exitcode(wait_status)
                             receipt["exit_code"] = proc.returncode
                 now = time.monotonic()
-                if now - last_usage >= 0.025 or just_reaped:
-                    group_rss, group_cpu, members = _group_usage(proc.pid)
+                if now - last_usage >= 0.025 or just_reaped or retained_sample is not None:
+                    group_rss, group_cpu, members = group_sample()
                     last_usage = now
                     receipt["peak_sampled_group_rss_bytes"] = max(receipt["peak_sampled_group_rss_bytes"], group_rss)
                     if group_rss > limits.rss_bytes or group_cpu > cpu_limit:
                         code = code or "resource_limit_exceeded"
                 if time.monotonic() >= effective_deadline:
                     code = code or "deadline_exceeded"
-                if reaped and members:
+                if (reaped and members) or (retained_terminal and members and any(pid != proc.pid for pid in members)):
                     code = code or "native_execution_failed"
                 if time.monotonic() - last_disk >= 0.1:
                     if _owned_size(cwd, index_view=index_view) > limits.disk_bytes or shutil.disk_usage(cwd).free < limits.free_disk_bytes:
@@ -1559,7 +1663,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     cleanup_deadline = start_cleanup + 5
             require_retirement_time = False
             allow_cutoff_wait = False
-            ambiguous_direct_wait = trace is None and leader_may_be_reaped and not reaped
+            ambiguous_direct_wait = trace is None and group_pin and leader_may_be_reaped and not reaped
 
             def can_signal_pin():
                 if cleanup_deadline is None:
@@ -1668,7 +1772,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     wait_interrupted = False
                     if wait_children:
                         try:
-                            waited, wait_status, child_usage = os.wait4(-proc.pid, os.WNOHANG)
+                            waited, wait_status, child_usage = wait_untraced(-proc.pid)
                         except ChildProcessError as cleanup_error:
                             if wait_leader:
                                 note_cleanup_failure("leader_wait", cleanup_error)
@@ -1699,7 +1803,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                                     require_retirement_time and before_scan == cleanup_deadline and not allow_cutoff_wait):
                                 break
                         try:
-                            _, _, remaining_group_member_ids = _group_usage(proc.pid)
+                            _, _, remaining_group_member_ids = group_sample()
                         except (KeyboardInterrupt, SystemExit) as cleanup_error:
                             remaining_group_member_ids = None
                             note_cleanup_failure("group_observation", cleanup_error)
