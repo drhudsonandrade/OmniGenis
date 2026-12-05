@@ -9838,7 +9838,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
 
         with self.subTest(cleanup_failure="empty_known_tracees_does_not_prove_group_empty"):
             error = self.api._Failure("deadline_exceeded")
-            invoke, work, _ = constructed_command(
+            invoke, work, state = constructed_command(
                 error, cleanup_error=self.api._Failure("native_execution_failed"), empty_tracked=True)
             with self.assertRaises(self.api._Failure) as caught:
                 invoke()
@@ -10928,9 +10928,12 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 release_registration = threading.Event()
                 shutdown_started = threading.Event()
                 late_retirements, registration_expired = [], []
+                retained_direct_birth = [None]
                 descendant_caller = None
                 subreaper_set = False
                 armed_at = [None]
+                bootstrap_wait = threading.local()
+                original_group_await = self.api._NativeChild.await_exec
                 observed_pids = None
                 proved_descendant = None
                 exact_descendant_exits = []
@@ -11070,6 +11073,8 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                         descendant_caller.join(8)
                         self.assertFalse(descendant_caller.is_alive(),
                                          "Owned supervisor exceeded bounded fixture cleanup")
+                    self.assertIsNone(retained_direct_birth[0],
+                                      "Supervisor left direct-child retirement unconfirmed")
                     # A stopped previous actor is required for every handoff.
                     # CLEANING entries are included here and in the final gate.
                     for proc in registered_processes():
@@ -11102,6 +11107,29 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                         self.assertIs(birth_owner[0][0], proc)
                         birth_owner[0] = None
 
+                    def finish_launch_ownership():
+                        # Cleared custody records an exact retirement, including
+                        # a late consuming wait. Otherwise the supervisor still
+                        # needs this stack's original birth pidfd for recovery.
+                        birth = kwargs["birth_owner"][0]
+                        if birth is None:
+                            proc.parent_ends.close()
+                        else:
+                            self.assertIs(birth[0], proc)
+                            with registration_lock:
+                                if proc.bootstrap_ready:
+                                    row = group_ownership._row(proc)
+                                    self.assertIs(row["owner"], callback_owner)
+                                    self.assertIs(row["actor"], threading.current_thread())
+                                    self.assertNotEqual(row["state"], "RETIRED")
+                                    row["owner"] = supervisor_owner
+                                else:
+                                    # No bootstrap ACK was recorded and no grant
+                                    # was issued. Keep direct-child custody separate.
+                                    self.assertNotIn(proc.pid, group_ownership.rows)
+                                    self.assertIsNone(retained_direct_birth[0])
+                                    retained_direct_birth[0] = birth
+
                     def retire_launch_group(end):
                         try:
                             timely = reap_owned_group(proc, callback_owner, end)
@@ -11127,11 +11155,9 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                         # registration. Admit its real child through the product gate
                         # before waiting for that child's descendant to report ready.
                         pin = proc.signal_pin
-                        bootstrap_ready = False
                         try:
                             proc.child_ends.close()
                             proc.await_exec(fixture_startup_cutoff)
-                            bootstrap_ready = True
                             proc.authorize_start(pin, fixture_startup_cutoff)
                             if not release_registration.wait(10):
                                 registration_expired.append(proc.pid)
@@ -11141,10 +11167,10 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                             end = time.monotonic() + 2
                             with ExitStack() as retirement:
                                 retirement.callback(registration_done.set)
-                                _fixture_own_close(retirement, proc.parent_ends.close, "launch channels")
-                                if bootstrap_ready:
+                                _fixture_own_close(retirement, finish_launch_ownership, "launch channels")
+                                if proc.bootstrap_ready:
                                     # A grant might already have been written. The
-                                    # successful exec also proves setsid completed.
+                                    # recorded bootstrap ACK proves setsid completed.
                                     with registration_lock:
                                         group_processes.append(proc)
                                         group_ownership.register(proc, callback_owner,
@@ -11173,7 +11199,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                         # after closure; it never returns an already-reaped Popen.
                         with ExitStack() as retirement:
                             retirement.callback(registration_done.set)
-                            _fixture_own_close(retirement, proc.parent_ends.close, "launch channels")
+                            _fixture_own_close(retirement, finish_launch_ownership, "launch channels")
                             signal_owned_group(proc, callback_owner)
                             try:
                                 retired = reap_owned_group(proc, callback_owner, time.monotonic() + 2)
@@ -11185,6 +11211,16 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                             raise retired_launch
                     registration_done.set()
                     return proc
+
+                def observe_supervisor_signal_group(pid, signum):
+                    with registration_lock:
+                        proc = next((item for item in group_processes if item.pid == pid), None)
+                        row = group_ownership.rows.get(pid)
+                        if (proc is None or row is None or row["process"] is not proc
+                                or not group_ownership.signal(proc, supervisor_owner, signum)):
+                            # A refused signal must not let the supervisor mark
+                            # the group killed before its protected wait.
+                            raise self.api._Failure("native_execution_failed")
 
                 def observe_owned_wait4(pid, options):
                     self.assertEqual(options, os.WNOHANG)
@@ -11214,15 +11250,40 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     self.assertEqual(options, os.WNOHANG)
                     with registration_lock:
                         self.assertEqual(created_pids, [pid])
-                        proc = next(proc for proc in group_processes if proc.pid == pid)
-                        observed = group_ownership.wait(
-                            proc, supervisor_owner, pid,
-                            lambda: original_group_descriptor_wait(pin, pid, options))
+                        if retained_direct_birth[0] is not None:
+                            proc, birth_result = retained_direct_birth[0]
+                            self.assertFalse(proc.bootstrap_ready)
+                            self.assertEqual((pid, pin), (birth_result[0], birth_result[1]))
+                            self.assertEqual((proc.pid, proc.signal_pin), (pid, pin))
+                            self.assertNotIn(pid, group_ownership.rows)
+                            observed = original_group_descriptor_wait(pin, pid, options)
+                            if observed[0]:
+                                self.assertEqual(observed[0], pid)
+                                retained_direct_birth[0] = None
+                        else:
+                            proc = next(proc for proc in group_processes if proc.pid == pid)
+                            observed = group_ownership.wait(
+                                proc, supervisor_owner, pid,
+                                lambda: original_group_descriptor_wait(pin, pid, options))
                         if observed[0]:
                             terminal_observations.append((observed[0], observed[1]))
                         return observed
 
+                def await_group_bootstrap(proc, deadline):
+                    self.assertIn(deadline, (group_started + 1, fixture_startup_cutoff))
+                    self.assertIsNone(armed_at[0], "Supervisor clock armed before bootstrap ACK")
+                    bootstrap_wait.active = True
+                    try:
+                        original_group_await(proc, fixture_startup_cutoff)
+                        self.assertTrue(proc.bootstrap_ready)
+                        self.assertLess(time.monotonic(), fixture_startup_cutoff,
+                                        "Bootstrap ACK missed its real startup cutoff")
+                    finally:
+                        bootstrap_wait.active = False
+
                 def supervisor_now():
+                    if getattr(bootstrap_wait, "active", False):
+                        return time.monotonic()
                     armed = armed_at[0]
                     return (group_started if armed is None
                             else group_started + time.monotonic() - armed)
@@ -11260,6 +11321,8 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     descendant_caller = threading.Thread(target=run_descendant_group, daemon=True)
                     with patch.object(self.api, "_launch_native", side_effect=capture_group_launch), \
                             patch.object(self.api, "_NATIVE_BOOTSTRAP", fixture_bootstrap), \
+                            patch.object(self.api._NativeChild, "await_exec", new=await_group_bootstrap), \
+                            patch.object(self.api, "_signal_group", new=observe_supervisor_signal_group), \
                             patch.object(self.api.os, "wait4", side_effect=observe_owned_wait4), \
                             patch.object(self.api, "_wait_terminal_pidfd", side_effect=observe_owned_descriptor_wait), \
                             patch.object(signal, "pidfd_send_signal", side_effect=observe_signal), \

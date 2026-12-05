@@ -3843,6 +3843,12 @@ class _BgzfReader:
                  and len(data) <= 65536, "output_checksum_error")
         crc, isize = struct.unpack("<II", tail[-8:])
         _require(isize == len(data) and crc == zlib.crc32(data) & 0xffffffff, "output_checksum_error")
+        # Admit a replacement table while the old table and decoded block stay
+        # resident. The owned integer-key map only grows; four times its current
+        # reported size covers the next CPython table, including an index-width step.
+        metadata_bytes = sys.getsizeof((0, 0)) + 4 * sys.getsizeof(MAX_DECODED_BYTES)
+        _array_budget(_payload_pages(4 * sys.getsizeof(self.blocks))
+                      + _payload_pages(metadata_bytes), self.deadline)
         self.blocks[offset] = (self.decoded, len(data))
         self.compressed += size
         self.decoded += len(data)
@@ -4379,9 +4385,25 @@ def _validate_bai(path, contigs, blocks, spans, boundaries, no_coordinate, deadl
                 since_check = 0
             yield item
 
+    _array_budget(_payload_pages(4 * sys.getsizeof({})), deadline)
     by_ref = defaultdict(list)
     span_starts, span_ends = {}, {}
+    pointer = struct.calcsize("@P")
     for item in budgeted(spans):
+        # Existing tables, lists and span tuples remain in the measured RSS.
+        # Admit all possible replacement allocations before this span mutates
+        # either append-only integer-key map or its per-reference list.
+        growth = (_payload_pages(4 * sys.getsizeof(span_starts))
+                  + _payload_pages(4 * sys.getsizeof(span_ends)))
+        if item[2] >= 0:
+            placed = by_ref.get(item[2])
+            if placed is None:
+                growth += _payload_pages(4 * sys.getsizeof(by_ref))
+                growth += _payload_pages(sys.getsizeof([]) + 8 * pointer)
+            else:
+                growth += _payload_pages(sys.getsizeof(placed)
+                                         + 2 * (len(placed) + 1) * pointer)
+        _array_budget(growth, deadline)
         span_starts[item[0]], span_ends[item[1]] = item, item
         if item[2] >= 0:
             by_ref[item[2]].append(item)
@@ -4449,7 +4471,7 @@ def _validate_bai(path, contigs, blocks, spans, boundaries, no_coordinate, deadl
                 linear_bounds[window] = following
             else:
                 following = linear_bounds[window]
-        placed = by_ref[rid]
+        placed = by_ref.get(rid, ())
         if placed:
             first, last = placed[0][:2]
             mapped = 0
@@ -4742,6 +4764,10 @@ def _save_terminal(workspace, result, started, *, replace=False, deadline=None, 
 
     The final seal rename may finish after the cutoff. Its successful completion
     is final; no refusal-capable acceptance check follows it.
+    This is an atomic publication point in the live filesystem, not a power-loss
+    durability guarantee. The pending result and seal contents are fsynced, but
+    the workspace and its parent directory are not. After a host crash, require
+    the complete saved-result, seal and artifact verification before reuse.
     """
     _require(not replace or not result.is_valid, "promotion_failed")
     refusal_deadline = deadline if not result.is_valid else None
@@ -4827,6 +4853,10 @@ def align_paired_fastq(
     Private command/SAM evidence remains in a unique caller-owned work directory.
     One shared deadline governs success admission and the result rename. An
     admitted final terminal-seal rename may finish later and still return VALID.
+    That seal provides atomic publication, not guaranteed persistence across a
+    host crash or power loss: workspace and parent directory entries are not
+    fsynced. After restart, verify the complete saved result, seal and both
+    artifact files before reuse; missing or mismatched evidence is not success.
     Refusal cleanup may outlast that deadline; exhausted refusals return without
     starting diagnostic persistence or rereading the result schema.
     """
