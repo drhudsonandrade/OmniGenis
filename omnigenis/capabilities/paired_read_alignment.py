@@ -7,6 +7,7 @@ native stderr or operational paths. No default processing route is registered.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 import errno
 import fcntl
@@ -130,6 +131,53 @@ class _Failure(ValueError):
 def _require(condition, code):
     if not condition:
         raise _Failure(code)
+
+
+def _finish_cleanup(initiating, failures):
+    """Keep the first cancellation, then the body error, then the first close error."""
+    if not failures:
+        return
+    selected = initiating
+    for _, error in failures:
+        if selected is None or (isinstance(error, (KeyboardInterrupt, SystemExit))
+                                and not isinstance(selected, (KeyboardInterrupt, SystemExit))):
+            selected = error
+    try:
+        notes = getattr(selected, "__notes__", [])
+        if type(notes) is list:
+            for stage, error in failures[:max(0, 8 - len(notes))]:
+                selected.add_note(stage + ": " + type(error).__name__[:64])
+    except (KeyboardInterrupt, SystemExit) as note_error:
+        if not isinstance(selected, (KeyboardInterrupt, SystemExit)):
+            raise note_error from selected
+    except Exception:
+        pass
+    if selected is not initiating:
+        if initiating is not None:
+            raise selected from initiating
+        raise selected
+
+
+@contextmanager
+def _owned_context(manager, stage, on_close_failure=None):
+    """Exit an acquired file or selector without masking the operation it served."""
+    value = manager.__enter__()
+    initiating = None
+    try:
+        yield value
+    except BaseException as error:
+        initiating = error
+        raise
+    finally:
+        try:
+            if initiating is None:
+                manager.__exit__(None, None, None)
+            else:
+                manager.__exit__(type(initiating), initiating, initiating.__traceback__)
+        except BaseException as error:
+            if on_close_failure is not None:
+                on_close_failure(stage, error, initiating)
+            _finish_cleanup(initiating, [(stage, error)])
 
 
 def _canonical(value):
@@ -521,7 +569,7 @@ def _snapshot_inputs(r1: bytes, r2: bytes, input_profile: dict,
     try:
         for name in ("alignment-input-r1", "alignment-input-r2"):
             fds.append(os.memfd_create(name, os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING))
-        files, snapshot_failed = [], False
+        files, snapshot_error = [], None
         try:
             files.append(paths[0].open("xb"))
             files.append(paths[1].open("xb"))
@@ -543,19 +591,17 @@ def _snapshot_inputs(r1: bytes, r2: bytes, input_profile: dict,
                 os.fsync(right.fileno())
             except OSError:
                 raise _Failure("resource_unavailable") from None
-        except BaseException:
-            snapshot_failed = True
+        except BaseException as error:
+            snapshot_error = error
             raise
         finally:
-            close_error = None
+            failures = []
             for stream in reversed(files):
                 try:
                     stream.close()
                 except BaseException as error:
-                    if close_error is None:
-                        close_error = error
-            if not snapshot_failed and close_error is not None:
-                raise close_error
+                    failures.append(("_snapshot_inputs.stream", error))
+            _finish_cleanup(snapshot_error, failures)
         accepted = intake.to_dict()["canonical_payload"]["accepted_pair"]
         _require(accepted["input_profile_sha256"] == _sha(profile_json), "input_identity_changed")
         seals = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
@@ -593,12 +639,14 @@ def _snapshot_inputs(r1: bytes, r2: bytes, input_profile: dict,
                               paths[0], paths[1], tuple(fds), tuple(identities),
                               expected, {k: tuple(sorted(v)) for k, v in source.items()},
                               tuple(row for pair in zip(*ordered) for row in pair))
-    except BaseException:
+    except BaseException as initiating:
+        failures = []
         for fd in fds:
             try:
                 os.close(fd)
-            except BaseException:
-                pass
+            except BaseException as error:
+                failures.append(("_snapshot_inputs.memfd", error))
+        _finish_cleanup(initiating, failures)
         raise
 
 
@@ -643,8 +691,12 @@ class _CommandLimits:
 def _owned_size(root, *, index_view=None):
     _require(index_view is None or type(index_view) is _IndexView, "resource_limit_exceeded")
     allowed_links = {} if index_view is None else index_view.allowed_links(root)
+
+    def refuse_scan(error):
+        raise _Failure("resource_limit_exceeded") from error
+
     total = 0
-    for directory, dirs, files in os.walk(root, followlinks=False):
+    for directory, dirs, files in os.walk(root, onerror=refuse_scan, followlinks=False):
         _require(all(not (Path(directory) / name).is_symlink() for name in dirs), "resource_limit_exceeded")
         for name in files:
             path = Path(directory) / name
@@ -1652,6 +1704,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
     retirement_cancellation = None
     cleanup_deadline = None
     remaining_group_member_ids, group_exit_verified = None, False
+    output_body_failure = None
 
     def signal_owned_group(signum):
         nonlocal retained_group_killed
@@ -1689,6 +1742,12 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     return None
                 return observed
         return None
+
+    def record_output_close(stage, error, body):
+        nonlocal output_body_failure
+        if output_body_failure is None and isinstance(body, _Failure):
+            output_body_failure = body
+        note_cleanup_failure(stage, error)
 
     def group_sample():
         nonlocal retained_sample
@@ -1812,7 +1871,9 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
             trace = _RuntimeTrace(runtime_guard, effective_deadline)
         stdout_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         stderr_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with stdout_path.open("xb") as out, stderr_path.open("xb") as err, selectors.DefaultSelector() as selector:
+        with (_owned_context(stdout_path.open("xb"), "output_stdout", record_output_close) as out,
+              _owned_context(stderr_path.open("xb"), "output_stderr", record_output_close) as err,
+              _owned_context(selectors.DefaultSelector(), "output_selector", record_output_close) as selector):
             os.chmod(stdout_path, 0o600)
             os.chmod(stderr_path, 0o600)
             try:
@@ -1965,7 +2026,8 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
         receipt["status"] = "PASS"
     except BaseException as error:
         initiating_error = error
-        diagnostic = code or (error.code if isinstance(error, _Failure) else "native_execution_failed")
+        cause = output_body_failure if output_body_failure is not None else error
+        diagnostic = code or (cause.code if isinstance(cause, _Failure) else "native_execution_failed")
         receipt["diagnostic"] = diagnostic
         if proc is not None:
             if cleanup_deadline is None:
@@ -2694,7 +2756,7 @@ def _observe_resources(resources: AlignmentResources, workspace: Path, deadline:
         expected_libraries = {row["soname"]: row for row in executor["runtime_libraries"]}
         found, library_paths = {}, {}
         ldd_fd, ldd_identity = _sealed_copy(ldd, lp, deadline, script=True)
-        discovery_failed = False
+        discovery_error = None
         try:
             identities.append((ldd, ldd_identity, "executor_identity_mismatch"))
             for name in ("bwa", "samtools"):
@@ -2731,15 +2793,14 @@ def _observe_resources(resources: AlignmentResources, workspace: Path, deadline:
                     library_paths[soname] = resolved
                     identities.append((resolved, observed, "executor_identity_mismatch"))
                 _require(sorted(names) == executor["runtime_library_sets"][name], "executor_identity_mismatch")
-        except BaseException:
-            discovery_failed = True
+        except BaseException as error:
+            discovery_error = error
             raise
         finally:
             try:
                 os.close(ldd_fd)
-            except BaseException:
-                if not discovery_failed:
-                    raise
+            except BaseException as cleanup_error:
+                _finish_cleanup(discovery_error, [("_observe_resources.ldd_close", cleanup_error)])
         libraries = [found[name] for name in sorted(found)]
         library_digest = _sha(_canonical(libraries))
         _require(libraries == executor["runtime_libraries"]
@@ -2813,27 +2874,20 @@ def _observe_resources(resources: AlignmentResources, workspace: Path, deadline:
         return _ObservedResources(contigs, reference_binding, executor_binding,
                                   tuple(identities), prefix, tuple(fds[:2]), index_view, runtime_guards, cpu=cpu)
     except BaseException as error:
-        notes = []
+        failures = []
         owned_view, index_view = index_view, None
         owned_fds, fds = tuple(dict.fromkeys(fds)), []
         if owned_view is not None:
             try:
                 owned_view.close()
             except BaseException as cleanup_error:
-                notes.append("_observe_resources.index_close: " + type(cleanup_error).__name__[:64])
+                failures.append(("_observe_resources.index_close", cleanup_error))
         for fd in owned_fds:
             try:
                 os.close(fd)
             except BaseException as cleanup_error:
-                if len(notes) < 8:
-                    notes.append("_observe_resources.close: " + type(cleanup_error).__name__[:64])
-        try:
-            retained = getattr(error, "__notes__", [])
-            if type(retained) is list:
-                for note in notes[:max(0, 8 - len(retained))]:
-                    error.add_note(note)
-        except BaseException:
-            pass
+                failures.append(("_observe_resources.close", cleanup_error))
+        _finish_cleanup(error, failures)
         raise
 
 
@@ -3552,11 +3606,9 @@ def _restore_sam_quality_sentinels(snapshot, *, contigs, read_group, sam_path, b
     """Recover only source-proven solitary Phred9 values lost by SAM-to-BAM conversion."""
     _verify_snapshot(snapshot, deadline)
     source = _iter_sam(sam_path, contigs, read_group, deadline)
-    try:
+    with _owned_context(closing(source), "quality.source_close"):
         source_header = next(source)
         semantic, projected, recoveries = _source_sam_proof(snapshot, source)
-    finally:
-        source.close()
     if not recoveries:
         return
     temporary = Path(bam_path).with_name("alignment-quality.tmp.bam")
@@ -3565,7 +3617,7 @@ def _restore_sam_quality_sentinels(snapshot, *, contigs, read_group, sam_path, b
     created = False
     initiating_failure = None
     try:
-        with temporary.open("xb") as output:
+        with _owned_context(temporary.open("xb"), "quality.output_close") as output:
             created = True
             os.chmod(temporary, 0o600)
             writer = _BoundedBgzfWriter(output, temporary.parent, deadline)
@@ -3624,9 +3676,7 @@ def _restore_sam_quality_sentinels(snapshot, *, contigs, read_group, sam_path, b
                 temporary.unlink(missing_ok=True)
             except BaseException as cleanup_error:
                 cleanup_failures.append(("temporary_unlink", cleanup_error))
-        if cleanup_failures:
-            if initiating_failure is None:
-                raise cleanup_failures[0][1]
+        if cleanup_failures and initiating_failure is not None:
             cleanup_details = [
                 {
                     "stage": stage,
@@ -3648,8 +3698,9 @@ def _restore_sam_quality_sentinels(snapshot, *, contigs, read_group, sam_path, b
                 cleanup_receipt["additional_cleanup_failures"] = cleanup_details[1:]
             try:
                 _private_json(temporary.with_name("alignment-quality.cleanup.json"), cleanup_receipt)
-            except BaseException:
-                pass
+            except BaseException as error:
+                cleanup_failures.append(("cleanup_receipt", error))
+        _finish_cleanup(initiating_failure, cleanup_failures)
 
 
 class _Accounting:

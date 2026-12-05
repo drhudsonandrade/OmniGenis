@@ -4667,6 +4667,66 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                         self.assertTrue(receipt['cleanup_failure']['group_exit_verified'])
                     self.assertIn("_run_native.stdout_close: SystemExit", expected.__notes__)
 
+        for body, faults, selected in (
+                (self.api._Failure("executor_identity_mismatch"), {"err": OSError()}, "body"),
+                (KeyboardInterrupt(), {"selector": SystemExit(), "out": OSError()}, "body"),
+                (self.api._Failure("deadline_exceeded"), {"selector": OSError(), "err": SystemExit()}, "err"),
+                (None, {"selector": OSError(), "err": KeyboardInterrupt(), "out": SystemExit()}, "err"),
+                (None, {"out": OSError()}, "supervisor")):
+            with self.subTest(output_scope=selected, body=type(body).__name__), ExitStack() as stack:
+                self.counter += 1
+                work = self.work / ("command-output-close-" + str(self.counter))
+                work.mkdir()
+                attempts = []
+                real_open = Path.open
+                real_selector = self.api.selectors.DefaultSelector
+
+                @contextmanager
+                def recording(role, context):
+                    try:
+                        with context as item:
+                            yield item
+                    finally:
+                        attempts.append(role)
+                        if role in faults:
+                            raise faults[role]
+
+                def open_output(path, *args, **kwargs):
+                    raw = real_open(path, *args, **kwargs)
+                    return recording(path.name, raw) if path in (work/"out", work/"err") else raw
+
+                stream = SimpleNamespace(fileno=lambda: -1, close=lambda: None)
+                proc = SimpleNamespace(pid=42001, stdout=stream, stderr=stream)
+                usage = SimpleNamespace(ru_maxrss=1, ru_utime=0.0, ru_stime=0.0)
+                selector = real_selector()
+                stack.callback(selector.close)
+                stack.enter_context(patch.object(selector, "register"))
+                stack.enter_context(patch.object(self.api.selectors, "DefaultSelector",
+                                                 return_value=recording("selector", selector)))
+                stack.enter_context(patch.object(Path, "open", new=open_output))
+                stack.enter_context(patch.object(self.api.subprocess, "Popen", return_value=proc,
+                                                 side_effect=body))
+                stack.enter_context(patch.object(os, "pidfd_open", side_effect=ProcessLookupError))
+                stack.enter_context(patch.object(os, "set_blocking"))
+                stack.enter_context(patch.object(os, "waitid", return_value=SimpleNamespace(
+                    si_pid=proc.pid, si_code=os.CLD_EXITED, si_status=0)))
+                stack.enter_context(patch.object(self.api, "_group_usage", return_value=(0, 0, [proc.pid])))
+                stack.enter_context(patch.object(self.api, "_signal_group"))
+                stack.enter_context(patch.object(os, "wait4", return_value=(proc.pid, 0, usage)))
+                expected = body if selected == "body" else faults.get(selected)
+                with self.assertRaises(type(expected) if expected is not None else self.api._Failure) as caught:
+                    self.api._run_native([sys.executable, "-c", "pass"], cwd=work, deadline=time.monotonic()+3,
+                                         limits=self.small_limits(), stdout_path=work/"out", stderr_path=work/"err")
+                if expected is not None:
+                    self.assertIs(caught.exception, expected)
+                if body is not None and selected != "body":
+                    self.assertIs(caught.exception.__cause__, body)
+                self.assertEqual(attempts, ["selector", "err", "out"])
+                receipt = json.loads((work/"out.receipt.json").read_bytes())
+                self.assertEqual(receipt["status"], "FAIL")
+                self.assertEqual(receipt["diagnostic"], body.code if isinstance(body, self.api._Failure)
+                                 else "native_execution_failed")
+
         with self.subTest(cleanup_deadline='expired'):
             work = self.work / 'expired-cleanup'
             work.mkdir(mode=0o700)
@@ -5282,9 +5342,12 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
         original_memfd_create = self.api.os.memfd_create
         original_close = os.close
         original_intake = self.api.validate_paired_fastq
-        for initiating in (self.api._Failure("deadline_exceeded"),
-                           KeyboardInterrupt(), SystemExit(9), None):
-            with self.subTest(snapshot_close_after=type(initiating).__name__):
+        for initiating, cancel_at in ((self.api._Failure("deadline_exceeded"), None),
+                                     (KeyboardInterrupt(), None), (SystemExit(9), None), (None, None),
+                                     (self.api._Failure("deadline_exceeded"), "r2"),
+                                     (None, "r1"), (self.api._Failure("input_identity_changed"), "memfd"),
+                                     (SystemExit(8), "r2")):
+            with self.subTest(snapshot_close_after=type(initiating).__name__, cancel_at=cancel_at):
                 self.counter += 1
                 close_work = self.work / ("snapshot-close-" + str(self.counter))
                 close_work.mkdir()
@@ -5294,6 +5357,14 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
                 file_errors = {path: OSError(28, "Constructed snapshot close failure")
                                for path in close_paths}
                 fd_error = OSError(5, "Constructed memfd close failure")
+                cancellation = KeyboardInterrupt(cancel_at)
+                if cancel_at in ("r1", "r2"):
+                    file_errors[close_paths[int(cancel_at == "r2")]] = cancellation
+                    fd_error = SystemExit("later memfd close")
+                elif cancel_at == "memfd":
+                    fd_error = cancellation
+                expected = (cancellation if cancel_at and not isinstance(initiating, (KeyboardInterrupt, SystemExit))
+                            else initiating if initiating is not None else file_errors[close_paths[1]])
 
                 class ClosingSnapshot:
                     def __init__(stream, raw, path):
@@ -5350,13 +5421,12 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
                         stack.enter_context(patch.object(
                             self.api, "validate_paired_fastq",
                             side_effect=original_intake if initiating is None else refused_intake))
-                        with self.assertRaises(OSError if initiating is None else type(initiating)) as caught:
+                        with self.assertRaises(type(expected)) as caught:
                             self.api._snapshot_inputs(
                                 r1, r2, input_profile, close_work, time.monotonic() + 10)
-                    if initiating is not None:
-                        self.assertIs(caught.exception, initiating)
-                    else:
-                        self.assertIn(caught.exception, tuple(file_errors.values()))
+                    self.assertIs(caught.exception, expected)
+                    if expected is cancellation and initiating is not None:
+                        self.assertIs(expected.__cause__, initiating)
                     self.assertEqual(len(opened), 2)
                     self.assertCountEqual(file_attempts, close_paths)
                     self.assertTrue(all(stream.closed for stream in opened))
@@ -5799,7 +5869,7 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
     @_fixture_group_capable_pin()
     def discovery_observation(self, mode, *, capture_receipts=False,
                               initiating_error=None, failure_phase=None,
-                              close_fault=None, cleanup_events=None, cpu_masks=None):
+                              close_fault=None, cleanup_events=None, cpu_masks=None, close_exception=None):
         """Observe discovery through owned bytes without running a shell or tool."""
         self.counter += 1
         directory = self.work / ("discovery-" + str(self.counter))
@@ -5819,7 +5889,7 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
         descriptors, executor_fds, observations = [], {}, []
         descriptor_roles, open_owned = {}, set()
         cleanup_events = [] if cleanup_events is None else cleanup_events
-        close_failure = OSError(5, "Constructed owned descriptor close failure")
+        close_failure = close_exception or OSError(5, "Constructed owned descriptor close failure")
         close_fault_raised = [False]
         real_verify = self.api._verify_file_identity
         real_sealed = self.api._sealed_copy
@@ -5991,7 +6061,9 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
                         resources, directory, time.monotonic() + 20, profiles))
                     self.assertEqual(bootstrap_cpus, [])
                 elif initiating_error is not None or close_fault is not None:
-                    expected = initiating_error if initiating_error is not None else close_failure
+                    expected = (initiating_error if isinstance(initiating_error, (KeyboardInterrupt, SystemExit)) else
+                                close_failure if isinstance(close_failure, (KeyboardInterrupt, SystemExit)) else
+                                initiating_error if initiating_error is not None else close_failure)
                     with self.assertRaises(type(expected)) as caught:
                         self.api._observe_resources(resources, directory, time.monotonic() + 20, profiles)
                     self.assertIs(caught.exception, expected)
@@ -6123,6 +6195,16 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
 
         # Discovery cleanup must preserve its initiating failure while every
         # later owned descriptor still receives its own close attempt.
+        for role, phase in (("ldd", "discovery"), ("bwa", "version"), ("loader", "version")):
+            with self.subTest(discovery_cancel_at=role):
+                initiating, cancel = self.api._Failure("deadline_exceeded"), SystemExit(role)
+                events = []
+                self.discovery_observation("unchanged", initiating_error=initiating, failure_phase=phase,
+                                           close_fault=role, close_exception=cancel, cleanup_events=events)
+                self.assertIs(cancel.__cause__, initiating)
+                self.assertEqual([e["role"] for e in events], ["ldd", "bwa", "samtools"] +
+                                 (["loader"] if phase == "version" else []))
+                self.assertTrue(all(e["closed"] for e in events))
         for close_role, phase, initial_kind in (
                 ("ldd", "discovery", "deadline_exceeded"),
                 ("ldd", "discovery", "KeyboardInterrupt"),
@@ -6661,11 +6743,14 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
         original_private_json = self.api._private_json
         for failure_kind in ("deadline_exceeded", "resource_limit_exceeded",
                              "KeyboardInterrupt", "SystemExit"):
-            for log_failure in (None, "OSError", "_Failure"):
+            for log_failure in (None, "OSError", "_Failure", "KeyboardInterrupt"):
                 with self.subTest(quality_failure=failure_kind, cleanup_log=log_failure):
                     initiating = (KeyboardInterrupt() if failure_kind == "KeyboardInterrupt"
                                   else SystemExit(9) if failure_kind == "SystemExit"
                                   else self.api._Failure(failure_kind))
+                    log_cancellation = KeyboardInterrupt("quality receipt")
+                    expected = (log_cancellation if log_failure == "KeyboardInterrupt" and
+                                not isinstance(initiating, (KeyboardInterrupt, SystemExit)) else initiating)
                     failed_paths, _ = self.vectors(missing_records)
                     bam_path = failed_paths["bam_path"]
                     original_bam = bam_path.read_bytes()
@@ -6690,18 +6775,22 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
                                 raise OSError(30, "Constructed receipt write failure")
                             if log_failure == "_Failure":
                                 raise self.api._Failure("resource_limit_exceeded")
+                            if log_failure == "KeyboardInterrupt":
+                                raise log_cancellation
                         return original_private_json(path, value, **kwargs)
 
                     try:
                         with patch.object(self.api._BoundedBgzfWriter, "_physical", partial_write), \
                                 patch.object(Path, "unlink", denied_unlink), \
                                 patch.object(self.api, "_private_json", side_effect=cleanup_json):
-                            with self.assertRaises(type(initiating)) as caught:
+                            with self.assertRaises(type(expected)) as caught:
                                 self.api._restore_sam_quality_sentinels(
                                     tiny_snapshot, contigs=CONTIGS, read_group=RG,
                                     sam_path=failed_paths["sam_path"], bam_path=bam_path,
                                     deadline=time.monotonic() + 30)
-                            self.assertIs(caught.exception, initiating)
+                            self.assertIs(caught.exception, expected)
+                            if expected is log_cancellation:
+                                self.assertIs(expected.__cause__, initiating)
                         self.assertEqual(len(physical_writes), 1)
                         self.assertGreater(physical_writes[0], 0)
                         self.assertTrue(temporary_path.exists())
@@ -6727,14 +6816,61 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
                         temporary_path.unlink(missing_ok=True)
 
 
+        # Source and temporary-stream exits also preserve a processing cancellation.
+        for stage in ("source", "temporary"):
+            with self.subTest(quality_stream_exit=stage), ExitStack() as stack:
+                paths_with_repairs, _ = self.vectors(missing_records)
+                bam = paths_with_repairs["bam_path"]
+                temporary = bam.with_name("alignment-quality.tmp.bam")
+                first = KeyboardInterrupt(stage)
+                closed = []
+                if stage == "source":
+                    class Source:
+                        def __next__(self):
+                            return ()
+
+                        def close(self):
+                            closed.append(stage)
+                            raise OSError(stage)
+
+                    stack.enter_context(patch.object(self.api, "_iter_sam", return_value=Source()))
+                    stack.enter_context(patch.object(self.api, "_source_sam_proof", side_effect=first))
+                else:
+                    original_open = Path.open
+
+                    @contextmanager
+                    def failing_exit(raw):
+                        try:
+                            with raw as output:
+                                yield output
+                        finally:
+                            closed.append(stage)
+                            raise OSError(stage)
+
+                    def open_output(path, *args, **kwargs):
+                        raw = original_open(path, *args, **kwargs)
+                        return failing_exit(raw) if path == temporary else raw
+
+                    stack.enter_context(patch.object(Path, "open", new=open_output))
+                    stack.enter_context(patch.object(self.api._BoundedBgzfWriter, "_physical", side_effect=first))
+                with self.assertRaises(KeyboardInterrupt) as caught:
+                    self.api._restore_sam_quality_sentinels(tiny_snapshot, contigs=CONTIGS, read_group=RG,
+                        sam_path=paths_with_repairs["sam_path"], bam_path=bam, deadline=time.monotonic()+30)
+                self.assertIs(caught.exception, first)
+                self.assertEqual(closed, [stage])
+                self.assertFalse(temporary.exists())
+
         # A reader-close failure cannot skip temporary unlink or replace an
         # active processing/cancellation failure. Close-only failure stays fatal.
         original_reader_close = self.api._BgzfReader.close
-        for initial_kind in ("deadline_exceeded", "KeyboardInterrupt", None):
-            with self.subTest(quality_reader_close=initial_kind):
+        for initial_kind, cancel_at in (("deadline_exceeded", None), ("KeyboardInterrupt", None), (None, None),
+                                        ("deadline_exceeded", "reader"), ("deadline_exceeded", "unlink"),
+                                        ("KeyboardInterrupt", "unlink"), (None, "unlink")):
+            with self.subTest(quality_reader_close=initial_kind, cancellation=cancel_at):
                 initiating = (KeyboardInterrupt() if initial_kind == "KeyboardInterrupt"
                               else self.api._Failure(initial_kind) if initial_kind else None)
                 close_failure = OSError(5, "Constructed physical reader close failure")
+                cancellation = SystemExit("quality " + str(cancel_at))
                 failed_paths, _ = self.vectors(missing_records)
                 bam_path = failed_paths["bam_path"]
                 original_bam = bam_path.read_bytes()
@@ -6744,11 +6880,14 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
                 def fail_reader_close(reader):
                     original_reader_close(reader)
                     close_attempts.append(reader)
-                    raise close_failure
+                    raise cancellation if cancel_at == "reader" else close_failure
 
                 def observe_unlink(path, *args, **kwargs):
                     if path == temporary_path:
                         unlink_attempts.append(path.name)
+                        if cancel_at in ("reader", "unlink"):
+                            original_unlink(path, *args, **kwargs)
+                            raise cancellation if cancel_at == "unlink" else KeyboardInterrupt("later unlink")
                     return original_unlink(path, *args, **kwargs)
 
                 def initiating_write(writer, value):
@@ -6762,13 +6901,16 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
                         if initiating is not None:
                             stack.enter_context(patch.object(
                                 self.api._BoundedBgzfWriter, "_physical", initiating_write))
-                        expected = initiating if initiating is not None else close_failure
+                        expected = (initiating if isinstance(initiating, KeyboardInterrupt) else
+                                    cancellation if cancel_at else initiating if initiating is not None else close_failure)
                         with self.assertRaises(type(expected)) as caught:
                             self.api._restore_sam_quality_sentinels(
                                 tiny_snapshot, contigs=CONTIGS, read_group=RG,
                                 sam_path=failed_paths["sam_path"], bam_path=bam_path,
                                 deadline=time.monotonic() + 30)
                         self.assertIs(caught.exception, expected)
+                        if expected is cancellation and initiating is not None:
+                            self.assertIs(expected.__cause__, initiating)
                     self.assertEqual(len(close_attempts), 1)
                     self.assertEqual(unlink_attempts, ["alignment-quality.tmp.bam"])
                     self.assertFalse(temporary_path.exists())
@@ -8624,6 +8766,23 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
 
         # Observe a real same-group descendant before arming the timeout and
         # after product cleanup. Fixture cleanup cannot satisfy the product proof.
+        def observe_startup(caller_alive, ready, cutoff):
+            while caller_alive() and time.monotonic() < cutoff:
+                if ready():
+                    observed_at = time.monotonic()
+                    return observed_at if observed_at < cutoff else None
+                time.sleep(0.01)
+            return None
+
+        for observed, accepted in ((7.99, True), (8.0, False), (8.01, False)):
+            with self.subTest(fixture_ready_observed=observed):
+                # The PID capture and file can become visible during the last poll.
+                with patch.object(time, "monotonic", side_effect=(7.98, observed)):
+                    actual = observe_startup(lambda: True, lambda: True, 8.0)
+                self.assertEqual(actual, observed if accepted else None)
+        with patch.object(time, "monotonic", return_value=8.0):
+            self.assertIsNone(observe_startup(lambda: True, lambda: self.fail("Poll after cutoff"), 8.0))
+
         def live_owned_group(late_registration, group_number, *, graceful_control=False, force_leader_only=False):
             with self.subTest(live_descendant_timeout=not late_registration and not graceful_control,
                               graceful_descendant_receipt=graceful_control,
@@ -8882,14 +9041,13 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                         # observer; every possible waiter retains the same registry.
                         group_cleanup.callback(cleanup_owned_fixture)
                         descendant_caller.start()
-                        ready_deadline = fixture_startup_cutoff
-                        while descendant_caller.is_alive() and time.monotonic() < ready_deadline:
-                            if (group_pids_path.exists() and pid_captured.is_set()
-                                    and (late_registration or registration_done.is_set())):
-                                break
-                            time.sleep(0.01)
-                        self.assertTrue(group_pids_path.exists(), "Owned group did not finish bounded startup")
-                        self.assertTrue(pid_captured.is_set(), "Owned PID capture did not finish bounded startup")
+                        def group_ready():
+                            return (group_pids_path.exists() and pid_captured.is_set()
+                                    and (late_registration or registration_done.is_set()))
+
+                        ready_observed_at = observe_startup(
+                            descendant_caller.is_alive, group_ready, fixture_startup_cutoff)
+                        self.assertIsNotNone(ready_observed_at, "Owned group readiness was not observed before cutoff")
                         observed_pids = json.loads(group_pids_path.read_text())
                         self.assertEqual(bootstrap_cutoffs, [(group_started + 1, fixture_startup_cutoff)])
                         self.assertLess(observed_pids["ready_monotonic"], fixture_startup_cutoff)
@@ -10449,6 +10607,32 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
         finally:
             if rollback_workspace is not None:
                 original_unlink(rollback_workspace / "result.pending", missing_ok=True)
+
+        # A failed directory scan cannot qualify either pending file for promotion.
+        real_scandir = os.scandir
+        for failed_directory in ("root", "subdirectory"):
+            with self.subTest(unmeasured_directory=failed_directory):
+                workspace = self.work / ("unmeasured-" + failed_directory)
+                workspace.mkdir()
+                spill = workspace / "spill"
+                spill.mkdir()
+                (spill / "sort.tmp").write_bytes(b"owned temporary data")
+                missing_size = workspace if failed_directory == "root" else spill
+                attempted = []
+
+                def unavailable_directory(path):
+                    attempted.append(Path(path))
+                    if Path(path) == missing_size:
+                        raise OSError(errno.EIO, "Constructed directory scan failure")
+                    return real_scandir(path)
+
+                with patch.object(os, "scandir", side_effect=unavailable_directory):
+                    self.failure("resource_limit_exceeded", lambda: real_save_terminal(
+                        workspace, first, time.monotonic(), deadline=time.monotonic() + 30,
+                        maximum=self.api.MAX_MUTABLE_BYTES))
+                self.assertIn(missing_size, attempted)
+                for name in ("result.json", "terminal.json"):
+                    self.assertFalse((workspace / name).exists())
 
         # Canonical replacement cannot start if removal of an existing final
         # seal is denied. The prior pair must remain byte-identical.
