@@ -75,7 +75,7 @@ PROFILE_FILES = {
     "reference": ("resources/reference-profiles/grch38-p14-ncbi-refseq-full-alignment-v1.json",
                   "5f3a6f48f5645a9780d2ba3cfaa6a90c4b5f01d555b4a6b89a8567cbf143ba01"),
     "bom": ("resources/scientific-resource-bom/grch38-p14-ncbi-refseq-full-alignment-v1.json",
-            "516f1243fce314660b981fb6542f3406304811d1ff57299014d8226d3fdb1f57"),
+            "127e8be4a935dcc6d089d13a5dd492207546310bb7db9bef93ecfd07b6137e0e"),
 }
 SCHEMA_PATH = "schemas/paired-read-alignment-result.v1.schema.json"
 SCHEMA_SHA256 = "cba4113dc8d3b47281a0321bc03963733edf9ea759aa92d642e0f8e6faa04aad"
@@ -420,11 +420,18 @@ class PairedReadAlignmentResult:
             # when validation itself is unavailable.
             _validate_export(payload)
             accepted = payload["canonical_payload"]["accepted_alignment"]
+            _validate_accounting(accepted)
+            _require(payload["raw_artifact_refs"] == [
+                accepted["bam_artifact"]["artifact_id"], accepted["bai_artifact"]["artifact_id"]],
+                "promotion_failed")
             for artifact, key in zip(self.artifacts, ("bam_artifact", "bai_artifact")):
                 _require(type(artifact) is PreparedAlignmentArtifact and type(artifact.content) is bytes
                          and artifact.to_manifest() == accepted[key]
                          and verify_artifact_bytes(artifact.to_manifest(), artifact.content).passed,
                          "promotion_failed")
+            _require(self.artifacts[0].parent_artifact_ids == tuple(_parent_ids(accepted))
+                     and self.artifacts[1].parent_artifact_ids == (self.artifacts[0].artifact_id,),
+                     "promotion_failed")
         else:
             # The fixed refusal contract is checkable without disk access, even
             # after an exhausted deadline or unavailable schema validator.
@@ -462,9 +469,11 @@ def _payload(accepted=None, code=None):
     }
 
 
-def _validate_export(payload):
+def _validate_export(payload, *, deadline=None):
     try:
         _capture_json(payload, MAX_RESULT_BYTES, "output_schema_failed")
+        if deadline is not None:
+            _remaining(deadline)
         raw = _read_bounded(ROOT / SCHEMA_PATH, 262144, "output_schema_failed")
         _require(_sha(raw) == SCHEMA_SHA256, "output_schema_failed")
         schema = json.loads(raw)
@@ -487,6 +496,8 @@ def _validate_export(payload):
         from jsonschema import Draft202012Validator
         Draft202012Validator.check_schema(schema)
         Draft202012Validator(schema).validate(payload)
+        if deadline is not None:
+            _remaining(deadline)
         artifact_raw = _read_bounded(ROOT / "schemas/artifact-manifest.v1.schema.json", 4096, "output_schema_failed")
         _require(_sha(artifact_raw) == ARTIFACT_SCHEMA_SHA256, "output_schema_failed")
         artifact_schema = json.loads(artifact_raw)
@@ -508,12 +519,12 @@ def _validate_export(payload):
         raise _Failure("output_schema_failed") from None
 
 
-def _refusal(code, *, initiating_error=None, validate_export=True):
+def _refusal(code, *, initiating_error=None, validate_export=True, deadline=None):
     _require(code in _CODES, "malformed_output")
     payload = _payload(code=code)
     try:
         if validate_export:
-            _validate_export(payload)
+            _validate_export(payload, deadline=deadline)
     except _Failure as validation_failure:
         if initiating_error is None:
             payload = _payload(code=validation_failure.code)
@@ -2329,7 +2340,11 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                 if cleanup_deadline is not None and time.monotonic() >= cleanup_deadline:
                     raise _Failure(code or "native_execution_failed")
             # A retained refusal has no successful output to make durable.
-            # Enter cleanup before any additional flush or blocking fsync.
+            # Classify a known nonzero exit before additional flush or fsync.
+            if code is None and receipt["exit_code"] not in (None, 0):
+                code = ("resource_limit_exceeded"
+                        if receipt["exit_code"] in (-signal.SIGXCPU, -signal.SIGXFSZ)
+                        else "native_execution_failed")
             if code is not None:
                 raise _Failure(code)
             out.flush()
@@ -4272,7 +4287,9 @@ def _restore_sam_quality_sentinels(snapshot, *, contigs, read_group, sam_path, b
             if len(cleanup_details) > 1:
                 cleanup_receipt["additional_cleanup_failures"] = cleanup_details[1:]
             try:
-                _private_json(temporary.with_name("alignment-quality.cleanup.json"), cleanup_receipt)
+                if _refusal_budget_available(deadline):
+                    _private_json(temporary.with_name("alignment-quality.cleanup.json"),
+                                  cleanup_receipt, deadline=deadline)
             except BaseException as error:
                 cleanup_failures.append(("cleanup_receipt", error))
         _finish_cleanup(initiating_failure, cleanup_failures)
@@ -4647,6 +4664,20 @@ def _artifact_manifest(kind, content, parents):
             "parent_artifact_ids": parents}
 
 
+def _validate_accounting(accepted):
+    """Apply the same accounting identities to promoted and saved results."""
+    counts = accepted["accounting"]
+    _require(counts["pairs"] == accepted["pair_count"]
+             and counts["primary"] == 2 * counts["pairs"]
+             and counts["primary_mapped"] + counts["primary_unmapped"] == counts["primary"]
+             and counts["nonprimary_union"] == counts["secondary"] + counts["supplementary"]
+                 - counts["secondary_and_supplementary"]
+             and counts["secondary_and_supplementary"] <= min(counts["secondary"], counts["supplementary"])
+             and counts["records"] == counts["primary"] + counts["nonprimary_union"]
+             and counts["no_coordinate"] <= counts["primary_unmapped"] + counts["nonprimary_union"]
+             and counts["orientation_restored_multiplicity_equal_FASTQ"] is True, "promotion_failed")
+
+
 def _promote(bam_bytes: bytes, bai_bytes: bytes, accepted_alignment: dict) -> PairedReadAlignmentResult:
     """Create the immutable pair only after both identities and the closed schema pass."""
     _require(type(bam_bytes) is bytes and 0 < len(bam_bytes) <= MAX_BAM_BYTES
@@ -4675,16 +4706,7 @@ def _promote(bam_bytes: bytes, bai_bytes: bytes, accepted_alignment: dict) -> Pa
              and accepted["executor_binding"] == expected_executor
              and accepted["parameter_profile_sha256"] == _sha(_canonical(profiles["alignment"]["parameters"]))
              and accepted["assessments"] == _ASSESSMENTS, "promotion_failed")
-    counts = accepted["accounting"]
-    _require(counts["pairs"] == accepted["pair_count"]
-             and counts["primary"] == 2 * counts["pairs"]
-             and counts["primary_mapped"] + counts["primary_unmapped"] == counts["primary"]
-             and counts["nonprimary_union"] == counts["secondary"] + counts["supplementary"]
-                 - counts["secondary_and_supplementary"]
-             and counts["secondary_and_supplementary"] <= min(counts["secondary"], counts["supplementary"])
-             and counts["records"] == counts["primary"] + counts["nonprimary_union"]
-             and counts["no_coordinate"] <= counts["primary_unmapped"] + counts["nonprimary_union"]
-             and counts["orientation_restored_multiplicity_equal_FASTQ"] is True, "promotion_failed")
+    _validate_accounting(accepted)
     bam_manifest = _artifact_manifest("BAM", bam_bytes, _parent_ids(accepted))
     bai_manifest = _artifact_manifest("BAI", bai_bytes, [bam_manifest["artifact_id"]])
     _require(accepted["bam_artifact"] == bam_manifest and accepted["bai_artifact"] == bai_manifest,
@@ -4820,7 +4842,7 @@ def align_paired_fastq(
         execution_json = _capture_json(execution_profile, 4096, "unsupported_execution_profile")
         _require(execution_json == _canonical(profiles["execution"]), "unsupported_execution_profile")
         # Check schema validation before capturing inputs or creating a workspace.
-        _validate_export(_payload(code="resource_unavailable"))
+        _validate_export(_payload(code="resource_unavailable"), deadline=deadline)
         input_json = _capture_input_profile(input_profile)
         workspace = _workspace(resources)
         snapshot = _snapshot_inputs(r1, r2, json.loads(input_json), workspace, deadline)
@@ -5003,7 +5025,7 @@ def align_paired_fastq(
         if preserved_error is not initiating_error:
             raise preserved_error from initiating_error
     result = _refusal(refusal_code, initiating_error=initiating_error,
-                      validate_export=_refusal_budget_available(deadline))
+                      validate_export=_refusal_budget_available(deadline), deadline=deadline)
     if workspace is not None and _refusal_budget_available(deadline):
         try:
             replace = any((workspace / name).exists() for name in (

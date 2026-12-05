@@ -192,7 +192,7 @@
         "output_path_template": "<index-prefix>.0123",
         "output_suffix": ".0123",
         "reported_tool_version": "2.2.1",
-        "reproduction_note": "Use the exact decompressed FASTA bytes and an absolute path to the executable matching executable_sha256. The original qualified generation matched the pinned output digests and sizes. New operators must verify every output size and SHA-256 before use; matching commands alone do not guarantee identical bytes on another host. Apply the listed preparation controls on a suitably provisioned host; these construction limits do not change the alignment runtime profile.",
+        "reproduction_note": "Use the exact decompressed FASTA bytes and an absolute path to the executable matching executable_sha256. The original qualified generation matched the pinned output digests and sizes. New operators must verify every output size and SHA-256 before use; matching commands alone do not guarantee identical bytes on another host. Apply the listed preparation controls on a suitably provisioned host; these construction limits do not change the alignment runtime profile. minimum_workspace_free_bytes (8589934592 bytes; 8 GiB) is only an admission threshold, not sufficient generation capacity. The five pinned final output sizes total 18141482603 bytes (approximately 16.8955723 GiB), which is the output-space lower bound before temporary and other preparation files. Additional temporary and preparation headroom is required; its peak requirement is unknown and must be provisioned separately. The preparation task disk limit caps usage and does not reserve free space.",
         "tool": "bwa-mem2",
         "tool_release": "2.3"
       },
@@ -252,7 +252,7 @@
         "output_path_template": "<index-prefix>.amb",
         "output_suffix": ".amb",
         "reported_tool_version": "2.2.1",
-        "reproduction_note": "Use the exact decompressed FASTA bytes and an absolute path to the executable matching executable_sha256. The original qualified generation matched the pinned output digests and sizes. New operators must verify every output size and SHA-256 before use; matching commands alone do not guarantee identical bytes on another host. Apply the listed preparation controls on a suitably provisioned host; these construction limits do not change the alignment runtime profile.",
+        "reproduction_note": "Use the exact decompressed FASTA bytes and an absolute path to the executable matching executable_sha256. The original qualified generation matched the pinned output digests and sizes. New operators must verify every output size and SHA-256 before use; matching commands alone do not guarantee identical bytes on another host. Apply the listed preparation controls on a suitably provisioned host; these construction limits do not change the alignment runtime profile. minimum_workspace_free_bytes (8589934592 bytes; 8 GiB) is only an admission threshold, not sufficient generation capacity. The five pinned final output sizes total 18141482603 bytes (approximately 16.8955723 GiB), which is the output-space lower bound before temporary and other preparation files. Additional temporary and preparation headroom is required; its peak requirement is unknown and must be provisioned separately. The preparation task disk limit caps usage and does not reserve free space.",
         "tool": "bwa-mem2",
         "tool_release": "2.3"
       },
@@ -312,7 +312,7 @@
         "output_path_template": "<index-prefix>.ann",
         "output_suffix": ".ann",
         "reported_tool_version": "2.2.1",
-        "reproduction_note": "Use the exact decompressed FASTA bytes and an absolute path to the executable matching executable_sha256. The original qualified generation matched the pinned output digests and sizes. New operators must verify every output size and SHA-256 before use; matching commands alone do not guarantee identical bytes on another host. Apply the listed preparation controls on a suitably provisioned host; these construction limits do not change the alignment runtime profile.",
+        "reproduction_note": "Use the exact decompressed FASTA bytes and an absolute path to the executable matching executable_sha256. The original qualified generation matched the pinned output digests and sizes. New operators must verify every output size and SHA-256 before use; matching commands alone do not guarantee identical bytes on another host. Apply the listed preparation controls on a suitably provisioned host; these construction limits do not change the alignment runtime profile. minimum_workspace_free_bytes (8589934592 bytes; 8 GiB) is only an admission threshold, not sufficient generation capacity. The five pinned final output sizes total 18141482603 bytes (approximately 16.8955723 GiB), which is the output-space lower bound before temporary and other preparation files. Additional temporary and preparation headroom is required; its peak requirement is unknown and must be provisioned separately. The preparation task disk limit caps usage and does not reserve free space.",
         "tool": "bwa-mem2",
         "tool_release": "2.3"
       },
@@ -372,7 +372,7 @@
         "output_path_template": "<index-prefix>.bwt.2bit.64",
         "output_suffix": ".bwt.2bit.64",
         "reported_tool_version": "2.2.1",
-        "reproduction_note": "Use the exact decompressed FASTA bytes and an absolute path to the executable matching executable_sha256. The original qualified generation matched the pinned output digests and sizes. New operators must verify every output size and SHA-256 before use; matching commands alone do not guarantee identical bytes on another host. Apply the listed preparation controls on a suitably provisioned host; these construction limits do not change the alignment runtime profile.",
+        "reproduction_note": "Use the exact decompressed FASTA bytes and an absolute path to the executable matching executable_sha256. The original qualified generation matched the pinned output digests and sizes. New operators must verify every output size and SHA-256 before use; matching commands alone do not guarantee identical bytes on another host. Apply the listed preparation controls on a suitably provisioned host; these construction limits do not change the alignment runtime profile. minimum_workspace_free_bytes (8589934592 bytes; 8 GiB) is only an admission threshold, not sufficient generation capacity. The five pinned final output sizes total 18141482603 bytes (approximately 16.8955723 GiB), which is the output-space lower bound before temporary and other preparation files. Additional temporary and preparation headroom is required; its peak requirement is unknown and must be provisioned separately. The preparation task disk limit caps usage and does not reserve free space.",
         "tool": "bwa-mem2",
         "tool_release": "2.3"
       },
@@ -432,7 +432,7 @@
         "output_path_template": "<index-prefix>.pac",
         "output_suffix": ".pac",
         "reported_tool_version": "2.2.1",
-        "reproduction_note": "Use the exact decompressed FASTA bytes and an absolute path to the executable matching executable_sha256. The original qualified generation matched the pinned output digests and sizes. New operators must verify every output size and SHA-256 before use; matching commands alone do not guarantee identical bytes on another host. Apply the listed preparation controls on a suitably provisioned host; these construction limits do not change the alignment runtime profile.",
+        "reproduction_note": "Use the exact decompressed FASTA bytes and an absolute path to the executable matching executable_sha256. The original qualified generation matched the pinned output digests and sizes. New operators must verify every output size and SHA-256 before use; matching commands alone do not guarantee identical bytes on another host. Apply the listed preparation controls on a suitably provisioned host; these construction limits do not change the alignment runtime profile. minimum_workspace_free_bytes (8589934592 bytes; 8 GiB) is only an admission threshold, not sufficient generation capacity. The five pinned final output sizes total 18141482603 bytes (approximately 16.8955723 GiB), which is the output-space lower bound before temporary and other preparation files. Additional temporary and preparation headroom is required; its peak requirement is unknown and must be provisioned separately. The preparation task disk limit caps usage and does not reserve free space.",
         "tool": "bwa-mem2",
         "tool_release": "2.3"
       },
