@@ -282,10 +282,20 @@ def _open_read(path, maximum, code):
         raise failure from None
 
 
-def _read_bounded(path, maximum, code="malformed_output"):
+def _payload_pages(size):
+    page = os.sysconf("SC_PAGE_SIZE")
+    return ((size + sys.getsizeof(b"") + page - 1) // page) * page
+
+
+def _read_bounded(path, maximum, code="malformed_output", *, deadline=None):
     with _open_read(path, maximum, code) as stream:
         before = _fingerprint(os.fstat(stream.fileno()))
-        raw = stream.read(maximum + 1)
+        if deadline is None:
+            raw = stream.read(maximum + 1)
+        else:
+            _require(0 <= before[2] <= maximum, code)
+            _array_budget(sys.getsizeof(stream) + _payload_pages(before[2]), deadline)
+            raw = stream.read(before[2])
         after = _fingerprint(os.fstat(stream.fileno()))
     _require(len(raw) <= maximum and len(raw) == before[2] and before == after
              and _fingerprint(Path(path).stat()) == after, code)
@@ -835,8 +845,13 @@ def _signal_group(pgid, sig):
 
 
 _NATIVE_BOOTSTRAP = (
-    "import os,resource,signal,sys,time\n"
+    "import math,os,resource,select,signal,sys,time\n"
     "cutoff=float(os.environ.pop('OMNIGENIS_NATIVE_DEADLINE'))\n"
+    "with os.fdopen(int(os.environ.pop('OMNIGENIS_NATIVE_START_FD')),'rb',buffering=0) as gate:\n"
+    " poll=select.poll();poll.register(gate,select.POLLIN)\n"
+    " left=cutoff-time.monotonic()\n"
+    " if left<=0 or not poll.poll(math.ceil(left*1000)) or time.monotonic()>=cutoff:raise SystemExit(124)\n"
+    " if gate.read(1)!=b'1':raise SystemExit(125)\n"
     "cpu,address_space,cpu_seconds,file_bytes=map(int,sys.argv[1:5])\n"
     "os.sched_setaffinity(0,{cpu})\n"
     "resource.setrlimit(resource.RLIMIT_AS,(address_space,address_space))\n"
@@ -1585,6 +1600,8 @@ class _NativeChild:
     exec_status: object
     child_ends: ExitStack
     parent_ends: ExitStack
+    start_writer: int
+    start_owner: ExitStack
     returncode: int | None = None
     signal_pin: int | None = None
 
@@ -1597,6 +1614,13 @@ class _NativeChild:
             _remaining(deadline)
             _require(not os.read(self.exec_status.fileno(), 1), "native_execution_failed")
         self.exec_status.close()
+
+    def authorize_start(self, signal_pin, deadline):
+        # A successful signal-zero probe on this child precedes the one-byte grant.
+        signal.pidfd_send_signal(signal_pin, 0)
+        _remaining(deadline)
+        _require(os.write(self.start_writer, b"1") == 1, "native_execution_failed")
+        self.start_owner.close()
 
 
 def _launch_native(argv, *, cwd, env, pass_fds):
@@ -1640,9 +1664,14 @@ def _launch_native(argv, *, cwd, env, pass_fds):
         if status_w < 3:
             status_w = fcntl.fcntl(status_w, fcntl.F_DUPFD_CLOEXEC, 3)
             child_ends.callback(os.close, status_w)
-        child = _NativeChild(0, stdout, stderr, status, child_ends, owned)
-        environment = [os.fsencode(k) + b"=" + os.fsencode(v) for k, v in env.items()]
-        keep = tuple(sorted({*pass_fds, status_w}))
+        start_owner = owned.enter_context(ExitStack())
+        start_r, start_w = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+        child_ends.callback(os.close, start_r)
+        start_owner.callback(os.close, start_w)
+        child = _NativeChild(0, stdout, stderr, status, child_ends, owned, start_w, start_owner)
+        launch_env = {**env, "OMNIGENIS_NATIVE_START_FD": str(start_r)}
+        environment = [os.fsencode(k) + b"=" + os.fsencode(v) for k, v in launch_env.items()]
+        keep = tuple(sorted({*pass_fds, status_w, start_r}))
         child.pid = fork_exec(
             argv, (os.fsencode(argv[0]),), True, keep, cwd, environment,
             stdin.fileno(), -1, stdout.fileno(), out_w, stderr.fileno(), err_w,
@@ -2036,8 +2065,10 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     proc.child_ends.close()
                     try:
                         proc.signal_pin = os.open(f"/proc/{proc.pid}", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+                        signal.pidfd_send_signal(proc.signal_pin, 0)
                     except OSError:
                         leader_pin = os.pidfd_open(proc.pid)
+                        signal.pidfd_send_signal(leader_pin, 0)
                 if trace is not None:
                     handoff = "trace_registration"
                     trace.start(proc.pid)
@@ -2076,6 +2107,9 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                         group_pin = True
                     except OSError:
                         pass  # A leader-only pidfd remains usable on Linux 6.8.
+                # Only the parent can release the waiting bootstrap, after it
+                # owns a usable retirement handle and has observed interpreter exec.
+                proc.authorize_start(leader_pin if leader_pin is not None else proc.signal_pin, effective_deadline)
             for stream, target, name, maximum in (
                 (proc.stdout, out, "stdout_bytes", limits.stdout_bytes),
                 (proc.stderr, err, "stderr_bytes", limits.stderr_bytes),
@@ -2171,6 +2205,12 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
         diagnostic = code or (cause.code if isinstance(cause, _Failure) else "native_execution_failed")
         receipt["diagnostic"] = diagnostic
         if proc is not None:
+            if isinstance(proc, _NativeChild):
+                # EOF refuses target exec even if both direct pins failed.
+                try:
+                    proc.start_owner.close()
+                except BaseException as close_error:
+                    note_cleanup_failure("launch_start_close", close_error)
             if cleanup_deadline is None:
                 start_cleanup = killed_at if killed_at is not None else cleanup_time()
                 if start_cleanup is not None:
@@ -3111,6 +3151,48 @@ def _integer(raw, lower, upper, code="malformed_output"):
     return number
 
 
+def _sam_lines(stream, file_size, deadline, length_code):
+    """Locate line endings in bounded windows, then admit each line without its newline."""
+    _require(0 <= file_size <= MAX_SAM_BYTES, "malformed_output")
+    fd = stream.fileno()
+    page = os.sysconf("SC_PAGE_SIZE")
+    offset = start = 0
+    while offset < file_size:
+        _require(time.monotonic() < deadline, "deadline_exceeded")
+        # Leave room for the scanning window and a small line simultaneously.
+        available = MAX_PARENT_RSS - _rss()
+        window = min(io.DEFAULT_BUFFER_SIZE, file_size - offset,
+                     (available // (2 * page)) * page - sys.getsizeof(b""))
+        _require(window > 0, "resource_limit_exceeded")
+        spare = available - _payload_pages(window)
+        chunk = os.pread(fd, window, offset)
+        _require(len(chunk) == window, "input_identity_changed")
+        pos = 0
+        while pos < window:
+            end = chunk.find(b"\n", pos)
+            if end < 0:
+                _require(offset + window - start <= MAX_RECORD_BYTES, length_code)
+                break
+            size = offset + end - start
+            _require(size + 1 <= MAX_RECORD_BYTES, length_code)
+            required = _payload_pages(size)
+            _require(required <= spare, "resource_limit_exceeded")
+            _array_budget(required, deadline)
+            if start >= offset:
+                yield chunk[start - offset:end]
+            else:
+                # Only this window and the exact payload coexist, even across many blocks.
+                line = os.pread(fd, size, start)
+                _require(len(line) == size, "input_identity_changed")
+                yield line
+                del line
+            pos = end + 1
+            start = offset + pos
+        offset += window
+        del chunk
+    _require(start == file_size, "malformed_output")
+
+
 def _iter_sam(path, contigs, read_group, deadline, *, sorted_required=False, normalized=True,
               contig_names=None):
     """Yield one header tuple, then every record; EOF and file identity are checked."""
@@ -3118,16 +3200,16 @@ def _iter_sam(path, contigs, read_group, deadline, *, sorted_required=False, nor
         contig_names = {name.encode(): i for i, (name, _) in enumerate(contigs)}
     with _open_read(path, MAX_SAM_BYTES, "malformed_output") as stream:
         before = _fingerprint(os.fstat(stream.fileno()))
+        lines = _sam_lines(stream, before[2], deadline, "resource_limit_exceeded")
         header, first = [], None
         while True:
             _remaining(deadline)
-            raw = stream.readline(MAX_RECORD_BYTES + 1)
-            if not raw:
+            raw = next(lines, None)
+            if raw is None:
                 break
-            _require(len(raw) <= MAX_RECORD_BYTES, "resource_limit_exceeded")
-            _require(raw.endswith(b"\n") and b"\r" not in raw and raw.isascii(), "malformed_output")
+            _require(b"\r" not in raw and raw.isascii(), "malformed_output")
             if raw.startswith(b"@"):
-                header.append(raw[:-1])
+                header.append(raw)
                 _require(sum(len(x) + 1 for x in header) <= MAX_HEADER_BYTES, "resource_limit_exceeded")
             else:
                 first = raw
@@ -3137,18 +3219,17 @@ def _iter_sam(path, contigs, read_group, deadline, *, sorted_required=False, nor
         previous = None
         while first is not None:
             _remaining(deadline)
-            record = _parse_sam_record(first[:-1], contigs, contig_names, deadline=deadline)
+            record = _parse_sam_record(first, contigs, contig_names, deadline=deadline)
             if sorted_required:
                 key = (record.rid if record.rid >= 0 else len(contigs), record.pos)
                 _require(previous is None or previous <= key, "coordinate_order_mismatch")
                 previous = key
             yield record
-            raw = stream.readline(MAX_RECORD_BYTES + 1)
-            if not raw:
+            raw = next(lines, None)
+            if raw is None:
                 first = None
             else:
-                _require(len(raw) <= MAX_RECORD_BYTES, "resource_limit_exceeded")
-                _require(raw.endswith(b"\n") and b"\r" not in raw and raw.isascii()
+                _require(b"\r" not in raw and raw.isascii()
                          and not raw.startswith(b"@"), "malformed_output")
                 first = raw
         _require(before == _fingerprint(os.fstat(stream.fileno()))
@@ -3160,16 +3241,16 @@ def _normalize_sam_header(source: Path, target: Path, *, contigs, read_group, de
     with _open_read(source, MAX_SAM_BYTES, "malformed_output") as src, target.open("xb") as dst:
         os.chmod(target, 0o600)
         before = _fingerprint(os.fstat(src.fileno()))
+        lines = _sam_lines(src, before[2], deadline, "malformed_output")
         header, first = [], None
         while True:
             _remaining(deadline)
-            raw = src.readline(MAX_RECORD_BYTES + 1)
-            if not raw:
+            raw = next(lines, None)
+            if raw is None:
                 break
-            _require(len(raw) <= MAX_RECORD_BYTES and raw.endswith(b"\n")
-                     and b"\r" not in raw and raw.isascii(), "malformed_output")
+            _require(b"\r" not in raw and raw.isascii(), "malformed_output")
             if raw.startswith(b"@"):
-                header.append(raw[:-1])
+                header.append(raw)
                 _require(sum(len(x) + 1 for x in header) <= MAX_HEADER_BYTES, "resource_limit_exceeded")
             else:
                 first = raw
@@ -3186,16 +3267,17 @@ def _normalize_sam_header(source: Path, target: Path, *, contigs, read_group, de
         while first is not None:
             _remaining(deadline)
             _require(not first.startswith(b"@"), "malformed_output")
-            size += len(first)
+            size += len(first) + 1
             _require(size <= MAX_SAM_BYTES, "resource_limit_exceeded")
             expected_content.update(first)
+            expected_content.update(b"\n")
             dst.write(first)
-            raw = src.readline(MAX_RECORD_BYTES + 1)
-            if not raw:
+            dst.write(b"\n")
+            raw = next(lines, None)
+            if raw is None:
                 first = None
             else:
-                _require(len(raw) <= MAX_RECORD_BYTES and raw.endswith(b"\n")
-                         and b"\r" not in raw and raw.isascii(), "malformed_output")
+                _require(b"\r" not in raw and raw.isascii(), "malformed_output")
                 first = raw
         dst.flush()
         os.fsync(dst.fileno())
@@ -3603,6 +3685,16 @@ class _BgzfReader:
             self.pos += count
             remaining -= count
         _require(remaining == 0 or at_eof and remaining == n and self.eof, "truncated_output")
+        if len(parts) > 1:
+            # The decoded pieces are still resident. CPython's bytes.join also
+            # allocates a Py_buffer table when its ten stack entries are full.
+            page = os.sysconf("SC_PAGE_SIZE")
+            result_size = sys.getsizeof(b"") + n
+            needed = ((result_size + page - 1) // page) * page
+            if len(parts) > 10:
+                table_size = len(parts) * struct.calcsize("@2P2n2i5P")
+                needed += ((table_size + page - 1) // page) * page
+            _array_budget(needed, self.deadline)
         return b"".join(parts)
 
     def finish(self):
@@ -4062,7 +4154,7 @@ def _bai_record_covered(bins, item):
 
 def _validate_bai(path, contigs, blocks, spans, boundaries, no_coordinate, deadline):
     _remaining(deadline)
-    raw = _read_bounded(path, MAX_BAI_BYTES, "index_validation_failed")
+    raw = _read_bounded(path, MAX_BAI_BYTES, "index_validation_failed", deadline=deadline)
     reader = _BinaryReader(raw)
     _require(reader.take(4) == b"BAI\x01" and reader.u32() == len(contigs), "index_validation_failed")
     since_check = 0

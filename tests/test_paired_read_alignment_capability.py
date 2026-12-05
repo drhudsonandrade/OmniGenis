@@ -624,24 +624,27 @@ def _run_fixture_watchdog(action, *, budget=24, stop_fd=None, ready_fd=None, req
     if signal.getsignal(signal.SIGCHLD)==signal.SIG_IGN:
         raise AssertionError('fixture watchdog cannot wait for its owner while the caller ignores SIGCHLD')
     if len(os.listdir('/proc/self/task'))!=1: raise AssertionError('fixture watchdog needs a single caller thread')
-    r,w=os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+    owned = ()
+    previous_mask = None
     try:
+        r,w=os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+        owned = (r, w)
         cancel_r,cancel_w=os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
-    except BaseException:
-        os.close(r); os.close(w)
-        raise
-    # A terminal SIGINT is sent to the whole foreground process group.
-    # Block it before fork so the watchdog can clean up after wrapper EOF.
-    try:
+        owned = (r, w, cancel_r, cancel_w)
+        # Block foreground SIGINT before fork so the watchdog can retire on EOF.
         previous_mask=signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
-    except BaseException:
-        for fd in (r,w,cancel_r,cancel_w): os.close(fd)
-        raise
-    try:
         pid=os.fork()
-    except BaseException:
-        for fd in (r,w,cancel_r,cancel_w): os.close(fd)
-        signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+    except BaseException as error:
+        for fd in owned:
+            try:
+                os.close(fd)
+            except BaseException as close_error:
+                error.add_note(f'fixture setup close of fd {fd}: {type(close_error).__name__}')
+        if previous_mask is not None:
+            try:
+                signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+            except BaseException as mask_error:
+                error.add_note('fixture setup mask restoration: '+type(mask_error).__name__)
         raise
     observation_budget=budget+(4 if ready_fd is not None and not require_startup_exit else 0)
     if pid==0:
@@ -914,6 +917,33 @@ class FixtureWatchdogContractTests(unittest.TestCase):
                     self.assertEqual(getattr(primary,'__notes__',[]),notes)
 
     def test_watchdog_parent_setup_refusal_restores_mask_and_bounds_owner_wait(self):
+        for stage in ('second pipe', 'mask', 'fork'):
+            with self.subTest(before_owner=stage), ExitStack() as mocks:
+                failure = OSError(stage)
+                previous = {signal.SIGTERM}
+                pipes = [(3, 4), failure if stage == 'second pipe' else (5, 6)]
+                mocks.enter_context(patch.object(signal, 'getsignal', return_value=signal.SIG_DFL))
+                mocks.enter_context(patch.object(os, 'listdir', return_value=['one thread']))
+                mocks.enter_context(patch.object(os, 'pipe2', side_effect=pipes))
+                mask = mocks.enter_context(patch.object(signal, 'pthread_sigmask',
+                    side_effect=[failure] if stage == 'mask' else [previous, KeyboardInterrupt()]))
+                fork = mocks.enter_context(patch.object(os, 'fork', side_effect=failure))
+                close = mocks.enter_context(patch.object(os, 'close'))
+                expected = [3, 4] if stage == 'second pipe' else [3, 4, 5, 6]
+                close.side_effect = [InterruptedError()] + [None] * (len(expected) - 1)
+                with self.assertRaises(OSError) as caught:
+                    _run_fixture_watchdog(lambda: self.fail('owner was never created'))
+                self.assertIs(caught.exception, failure)
+                self.assertEqual([c.args[0] for c in close.call_args_list], expected)
+                expected_mask = [] if stage == 'second pipe' else [(signal.SIG_BLOCK, {signal.SIGINT})]
+                notes = ['fixture setup close of fd 3: InterruptedError']
+                if stage == 'fork':
+                    expected_mask.append((signal.SIG_SETMASK, previous))
+                    notes.append('fixture setup mask restoration: KeyboardInterrupt')
+                self.assertEqual([c.args for c in mask.call_args_list], expected_mask)
+                self.assertEqual(failure.__notes__, notes)
+                self.assertEqual(fork.call_count, int(stage == 'fork'))
+
         owner=51001
         for case in ('healthy','second close','both closes and cancellation','cutoff in cleanup'):
             with self.subTest(case=case), ExitStack() as mocks:
@@ -3989,10 +4019,19 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
             group_capable = False
             leader = descendant = None
             reader, writer = os.pipe()
+            launched = None
+            real_launch = self.api._launch_native
+
+            def launch(*args, **kwargs):
+                nonlocal launched
+                proc = real_launch(*args, **kwargs)
+                launched = proc.pid
+                return proc
 
             def interrupt_observation(pid):
                 nonlocal leader, descendant
                 self.assertTrue(_fixture_poll([reader], 3).get(reader, 0) & select.POLLIN)
+                self.assertEqual(pid, launched)
                 leader = pid
                 descendant = int(os.read(reader, 32))
                 self.assertNotEqual(descendant, leader)
@@ -4033,7 +4072,11 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 if sig == 0 and flags == 0:
                     self.assertIsNone(leader)
                     self.assertIsNone(info)
-                    self.assertTrue(os.path.samestat(os.fstat(fd), os.stat("/proc/self")))
+                    expected = os.getpid() if launched is None else launched
+                    if not os.path.samestat(os.fstat(fd), os.stat(f"/proc/{expected}")):
+                        fields = Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines()
+                        self.assertEqual([int(line.split()[1]) for line in fields if line.startswith("Pid:")],
+                                         [expected])
                     return real_send(fd, sig, info, flags)
                 if sig == 0:
                     self.assertEqual(flags, self.api._PIDFD_SIGNAL_PROCESS_GROUP)
@@ -4055,6 +4098,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                       "time.sleep(30)\n")
             try:
                 with patch.object(os, "wait4", side_effect=wait4), patch.object(os, "waitid", side_effect=waitid), \
+                     patch.object(self.api, "_launch_native", side_effect=launch), \
                      patch.object(self.api, "_signal_group", side_effect=stop_group), \
                      patch.object(signal, "pidfd_send_signal", side_effect=send), \
                      self.assertRaises(KeyboardInterrupt) as caught:
@@ -6565,6 +6609,32 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
         paths["bam_path"].write_bytes(broken)
         self.failure("output_checksum_error", lambda: self.validate(snapshot, paths))
 
+        # A record can span many valid physical blocks. Model the RSS after its
+        # decoded pieces are resident, immediately before a second copy is needed.
+        pieces = [bytes([i]) * 1024 for i in range(16)]
+        expected = b"".join(pieces)
+        physical = self.work / "spanning-record.bgzf"
+        physical.write_bytes(b"".join(bgzf_block(piece) for piece in pieces) + BGZF_EOF)
+        page = os.sysconf("SC_PAGE_SIZE")
+        result_allocation = ((sys.getsizeof(expected) + page - 1) // page) * page
+        for headroom, fits in ((len(expected) - 1, False), (result_allocation, False),
+                               (result_allocation + page, True)):
+            with self.subTest(join_headroom=headroom):
+                reader = self.api._BgzfReader(physical, time.monotonic() + 30)
+                try:
+                    def resident_bytes():
+                        return self.api.MAX_PARENT_RSS - headroom if reader.pos == len(expected) else 0
+
+                    with patch.object(self.api, "_rss", side_effect=resident_bytes):
+                        if not fits:
+                            self.failure("resource_limit_exceeded", lambda: reader.read(len(expected)))
+                        else:
+                            self.assertEqual(reader.read(len(expected)), expected)
+                            self.assertEqual(reader.read(1, at_eof=True), b"")
+                            reader.finish()
+                finally:
+                    reader.close()
+
     def test_t11a_missing_primary_refuses(self):
         r1, r2 = fixture_pair()
         snapshot = self.snapshot(r1, r2)
@@ -7292,6 +7362,37 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
 
 
     def test_t14a_owned_child_memory_exhaustion_refuses(self):
+        # A long optional field can span buffers even with a one-base read.
+        source = self.work / "line-admission.sam"
+        destination = self.work / "normalized-line.sam"
+        line = b"unit\t77\t*\t0\t0\t*\t*\t0\t0\tA\t!\tZx:Z:" + b"x" * 73728 + b"\n"
+        original = header(coordinate=False) + line
+        source.write_bytes(original)
+        deadline = time.monotonic() + 30
+        headroom = 49152
+        for normalize in (False, True):
+            with self.subTest(sam_line_acquisition=normalize), source.open("rb") as stream, \
+                    patch.object(os, "pread", wraps=os.pread) as pread, \
+                    patch.object(self.api, "_open_read", return_value=stream), \
+                    patch.object(self.api, "_rss", return_value=self.api.MAX_PARENT_RSS - headroom):
+                if normalize:
+                    self.failure("resource_limit_exceeded", lambda: self.api._normalize_sam_header(
+                        source, destination, contigs=CONTIGS, read_group=RG, deadline=deadline))
+                else:
+                    records = self.api._iter_sam(source, CONTIGS, RG, deadline)
+                    try:
+                        self.failure("resource_limit_exceeded", lambda: next(records))
+                    finally:
+                        records.close()
+                self.assertTrue(pread.called)
+                self.assertTrue(all(0 < call.args[1] <= headroom for call in pread.call_args_list))
+        destination.unlink()
+        self.api._normalize_sam_header(source, destination, contigs=CONTIGS, read_group=RG, deadline=deadline)
+        self.assertEqual(destination.read_bytes(), original)
+        parsed = list(self.api._iter_sam(source, CONTIGS, RG, deadline))
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual(parsed[1].tags, (("Zx", "Z", "x" * 73728),))
+
         # Unmapped reads have no CIGAR allocation that could mask a tag-field refusal.
         prefix = b"unit\t69\t*\t0\t0\t*\t*\t0\t0\tA\t!"
         optional = b"Za:Z:" + b"x" * 2048
@@ -7548,27 +7649,36 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
         # Exercise the actual bootstrap before exec and its environment boundary.
         # These bounded Python controls do not run a scientific executor.
         deadline_key = "OMNIGENIS_NATIVE_DEADLINE"
+        gate_key = "OMNIGENIS_NATIVE_START_FD"
         self.assertEqual(self.api._NATIVE_BOOTSTRAP.count("os.execv(sys.argv[6],sys.argv[6:])\n"), 1)
         bootstrap_control = (
             "import json,os;print(json.dumps({'deadline_present':"
-            + repr(deadline_key) + " in os.environ},sort_keys=True))")
-        for expired in (True, False):
-            with self.subTest(bootstrap_admission_expired=expired):
-                cutoff = time.monotonic() - 1 if expired else time.monotonic() + 10
+            + repr(deadline_key) + " in os.environ,'gate_present':" + repr(gate_key) + " in os.environ}))")
+        for admission, expected_exit in (("granted", 0), ("expired", 124), ("held", 124), ("refused", 125)):
+            with self.subTest(bootstrap_admission=admission), ExitStack() as stack:
+                start_r, start_w = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+                stack.callback(os.close, start_r)
+                writer = stack.enter_context(os.fdopen(start_w, "wb", buffering=0))
+                if admission in ("granted", "expired"):
+                    writer.write(b"1")
+                if admission != "held":
+                    writer.close()
+                cutoff = time.monotonic() + {"expired": -1, "held": 0.2}.get(admission, 10)
                 bootstrap_environment = {
                     "PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C", "TZ": "UTC",
-                    deadline_key: repr(cutoff)}
+                    deadline_key: repr(cutoff), gate_key: str(start_r)}
                 bootstrap_probe = self.api.subprocess.run(
                     [sys.executable, "-I", "-S", "-B", "-c", self.api._NATIVE_BOOTSTRAP,
                      str(min(os.sched_getaffinity(0))), str(512 * 1024**2), "5", str(1024**2),
                      "plain", sys.executable, "-I", "-B", "-c", bootstrap_control],
-                    env=bootstrap_environment, capture_output=True, text=True, timeout=5, check=False)
+                    env=bootstrap_environment, pass_fds=(start_r,), capture_output=True,
+                    text=True, timeout=5, check=False)
                 self.assertEqual(bootstrap_probe.stderr, "")
-                self.assertEqual(bootstrap_probe.returncode, 124 if expired else 0)
-                if expired:
+                self.assertEqual(bootstrap_probe.returncode, expected_exit)
+                if expected_exit:
                     self.assertEqual(bootstrap_probe.stdout, "")
                 else:
-                    self.assertEqual(json.loads(bootstrap_probe.stdout), {"deadline_present": False})
+                    self.assertEqual(json.loads(bootstrap_probe.stdout), {"deadline_present": False, "gate_present": False})
 
         original_private_json = self.api._private_json
         receipt_fault = [OSError("Constructed command receipt failure")]
@@ -8621,6 +8731,54 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     with self.assertRaises(OSError):
                         os.fstat(fd)
 
+        # The pre-fork self probe may pass while both handles for the actual
+        # child fail. A pre-session discovery child must get EOF before retirement.
+        with ExitStack() as stack:
+            work = self.work / "post-fork-pins-refused"
+            work.mkdir()
+            leader, cutoff = 42001, 120
+            clock = [100.0]
+            grant_readers, observations = [], []
+            original_open = os.open
+
+            def fork_without_pins(*args):
+                env = dict(item.split(b"=", 1) for item in args[5])
+                reader = int(env[gate_key.encode()])
+                self.assertIn(reader, args[3])
+                with self.assertRaises(BlockingIOError):
+                    os.read(reader, 1)
+                grant_readers.append(os.dup(reader))
+                stack.callback(os.close, grant_readers[-1])
+                return leader
+
+            def refuse_child_handle(path, *args, **kwargs):
+                if path == f"/proc/{leader}":
+                    raise OSError(errno.EMFILE, "No post-fork descriptor")
+                return original_open(path, *args, **kwargs)
+
+            def observe_unready(kind, pid, options):
+                self.assertEqual((kind, pid), (os.P_PID, leader))
+                observations.append(os.read(grant_readers[0], 1))
+                return None
+
+            stack.enter_context(patch.object(self.api.subprocess, "_fork_exec", side_effect=fork_without_pins))
+            stack.enter_context(patch.object(os, "open", new=refuse_child_handle))
+            stack.enter_context(patch.object(os, "pidfd_open", side_effect=OSError(errno.EMFILE, "No pidfd")))
+            stack.enter_context(patch.object(signal, "pidfd_send_signal", return_value=None))
+            stack.enter_context(patch.object(os, "getpgid", return_value=os.getpgrp()))
+            stack.enter_context(patch.object(os, "waitid", side_effect=observe_unready))
+            stack.enter_context(patch.object(self.api, "_signal_group", side_effect=AssertionError("Inherited group")))
+            stack.enter_context(patch.object(self.api, "_group_usage", return_value=(0, 0, [])))
+            stack.enter_context(patch.object(self.api, "time", SimpleNamespace(
+                monotonic=lambda: clock[0], sleep=lambda _: clock.__setitem__(0, clock[0]+5.1))))
+            self.failure("native_execution_failed", lambda: self.api._run_native(
+                [sys.executable, "-I", "-c", "pass"], cwd=work, deadline=cutoff, limits=self.small_limits(wall=20),
+                stdout_path=work/"out", stderr_path=work/"err"))
+            self.assertTrue(observations)
+            self.assertTrue(all(byte == b"" for byte in observations))
+            self.assertLess(clock[0], cutoff)
+            self.assertEqual(json.loads((work/"out.receipt.json").read_bytes())["status"], "FAIL")
+
         # If neither Linux interface can pin a direct child for signaling,
         # refuse while there is still no child to retire.
         original_open = os.open
@@ -9225,10 +9383,51 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     with registration_lock:
                         created_pids.append(proc.pid)
                         pid_captured.set()
-                    if late_registration and not release_registration.wait(10):
-                        registration_expired.append(proc.pid)
+                    if late_registration:
+                        # This callback remains the launch owner until the delayed
+                        # registration. Admit its real child through the product gate
+                        # before waiting for that child's descendant to report ready.
+                        pin = None
+                        bootstrap_ready = False
+                        try:
+                            proc.child_ends.close()
+                            pin = os.pidfd_open(proc.pid)
+                            proc.parent_ends.callback(os.close, pin)
+                            proc.await_exec(fixture_startup_cutoff)
+                            bootstrap_ready = True
+                            proc.authorize_start(pin, fixture_startup_cutoff)
+                            if not release_registration.wait(10):
+                                registration_expired.append(proc.pid)
+                        except BaseException:
+                            # No handle has reached the supervisor. Close the grant
+                            # first and finish custody here, preserving the first error.
+                            end = time.monotonic() + 2
+                            with ExitStack() as retirement:
+                                retirement.callback(registration_done.set)
+                                _fixture_own_close(retirement, proc.parent_ends.close, "launch channels")
+                                if bootstrap_ready:
+                                    # A grant might already have been written. The
+                                    # successful exec also proves setsid completed.
+                                    with registration_lock:
+                                        group_processes.append(proc)
+                                        group_ownership.register(proc, callback_owner,
+                                                                 threading.current_thread(), cleaning=True)
+                                    _fixture_own_close(retirement, lambda: self.assertTrue(
+                                        reap_owned_group(proc, callback_owner, end)), "launch group wait")
+                                    _fixture_own_close(retirement, lambda: signal_owned_group(
+                                        proc, callback_owner), "launch group stop")
+                                else:
+                                    # No grant was attempted. Only this direct child
+                                    # can exist; EOF also stops it if pidfd_open failed.
+                                    _fixture_own_close(retirement, lambda: self.assertIsNotNone(
+                                        _fixture_finish_owner(proc.pid, end, [])), "launch child wait")
+                                    if pin is not None:
+                                        _fixture_own_close(retirement, lambda: signal.pidfd_send_signal(
+                                            pin, signal.SIGKILL), "launch child stop")
+                                _fixture_own_close(retirement, proc.start_owner.close, "launch start gate")
+                                raise
                     with registration_lock:
-                        closed = shutdown_started.is_set()
+                        closed = shutdown_started.is_set() or bool(registration_expired)
                         group_processes.append(proc)
                         group_ownership.register(
                             proc, callback_owner if closed else supervisor_owner,
@@ -9662,6 +9861,18 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
         ordered = [(8, 16), (8, 24), (8, 24), (16, 24), (16, 32)]
         write_chunks(ordered)
         validate_chunks(time.monotonic() + 10)
+        # The initial index read has its own live spans and open-file budget.
+        for headroom in (4, self.api.MAX_PARENT_RSS):
+            with self.subTest(initial_bai_headroom=headroom), index.open("rb") as stream, \
+                    patch.object(stream, "read", wraps=stream.read) as read, \
+                    patch.object(self.api, "_open_read", return_value=stream), \
+                    patch.object(self.api, "_rss", return_value=self.api.MAX_PARENT_RSS - headroom):
+                if headroom == 4:
+                    self.failure("resource_limit_exceeded", lambda: validate_chunks(time.monotonic() + 10))
+                    read.assert_not_called()
+                else:
+                    validate_chunks(time.monotonic() + 10)
+                    read.assert_called_once_with(index.stat().st_size)
         for label, inverted in (("end within tied start", [(8, 24), (8, 16), (16, 32)]),
                                 ("start", [(16, 32), (8, 24)])):
             with self.subTest(chunk_order=label):
