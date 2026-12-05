@@ -7,7 +7,7 @@ native stderr or operational paths. No default processing route is registered.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, replace
 import errno
 import fcntl
@@ -1577,6 +1577,83 @@ class _RuntimeTrace:
             raise failure
 
 
+@dataclass(eq=False)
+class _NativeChild:
+    pid: int
+    stdout: object
+    stderr: object
+    exec_status: object
+    child_ends: ExitStack
+    parent_ends: ExitStack
+    returncode: int | None = None
+    signal_pin: int | None = None
+
+    def await_exec(self, deadline):
+        # The supervisor already owns the PID. EOF proves that the bootstrap
+        # exec closed its status descriptor; setup failures write an error.
+        with selectors.DefaultSelector() as selector:
+            selector.register(self.exec_status, selectors.EVENT_READ)
+            _require(selector.select(_remaining(deadline)), "deadline_exceeded")
+            _remaining(deadline)
+            _require(not os.read(self.exec_status.fileno(), 1), "native_execution_failed")
+        self.exec_status.close()
+
+
+def _launch_native(argv, *, cwd, env, pass_fds):
+    # Use CPython's async-signal-safe C child setup, including its descriptor
+    # and session handling. A normal fork returns the PID independently of child
+    # setup. A vfork, or Popen's synchronous exec-error read, would block here.
+    fork_exec = getattr(subprocess, "_fork_exec", None)
+    _require(fork_exec is not None, "executor_unavailable")
+    # CPython 3.11--3.13 expose the explicit allow_vfork argument. Never invoke
+    # an unknown ABI or silently substitute an unbounded launch.
+    _require((3, 11) <= sys.version_info[:2] <= (3, 13), "executor_unavailable")
+    # /proc/PID descriptors also support targeted signals on Linux 6.8. Check
+    # the fallback while no child exists; it never substitutes for a wait pidfd.
+    try:
+        try:
+            probe = os.open("/proc/self", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        except OSError:
+            probe = os.pidfd_open(os.getpid())
+        try:
+            signal.pidfd_send_signal(probe, 0)
+        finally:
+            os.close(probe)
+    except OSError as error:
+        raise _Failure("executor_unavailable") from error
+    child_ends = ExitStack()
+    owned = ExitStack()
+    try:
+        owned.callback(child_ends.close)
+        stdin = child_ends.enter_context(open(os.devnull, "rb", buffering=0))
+
+        def pipe():
+            r, w = os.pipe()
+            child_ends.callback(os.close, w)
+            owned.callback(os.close, r)
+            reader = owned.enter_context(io.FileIO(r, "rb", closefd=False))
+            return reader, w
+
+        stdout, out_w = pipe()
+        stderr, err_w = pipe()
+        status, status_w = pipe()
+        if status_w < 3:
+            status_w = fcntl.fcntl(status_w, fcntl.F_DUPFD_CLOEXEC, 3)
+            child_ends.callback(os.close, status_w)
+        child = _NativeChild(0, stdout, stderr, status, child_ends, owned)
+        environment = [os.fsencode(k) + b"=" + os.fsencode(v) for k, v in env.items()]
+        keep = tuple(sorted({*pass_fds, status_w}))
+        child.pid = fork_exec(
+            argv, (os.fsencode(argv[0]),), True, keep, cwd, environment,
+            stdin.fileno(), -1, stdout.fileno(), out_w, stderr.fileno(), err_w,
+            status.fileno(), status_w, True, True, -1, None, None, None, -1, None, False,
+        )
+        return child
+    except BaseException:
+        owned.close()
+        raise
+
+
 def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _CommandLimits,
                 stdout_path: Path, stderr_path: Path, pass_fds: tuple[int, ...] = (),
                 index_view=None, runtime_guard=None, execution_role="LOCAL_CONTROL",
@@ -1698,6 +1775,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
     retained_sample = None
     final_group_sample = None
     original_leader_gone = False
+    retired_before_session = False
     last_usage, members = started - 0.025, []
     cleanup_errors, trace_reaping_verified = [], False
     omitted_errors = 0
@@ -1707,10 +1785,22 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
     output_body_failure = None
 
     def signal_owned_group(signum):
-        nonlocal retained_group_killed
+        nonlocal retained_group_killed, retired_before_session
         if (not reaped and not leader_may_be_reaped
                 and (trace is None or (trace.leader_exit is None and
                                        getattr(trace, "leader_wait_started", False) is not True))):
+            if isinstance(proc, _NativeChild) and not proc.exec_status.closed and signum == signal.SIGKILL:
+                # Child setup may still be before setsid(). Kill only the
+                # original child in that case; its inherited group is unrelated.
+                if os.getpgid(proc.pid) != proc.pid:
+                    pin = leader_pin if leader_pin is not None else proc.signal_pin
+                    _require(pin is not None, "native_execution_failed")
+                    signal.pidfd_send_signal(pin, signal.SIGKILL)
+                    if os.getpgid(proc.pid) != proc.pid:
+                        # C child setup has no fork before setsid. SIGKILL has
+                        # been delivered before the second session observation.
+                        retired_before_session = retained_group_killed = True
+                        return
             # The unconsumed session leader still reserves this numeric group ID.
             _signal_group(proc.pid, signum)
             if signum == signal.SIGKILL and trace is None:
@@ -1751,6 +1841,8 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
 
     def group_sample():
         nonlocal retained_sample
+        if retired_before_session:
+            return 0, 0.0, [] if reaped else [proc.pid]
         if trace is not None and getattr(trace, "leader_wait_started", False) is True:
             _require(trace.leader_exit is not None, "native_execution_failed")
             return 0, 0.0, []
@@ -1779,16 +1871,59 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
             now = cleanup_time(retry_before=cleanup_deadline)
             return now is not None and now <= cleanup_deadline
 
+        def consume_leader(sample=None):
+            nonlocal reaped, usage, leader_may_be_reaped, final_group_sample, retained_sample
+            previous = signal.getsignal(signal.SIGINT)
+            defer = threading.current_thread() is threading.main_thread() and callable(previous)
+            pending = None
+
+            def defer_interrupt(signum, frame):
+                nonlocal pending
+                try:
+                    previous(signum, frame)
+                except BaseException as error:
+                    if pending is None:
+                        pending = error
+
+            try:
+                if defer:
+                    signal.signal(signal.SIGINT, defer_interrupt)
+                if not within_cutoff():
+                    return pending_wait
+                if sample is None:
+                    result = _wait_terminal_pidfd(leader_pin, proc.pid, os.WNOHANG)
+                else:
+                    # A failure of wait4 itself can still leave consumption ambiguous.
+                    retained_sample = None
+                    final_group_sample = sample
+                    leader_may_be_reaped = True
+                    result = os.wait4(proc.pid, os.WNOHANG)
+                    if not result[0]:
+                        final_group_sample = None
+                        leader_may_be_reaped = False
+                if result[0]:
+                    # Keep the consumed status and usage before restoring the caller's handler.
+                    _, status, usage = result
+                    proc.returncode = os.waitstatus_to_exitcode(status)
+                    receipt["exit_code"] = proc.returncode
+                    reaped = True
+                return result
+            finally:
+                if defer:
+                    try:
+                        signal.signal(signal.SIGINT, previous)
+                    finally:
+                        if pending is not None:
+                            raise pending
+
         options = os.WEXITED | os.WNOHANG | os.WNOWAIT
         if leader_may_be_reaped:
             # A signal may have interrupted the final wait before or after it
             # consumed the status. Wait on the original descriptor so another
             # reaper cannot replace the child between proof and consumption.
             _require(final_group_sample is not None and leader_pin is not None, "native_execution_failed")
-            if not within_cutoff():
-                return pending_wait
             try:
-                return _wait_terminal_pidfd(leader_pin, proc.pid, os.WNOHANG)
+                return consume_leader()
             except ChildProcessError:
                 original_leader_gone = True
                 raise
@@ -1808,6 +1943,8 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
         # kernels both with and without group-scoped pidfds.
         def retained_census():
             nonlocal leader_may_be_reaped
+            if retired_before_session:
+                return 0, 0.0, [proc.pid]  # Direct terminal child retained by WNOWAIT.
             sample = _group_usage(proc.pid)
             if proc.pid not in sample[2]:
                 # A terminal waitable leader remains visible even as its peers
@@ -1851,16 +1988,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                         continue
                     return result if cleanup else pending_wait
             return pending_wait
-        if not within_cutoff():
-            return pending_wait
-        retained_sample = None
-        final_group_sample = (rss, cpu_used, [])
-        leader_may_be_reaped = True
-        result = os.wait4(proc.pid, os.WNOHANG)
-        leader_may_be_reaped = bool(result[0])
-        if not result[0]:
-            final_group_sample = None
-        return result
+        return consume_leader((rss, cpu_used, []))
 
     bootstrap_argv = [sys.executable, "-I", "-S", "-B", "-c", _NATIVE_BOOTSTRAP,
                       str(cpu), str(limits.address_space_bytes), str(cpu_limit), str(limits.file_bytes),
@@ -1902,22 +2030,29 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
             try:
                 if defer:
                     signal.signal(signal.SIGINT, defer_interrupt)
-                proc = subprocess.Popen(bootstrap_argv, cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
-                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False,
-                                        start_new_session=True, pass_fds=pass_fds)
+                proc = _launch_native(bootstrap_argv, cwd=cwd, env=environment, pass_fds=pass_fds)
+                if isinstance(proc, _NativeChild):
+                    # Free the parent's child-side descriptors before taking the pin.
+                    proc.child_ends.close()
+                    try:
+                        proc.signal_pin = os.open(f"/proc/{proc.pid}", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+                    except OSError:
+                        leader_pin = os.pidfd_open(proc.pid)
                 if trace is not None:
                     handoff = "trace_registration"
                     trace.start(proc.pid)
                     trace_registered = True
                     try:
-                        leader_pin = os.pidfd_open(proc.pid)
+                        if leader_pin is None:
+                            leader_pin = os.pidfd_open(proc.pid)
                         trace.leader_pin = leader_pin
                     except OSError:
                         pass  # An ambiguous wait must then fail closed.
                 else:
                     handoff = "leader_pidfd"
                     try:
-                        leader_pin = os.pidfd_open(proc.pid)
+                        if leader_pin is None:
+                            leader_pin = os.pidfd_open(proc.pid)
                         # Signal zero checks group-scoped support without delivering a signal.
                         signal.pidfd_send_signal(leader_pin, 0, None, _PIDFD_SIGNAL_PROCESS_GROUP)
                         group_pin = True
@@ -1933,6 +2068,14 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                         note_cleanup_failure(handoff + "_restore", restore_error)
                     if pending is not None:
                         raise pending
+            if isinstance(proc, _NativeChild):
+                proc.await_exec(effective_deadline)
+                if trace is None and leader_pin is not None and not group_pin:
+                    try:
+                        signal.pidfd_send_signal(leader_pin, 0, None, _PIDFD_SIGNAL_PROCESS_GROUP)
+                        group_pin = True
+                    except OSError:
+                        pass  # A leader-only pidfd remains usable on Linux 6.8.
             for stream, target, name, maximum in (
                 (proc.stdout, out, "stdout_bytes", limits.stdout_bytes),
                 (proc.stderr, err, "stderr_bytes", limits.stderr_bytes),
@@ -1967,12 +2110,10 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                             proc.returncode = trace.leader_exit
                             receipt["exit_code"] = proc.returncode
                     else:
-                        pid, wait_status, child_usage = wait_untraced()
+                        pid, _, _ = wait_untraced()
                         if pid:
                             members = None  # A pre-wait sample cannot establish that the group is empty now.
-                            reaped, just_reaped, usage = True, True, child_usage
-                            proc.returncode = os.waitstatus_to_exitcode(wait_status)
-                            receipt["exit_code"] = proc.returncode
+                            just_reaped = True
                 now = time.monotonic()
                 if now - last_usage >= 0.025 or just_reaped or retained_sample is not None:
                     group_rss, group_cpu, members = group_sample()
@@ -2076,7 +2217,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                 except (OSError, _Failure) as cleanup_error:
                     note_cleanup_failure("signal_group", cleanup_error)
                 break
-            if trace is not None:
+            if trace is not None and not retired_before_session:
                 try:
                     _require(cleanup_deadline is not None, "native_execution_failed")
                     if not trace_registered:
@@ -2123,7 +2264,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     wait_interrupted = False
                     if wait_children:
                         try:
-                            waited, wait_status, child_usage = wait_untraced(cleanup=True)
+                            waited, _, _ = wait_untraced(cleanup=True)
                         except ChildProcessError as cleanup_error:
                             if wait_leader:
                                 note_cleanup_failure("leader_wait", cleanup_error)
@@ -2133,6 +2274,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                             remaining_group_member_ids = None
                             note_cleanup_failure("group_child_wait", cleanup_error)
                             wait_interrupted = True
+                            wait_leader = wait_leader and not reaped
                         except (OSError, _Failure) as cleanup_error:
                             note_cleanup_failure("group_child_wait", cleanup_error)
                             wait_children = wait_leader = False
@@ -2142,9 +2284,6 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                                 # after a child status has been consumed.
                                 remaining_group_member_ids = None
                             if waited == proc.pid:
-                                reaped, usage = True, child_usage
-                                proc.returncode = os.waitstatus_to_exitcode(wait_status)
-                                receipt["exit_code"] = proc.returncode
                                 wait_leader = False
                     confirm_initial_group = confirm_initial_group and not wait_interrupted
                     if observe_group:
@@ -2179,6 +2318,12 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                         time.sleep(min(0.01, cleanup_deadline - before_sleep))
                     except (KeyboardInterrupt, SystemExit) as cleanup_error:
                         note_cleanup_failure("group_wait", cleanup_error)
+                if retired_before_session and trace is not None and reaped:
+                    # Only the direct child was registered. No traced executor
+                    # ran before the kernel delivered the signal.
+                    trace.tids.discard(proc.pid)
+                    trace.leader_exit, trace.leader_usage = proc.returncode, usage
+                    trace_reaping_verified = group_exit_verified
                 if wait_leader:
                     note_cleanup_failure("leader_wait", _Failure("native_execution_failed"))
                 if observe_group:
@@ -2210,6 +2355,10 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
             receipt.setdefault("diagnostic", "native_execution_failed")
         if proc is not None:
             closers = [(proc.stdout.close, "stdout_close"), (proc.stderr.close, "stderr_close")]
+            if isinstance(proc, _NativeChild):
+                closers.append((proc.parent_ends.close, "launch_pipe_close"))
+                if proc.signal_pin is not None:
+                    closers.append((lambda: os.close(proc.signal_pin), "launch_signal_pin_close"))
             if leader_pin is not None:
                 closers.append((lambda: os.close(leader_pin), "leader_pidfd_close"))
             for close, stage in closers:
@@ -3168,7 +3317,10 @@ def _sam_tags(parts, deadline=None):
         else:
             raise _Failure("malformed_output")
         tags.append((tag, kind, value))
-    return tuple(sorted(tags))
+    # Sorting in place retains one pointer vector; reserve scratch and the final tuple.
+    _array_budget(sys.getsizeof(()) + len(tags) * struct.calcsize("P"), deadline)
+    tags.sort()
+    return tuple(tags)
 
 
 @dataclass(frozen=True, slots=True)
@@ -3226,9 +3378,38 @@ def _check_record(record, contigs):
     return r
 
 
+def _sam_optional_fields(line, separator, deadline):
+    if separator < 0:
+        return
+    count = line.count(b"\t", separator)
+    # A valid SAM record cannot use any two-character tag more than once.
+    _require(count <= 52 * 62, "malformed_output")
+    # Keep headroom for the seen set (including growth), tag tuples, keys,
+    # list growth and fixed value headers alongside each variable field.
+    collection_bytes = 512 * count
+    while separator >= 0:
+        start = separator + 1
+        separator = line.find(b"\t", start)
+        end = len(line) if separator < 0 else separator
+        size = end - start
+        _require(size >= 5, "malformed_output")
+        # The field slice, its value slice and ASCII conversion can coexist.
+        _array_budget(collection_bytes + 3 * size, deadline)
+        yield line[start:end]
+
+
 def _parse_sam_record(line, contigs, contig_names, deadline=None):
-    fields = line.split(b"\t")
-    _require(len(fields) >= 11, "malformed_output")
+    start = 0
+    for _ in range(10):
+        end = line.find(b"\t", start)
+        _require(end >= 0, "malformed_output")
+        start = end + 1
+    optional = line.find(b"\t", start)
+    end = len(line) if optional < 0 else optional
+    # The eleven mandatory fields have fixed cardinality. Account for a prefix
+    # and its field copies without ever splitting or copying the optional tail.
+    _array_budget(2 * end + 1024, deadline)
+    fields = line[:end].split(b"\t", 10)
     rid = -1 if fields[2] == b"*" else contig_names.get(fields[2], -2)
     next_rid = rid if fields[6] == b"=" else (-1 if fields[6] == b"*" else contig_names.get(fields[6], -2))
     record = _Record(
@@ -3239,37 +3420,77 @@ def _parse_sam_record(line, contigs, contig_names, deadline=None):
         _integer(fields[8], -(2**31), 2**31 - 1),
         None if fields[9] == b"*" else fields[9].upper(),
         None if fields[10] == b"*" else fields[10],
-        _sam_tags(fields[11:], deadline),
+        _sam_tags(_sam_optional_fields(line, optional, deadline), deadline),
     )
     return _check_record(record, contigs)
 
 
-def _record_hash(r, *, readback_deadline=None):
-    # Only a SAM text readback loses precision in the pinned HTSlib %g formatter.
-    tags = []
-    for tag, kind, value in r.tags:
-        if kind == "f":
-            if readback_deadline is not None:
-                value = _float_bytes(format(struct.unpack("<f", value)[0], ".6g"))
-            value = value.hex()
-        elif kind == "B":
-            subtype, packed = value
-            if subtype == "f" and readback_deadline is not None:
-                digest = hashlib.sha256()
-                for i, (number,) in enumerate(struct.iter_unpack("<f", packed)):
-                    if i % 1024 == 0:
-                        _remaining(readback_deadline)
-                    digest.update(_float_bytes(format(number, ".6g")))
-                value = (subtype, digest.hexdigest())
-            else:
-                value = (subtype, _sha(packed))
-        tags.append((tag, kind, value))
-    return hashlib.sha256(_canonical([
-        r.qname.decode("ascii"), r.flag, r.rid, r.pos, r.mapq, r.cigar,
-        r.next_rid, r.next_pos, r.tlen,
-        None if r.sequence is None else r.sequence.decode("ascii"),
-        None if r.quality is None else r.quality.decode("ascii"), tags,
-    ])).digest()
+# A JSON string chunk can use six ASCII escapes per character. Reserve bounded
+# temporary copies, the small record fields and the fixed-depth encoder as well.
+_RECORD_JSON_CHARS = 256
+_RECORD_HASH_SCRATCH = 4 * 6 * _RECORD_JSON_CHARS + 8192
+
+
+def _emit_record_json(digest, value, deadline):
+    if value is None:
+        digest.update(b"null")
+    elif isinstance(value, int):
+        digest.update(str(value).encode("ascii"))
+    elif isinstance(value, str):
+        if len(value) <= _RECORD_JSON_CHARS:
+            digest.update(json.encoder.encode_basestring_ascii(value).encode("ascii"))
+            return
+        digest.update(b'"')
+        for offset in range(0, len(value), _RECORD_JSON_CHARS):
+            if offset % (64 * _RECORD_JSON_CHARS) == 0:
+                _array_budget(_RECORD_HASH_SCRATCH, deadline)
+            # Escaping is per character; keep one pair of enclosing quotes.
+            quoted = json.encoder.encode_basestring_ascii(value[offset:offset + _RECORD_JSON_CHARS])
+            digest.update(quoted[1:-1].encode("ascii"))
+        digest.update(b'"')
+    else:
+        digest.update(b"[")
+        for index, member in enumerate(value):
+            if index:
+                digest.update(b",")
+                if index % 256 == 0:
+                    _array_budget(_RECORD_HASH_SCRATCH, deadline)
+            _emit_record_json(digest, member, deadline)
+        digest.update(b"]")
+
+
+def _record_hash(r, *, deadline=None, readback_deadline=None):
+    if deadline is None:
+        deadline = readback_deadline
+    _array_budget(_RECORD_HASH_SCRATCH, deadline)
+    digest = hashlib.sha256()
+
+    def projected_tags():
+        # Only a SAM readback loses precision in the pinned HTSlib %g formatter.
+        for tag, kind, value in r.tags:
+            if kind == "f":
+                if readback_deadline is not None:
+                    value = _float_bytes(format(struct.unpack("<f", value)[0], ".6g"))
+                value = value.hex()
+            elif kind == "B":
+                subtype, packed = value
+                if subtype == "f" and readback_deadline is not None:
+                    packed_hash = hashlib.sha256()
+                    for i, (number,) in enumerate(struct.iter_unpack("<f", packed)):
+                        if i % 1024 == 0:
+                            _remaining(readback_deadline)
+                        packed_hash.update(_float_bytes(format(number, ".6g")))
+                    value = (subtype, packed_hash.hexdigest())
+                else:
+                    value = (subtype, _sha(packed))
+            yield tag, kind, value
+
+    fields = (r.qname.decode("ascii"), r.flag, r.rid, r.pos, r.mapq, r.cigar,
+              r.next_rid, r.next_pos, r.tlen,
+              None if r.sequence is None else r.sequence.decode("ascii"),
+              None if r.quality is None else r.quality.decode("ascii"), projected_tags())
+    _emit_record_json(digest, fields, deadline)
+    return digest.digest()
 
 
 class _BinaryReader:
@@ -3535,7 +3756,7 @@ def _primary_link(record):
     return record.qname, other, own, bool(record.flag & 2), -record.tlen
 
 
-def _source_sam_proof(snapshot, records, *, readback_deadline=None):
+def _source_sam_proof(snapshot, records, *, deadline=None, readback_deadline=None):
     """Bind native read blocks to exact input occurrences, retaining all multiplicities."""
     semantic, projected, recoveries = Counter(), Counter(), Counter()
     ordinal, last_mate, primary_seen, first_link = -1, None, False, None
@@ -3565,7 +3786,7 @@ def _source_sam_proof(snapshot, records, *, readback_deadline=None):
         expected_seq, expected_qual = original_seq[left:stop], original_qual[left:stop]
         _require(record.sequence is None or record.sequence == expected_seq, code)
         _require(record.quality is None or record.quality == expected_qual, code)
-        projected_key = _record_hash(record)
+        projected_key = _record_hash(record, deadline=deadline)
         view_key = (projected_key if readback_deadline is None
                     else _record_hash(record, readback_deadline=readback_deadline))
         projected[view_key] += 1
@@ -3588,7 +3809,7 @@ def _source_sam_proof(snapshot, records, *, readback_deadline=None):
             else:
                 _require(first_link is not None and first_link == link, code)
                 first_link = None
-        semantic[_record_hash(record)] += 1
+        semantic[_record_hash(record, deadline=deadline)] += 1
     _require(ordinal + 1 == len(snapshot.ordered_reads) and primary_seen
              and first_link is None, "primary_accounting_mismatch")
     return semantic, projected, recoveries
@@ -3676,7 +3897,7 @@ def _restore_sam_quality_sentinels(snapshot, *, contigs, read_group, sam_path, b
     source = _iter_sam(sam_path, contigs, read_group, deadline)
     with _owned_context(closing(source), "quality.source_close"):
         source_header = next(source)
-        semantic, projected, recoveries = _source_sam_proof(snapshot, source)
+        semantic, projected, recoveries = _source_sam_proof(snapshot, source, deadline=deadline)
     if not recoveries:
         return
     temporary = Path(bam_path).with_name("alignment-quality.tmp.bam")
@@ -3704,7 +3925,7 @@ def _restore_sam_quality_sentinels(snapshot, *, contigs, read_group, sam_path, b
                     break
                 record, _ = item
                 raw = captured.take()
-                key = _record_hash(record)
+                key = _record_hash(record, deadline=deadline)
                 _consume_record(projected, key, "primary_accounting_mismatch")
                 if recoveries[key]:
                     _require(record.sequence is not None and len(record.sequence) == 1
@@ -3718,7 +3939,7 @@ def _restore_sam_quality_sentinels(snapshot, *, contigs, read_group, sam_path, b
                     raw = raw[:quality_offset] + b"\x09" + raw[quality_offset + 1:]
                     record = replace(record, quality=b"*")
                     _consume_record(recoveries, key, "primary_accounting_mismatch")
-                _consume_record(semantic, _record_hash(record), "primary_accounting_mismatch")
+                _consume_record(semantic, _record_hash(record, deadline=deadline), "primary_accounting_mismatch")
                 coordinate = (record.rid if record.rid >= 0 else len(contigs), record.pos)
                 _require(previous is None or previous <= coordinate, "coordinate_order_mismatch")
                 previous = coordinate
@@ -3782,8 +4003,8 @@ class _Accounting:
                            secondary_and_supplementary=0, nonprimary_union=0, no_coordinate=0,
                            orientation_restored_multiplicity_equal_FASTQ=False)
 
-    def add(self, r):
-        record_key = _record_hash(r)
+    def add(self, r, deadline=None):
+        record_key = _record_hash(r, deadline=deadline)
         c = self.counts
         c["records"] += 1
         c["no_coordinate"] += int(r.rid < 0)
@@ -3970,11 +4191,11 @@ def _validate_alignment_outputs(snapshot, *, contigs, read_group, sam_path: Path
         source = _iter_sam(sam_path, contigs, read_group, deadline, contig_names=contig_names)
         source_header = next(source)
         source_records, projected_records, recoveries = _source_sam_proof(
-            snapshot, source, readback_deadline=deadline)
+            snapshot, source, deadline=deadline, readback_deadline=deadline)
         indexed = _iter_sam(indexed_path, contigs, read_group, deadline, sorted_required=True,
                             contig_names=contig_names)
         indexed_header = next(indexed)
-        indexed_records = Counter(_record_hash(r) for r in indexed)
+        indexed_records = Counter(_record_hash(r, deadline=deadline) for r in indexed)
         native = _iter_sam(decoded_path, contigs, read_group, deadline, sorted_required=True,
                            contig_names=contig_names)
         native_header = next(native)
@@ -3997,20 +4218,20 @@ def _validate_alignment_outputs(snapshot, *, contigs, read_group, sam_path: Path
             record, span = item
             decoded = next(native, None)
             _require(decoded is not None, "malformed_output")
-            decoded_key = _record_hash(decoded)
+            decoded_key = _record_hash(decoded, deadline=deadline)
             if _record_hash(record, readback_deadline=deadline) != decoded_key:
                 projected = replace(record, quality=None)
                 _require(record.quality == b"*" and record.sequence is not None
                          and len(record.sequence) == 1
                          and _record_hash(projected, readback_deadline=deadline) == decoded_key,
                          "malformed_output")
-                _consume_record(recoveries, _record_hash(projected), "malformed_output")
+                _consume_record(recoveries, _record_hash(projected, deadline=deadline), "malformed_output")
             key = (record.rid if record.rid >= 0 else len(contigs), record.pos)
             _require(previous is None or previous <= key, "coordinate_order_mismatch")
             previous = key
             spans.append(span)
             boundaries.update(span[:2])
-            record_key = accounting.add(record)
+            record_key = accounting.add(record, deadline=deadline)
             full_records[record_key] += 1
         _require(next(native, None) is None, "malformed_output")
         physical.finish()

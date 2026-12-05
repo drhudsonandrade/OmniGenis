@@ -2420,7 +2420,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 w=Path(d).resolve()
                 original=SystemExit(7) if early else self.api._Failure("deadline_exceeded")
                 storage=KeyboardInterrupt()
-                with patch.object(self.api.subprocess,"Popen",side_effect=original), \
+                with patch.object(self.api,"_launch_native",side_effect=original), \
                      patch.object(self.api,"_private_json",side_effect=storage):
                     with self.assertRaises(SystemExit if early else KeyboardInterrupt) as caught:
                         self.api._run_native([sys.executable,"-B","-c","pass"],cwd=w,deadline=time.monotonic()+5,
@@ -2484,7 +2484,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                     raise self.api._Failure('deadline_exceeded')
                 stream = SimpleNamespace(fileno=fail_setup, close=lambda: None)
                 child = SimpleNamespace(pid=pid, stdout=stream, stderr=stream)
-                with patch.object(self.api.subprocess, 'Popen', return_value=child), \
+                with patch.object(self.api, '_launch_native', return_value=child), \
                      patch.object(self.api, '_signal_group') as group_signal, \
                      patch.object(self.api.os, 'kill') as signal_tid, patch.object(trace, '_wait_owned', side_effect=wait), \
                      patch.object(self.api.time, 'monotonic', side_effect=lambda: clock[0]), \
@@ -2546,7 +2546,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 mocks.enter_context(patch.object(trace, 'receipt', side_effect=lambda: {
                     'tracees_created': trace.created_tracees, 'remaining_tracees': len(trace.tids)}))
                 mocks.enter_context(patch.object(trace, 'close'))
-                mocks.enter_context(patch.object(self.api.subprocess, 'Popen', side_effect=launch))
+                mocks.enter_context(patch.object(self.api, '_launch_native', side_effect=launch))
                 group = mocks.enter_context(patch.object(self.api, '_signal_group'))
                 signal_tid = mocks.enter_context(patch.object(os, 'kill'))
                 wait = mocks.enter_context(patch.object(trace, '_wait_owned', side_effect=[
@@ -2656,7 +2656,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                         raise self.api._Failure('deadline_exceeded')
                     stream = SimpleNamespace(fileno=fail_setup, close=lambda: None)
                     child = SimpleNamespace(pid=pid, stdout=stream, stderr=stream)
-                    with patch.object(self.api.subprocess, 'Popen', return_value=child), \
+                    with patch.object(self.api, '_launch_native', return_value=child), \
                          patch.object(self.api, '_signal_group') as group_signal, \
                          patch.object(self.api, '_group_usage', side_effect=lambda _: (0, 0, [] if reaped else [pid])), \
                          patch.object(self.api.os, 'waitid', side_effect=peek), \
@@ -2763,7 +2763,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
 
         child = SimpleNamespace(pid=pid, stdout=SimpleNamespace(fileno=refuse, close=lambda: closed.append("out")),
                                 stderr=SimpleNamespace(close=lambda: closed.append("err")))
-        with patch.object(self.api.subprocess, "Popen", return_value=child), \
+        with patch.object(self.api, "_launch_native", return_value=child), \
              patch.object(self.api, "_signal_group", side_effect=stop) as kill, \
              patch.object(self.api.os, "waitid", side_effect=peek), \
              patch.object(self.api.os, "wait4", side_effect=wait), \
@@ -2927,7 +2927,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
             stream = SimpleNamespace(fileno=refuse, close=lambda: None)
             proc = SimpleNamespace(pid=leader, stdout=stream, stderr=stream)
             argv = [sys.executable, "-c", "x" * (padding + int(label == "over"))]
-            with patch.object(self.api.subprocess, "Popen", return_value=proc), patch.object(self.api, "_signal_group"), \
+            with patch.object(self.api, "_launch_native", return_value=proc), patch.object(self.api, "_signal_group"), \
                  patch.object(self.api.os, "waitid", side_effect=peek), \
                  patch.object(self.api.os, "wait4", side_effect=wait), \
                  patch.object(self.api, "_group_usage", return_value=(0, 0, [leader])), \
@@ -3219,7 +3219,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 with patch.object(self.api, "_RuntimeGuard", Guard), patch.object(self.api, "_RuntimeTrace", return_value=trace), \
                      patch.object(trace, "_status", side_effect=refuse), patch.object(trace, "receipt", return_value={}), \
                      patch.object(trace, "close"), patch.object(self.api.fcntl, "fcntl", return_value=255), \
-                     patch.object(self.api.subprocess, "Popen", return_value=proc), patch.object(self.api.os, "set_blocking"), \
+                     patch.object(self.api, "_launch_native", return_value=proc), patch.object(self.api.os, "set_blocking"), \
                      patch.object(self.api.selectors, "DefaultSelector"), patch.object(trace, "_wait_owned", side_effect=wait), \
                      patch.object(self.api, "_signal_group") as group, \
                      patch.object(self.api.os, "kill", side_effect=stop), \
@@ -3295,7 +3295,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 with patch.object(self.api, "_RuntimeGuard", Guard), patch.object(self.api, "_RuntimeTrace", return_value=trace), \
                      patch.object(trace, "receipt", return_value={}), patch.object(trace, "close"), \
                      patch.object(self.api.fcntl, "fcntl", return_value=255), \
-                     patch.object(self.api.subprocess, "Popen", return_value=child), \
+                     patch.object(self.api, "_launch_native", return_value=child), \
                      patch.object(self.api, "_signal_group", side_effect=stop_group) as stop, \
                      patch.object(self.api.os, "kill", side_effect=stop_tid), patch.object(trace, "_wait_owned", side_effect=wait), \
                      patch.object(self.api, "time", SimpleNamespace(monotonic=clock, sleep=self.fail)), \
@@ -3341,7 +3341,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 stream = SimpleNamespace(fileno=refuse, close=lambda: None)
                 child = SimpleNamespace(pid=leader, stdout=stream, stderr=stream)
                 terminal = SimpleNamespace(si_pid=leader, si_code=os.CLD_KILLED, si_status=signal.SIGKILL)
-                with patch.object(self.api.subprocess, "Popen", return_value=child), \
+                with patch.object(self.api, "_launch_native", return_value=child), \
                      patch.object(self.api, "_signal_group", side_effect=stop_group) as stop, \
                      patch.object(self.api.os, "waitid", return_value=terminal) as peek, \
                      patch.object(self.api.os, "wait4", return_value=(leader, signal.SIGKILL, usage)) as wait, \
@@ -3651,7 +3651,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 mocks.enter_context(patch.object(self.api, '_RuntimeGuard', Guard))
                 mocks.enter_context(patch.object(self.api, '_RuntimeTrace', return_value=trace))
                 mocks.enter_context(patch.object(self.api.fcntl, 'fcntl', return_value=255))
-                mocks.enter_context(patch.object(self.api.subprocess, 'Popen', return_value=child))
+                mocks.enter_context(patch.object(self.api, '_launch_native', return_value=child))
                 mocks.enter_context(patch.object(self.api.selectors, 'DefaultSelector'))
                 mocks.enter_context(patch.object(self.api.os, 'set_blocking'))
                 mocks.enter_context(patch.object(trace, 'drain', side_effect=drain))
@@ -3700,7 +3700,8 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
 
                 def install_handler(signum, handler):
                     previous = install(signum, handler)
-                    if interrupt_restore and handler is interrupt:
+                    # Inject the second SIGINT only on the pin handoff's restoration.
+                    if interrupt_restore and handler is interrupt and len(delivered) == 1:
                         signal.raise_signal(signal.SIGINT)
                     return previous
 
@@ -3732,7 +3733,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 mask = signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
                 try:
                     with patch.object(signal, "signal", side_effect=install_handler), \
-                         patch.object(self.api.subprocess, "Popen", side_effect=launch), \
+                         patch.object(self.api, "_launch_native", side_effect=launch), \
                          patch.object(os, "pidfd_open", side_effect=open_pin), patch.object(os, "close", side_effect=close), \
                          patch.object(signal, "pidfd_send_signal", return_value=None), \
                          patch.object(self.api, "_signal_group") as stop, \
@@ -3767,13 +3768,15 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
         usage = SimpleNamespace(ru_maxrss=3, ru_utime=1, ru_stime=0)
         sibling_usage = SimpleNamespace(ru_maxrss=9, ru_utime=2, ru_stime=0)
+        signal_faults = ("SIGINT before", "SIGINT after", "cleanup SIGINT after")
         for capability in ("group", "leader", "missing"):
-            for fault in ("before", "consumed", "probe failure", "probe cancellation", "probe cutoff"):
+            for fault in ("before", "consumed", "probe failure", "probe cancellation", "probe cutoff", *signal_faults):
                 with self.subTest(capability=capability, fault=fault), ExitStack() as stack:
                     work = self.work / (capability + "-" + fault)
                     work.mkdir()
                     primary, secondary = KeyboardInterrupt("final leader wait"), SystemExit("descriptor observation")
-                    siblings, calls, proofs = [first, second], [], []
+                    normal_signal = fault in ("SIGINT before", "SIGINT after")
+                    siblings, calls, proofs = [] if normal_signal else [first, second], [], []
                     final_started = consumed = False
                     now = [100.0]
                     pin = None
@@ -3792,6 +3795,8 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                             raise OSError(errno.EINVAL, "leader-only kernel")
 
                     def fail_setup():
+                        if normal_signal:
+                            return 71
                         raise self.api._Failure("deadline_exceeded")
 
                     def census(pgid):
@@ -3838,6 +3843,13 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                         self.assertEqual(siblings, [], "The leader must retain the number until both siblings are collected")
                         if not final_started:
                             final_started = True
+                            if fault in signal_faults:
+                                if fault == "SIGINT before":
+                                    signal.raise_signal(signal.SIGINT)
+                                consumed = True
+                                if fault != "SIGINT before":
+                                    signal.raise_signal(signal.SIGINT)
+                                return leader, 0, usage
                             consumed = fault == "consumed"
                             if fault == "probe cutoff":
                                 now[0] = 106.0
@@ -3846,7 +3858,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
 
                     stream = SimpleNamespace(fileno=fail_setup, close=lambda: None)
                     proc = SimpleNamespace(pid=leader, stdout=stream, stderr=stream)
-                    stack.enter_context(patch.object(self.api.subprocess, "Popen", return_value=proc))
+                    stack.enter_context(patch.object(self.api, "_launch_native", return_value=proc))
                     stack.enter_context(patch.object(os, "pidfd_open", side_effect=open_pin))
                     stack.enter_context(patch.object(signal, "pidfd_send_signal", side_effect=probe_group))
                     stack.enter_context(patch.object(os, "waitid", side_effect=observe))
@@ -3855,6 +3867,15 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                     stack.enter_context(patch.object(os, "wait4", side_effect=wait))
                     stack.enter_context(patch.object(self.api, "_group_usage", side_effect=census))
                     stack.enter_context(patch.object(self.api, "_signal_group", side_effect=signal_group))
+                    if fault in signal_faults:
+                        def interrupt(signum, frame):
+                            raise primary
+                        previous = signal.signal(signal.SIGINT, interrupt)
+                        stack.callback(signal.signal, signal.SIGINT, previous)
+                    if normal_signal:
+                        stack.enter_context(patch.object(os, "set_blocking"))
+                        selector = stack.enter_context(patch.object(self.api.selectors, "DefaultSelector"))
+                        selector.return_value.__enter__.return_value.select.return_value = []
                     def advance(delay):
                         now[0] += delay
                     stack.enter_context(patch.object(self.api, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=advance)))
@@ -3862,14 +3883,24 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                         self.api._run_native([sys.executable,"-c","pass"], cwd=work, deadline=105,
                             limits=self.small_limits(), stdout_path=work/"out", stderr_path=work/"err")
                     self.assertIs(caught.exception, primary)
-                    recovered = capability != "missing" and fault in ("before", "probe cancellation")
-                    self.assertEqual(calls, [first, second, leader])
-                    self.assertEqual(bool(proofs), capability != "missing" and fault != "probe cutoff")
+                    recovered = fault in signal_faults or (capability != "missing" and fault in ("before", "probe cancellation"))
+                    self.assertEqual(calls, [leader] if normal_signal else [first, second, leader])
+                    expect_probe = capability != "missing" and fault != "probe cutoff" and fault not in signal_faults
+                    self.assertEqual(bool(proofs), expect_probe)
                     saved = json.loads((work/"out.receipt.json").read_bytes())
                     self.assertEqual((saved["status"], saved["exit_code"], saved["final_maxrss_bytes"]),
                                      ("FAIL", 0 if recovered else None, 3072 if recovered else None))
                     known_empty = recovered or (fault == "consumed" and capability != "missing")
-                    self.assertEqual(saved["cleanup_failure"]["group_exit_verified"], known_empty)
+                    if fault in signal_faults:
+                        self.assertTrue(consumed)
+                        self.assertIs(signal.getsignal(signal.SIGINT), interrupt)
+                    if normal_signal:
+                        self.assertNotIn("cleanup_failure", saved)
+                    else:
+                        self.assertEqual(saved["cleanup_failure"]["group_exit_verified"], known_empty)
+                        if fault in signal_faults:
+                            self.assertIsNone(saved["cleanup_failure"]["unreaped_leader_pid"])
+                            self.assertNotIn("leader_wait", [row["stage"] for row in saved["cleanup_failure"]["errors"]])
                     if pin is not None:
                         with self.assertRaises(OSError):
                             os.fstat(pin)
@@ -3886,7 +3917,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 proc = SimpleNamespace(pid=leader, stdout=stream, stderr=stream)
                 pin = os.open(os.devnull, os.O_RDONLY)
                 now, numeric_signals, pinned_signals, scans = [100.0], [], [], []
-                stack.enter_context(patch.object(self.api.subprocess, "Popen", return_value=proc))
+                stack.enter_context(patch.object(self.api, "_launch_native", return_value=proc))
                 stack.enter_context(patch.object(os, "pidfd_open", return_value=pin))
                 stack.enter_context(patch.object(os, "set_blocking"))
                 selector = stack.enter_context(patch.object(self.api.selectors, "DefaultSelector"))
@@ -3999,6 +4030,11 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
 
             def send(fd, sig, info=None, flags=0):
                 nonlocal group_capable
+                if sig == 0 and flags == 0:
+                    self.assertIsNone(leader)
+                    self.assertIsNone(info)
+                    self.assertTrue(os.path.samestat(os.fstat(fd), os.stat("/proc/self")))
+                    return real_send(fd, sig, info, flags)
                 if sig == 0:
                     self.assertEqual(flags, self.api._PIDFD_SIGNAL_PROCESS_GROUP)
                     if force_leader_only:
@@ -4073,7 +4109,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
 
                 stream = SimpleNamespace(fileno=fail_setup, close=lambda: None)
                 proc = SimpleNamespace(pid=leader, stdout=stream, stderr=stream)
-                with patch.object(self.api.subprocess, "Popen", return_value=proc), \
+                with patch.object(self.api, "_launch_native", return_value=proc), \
                      patch.object(self.api, "_signal_group"), patch.object(self.api.os, "wait4", side_effect=wait), \
                      patch.object(os, "waitid", side_effect=lambda k,p,f: SimpleNamespace(si_pid=p)), \
                      patch.object(os, "getpgid", return_value=leader), \
@@ -4129,7 +4165,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                     start=lambda _: None, kill_and_reap=lambda _: None, receipt=trace_receipt, close=close_trace)
                 with patch.object(self.api, "_RuntimeGuard", Guard), patch.object(self.api, "_RuntimeTrace", return_value=trace), \
                      patch.object(self.api.fcntl, "fcntl", return_value=255), patch.object(self.api, "_signal_group"), \
-                     patch.object(self.api.subprocess, "Popen", return_value=proc), \
+                     patch.object(self.api, "_launch_native", return_value=proc), \
                      patch.object(self.api.time, "monotonic", return_value=100), self.assertRaises(KeyboardInterrupt) as caught:
                     self.api._run_native(["/proc/self/fd/71"], cwd=work, deadline=105, limits=self.small_limits(),
                         stdout_path=work/"out", stderr_path=work/"err", runtime_guard=Guard())
@@ -4242,7 +4278,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                             return 1
                         stream = SimpleNamespace(fileno=fileno, close=lambda: None)
                         child = SimpleNamespace(pid=pid, stdout=stream, stderr=stream)
-                        m.enter_context(patch.object(self.api.subprocess, "Popen", return_value=child))
+                        m.enter_context(patch.object(self.api, "_launch_native", return_value=child))
                         selector = m.enter_context(patch.object(self.api.selectors, "DefaultSelector"))
                         selector.return_value.__enter__.return_value.select.return_value = []
                         m.enter_context(patch.object(self.api.os, "set_blocking"))
@@ -4416,7 +4452,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
 
                 stream = SimpleNamespace(fileno=fileno, close=lambda: None)
                 proc = SimpleNamespace(pid=pid, stdout=stream, stderr=stream)
-                mocks.enter_context(patch.object(self.api.subprocess, "Popen", return_value=proc))
+                mocks.enter_context(patch.object(self.api, "_launch_native", return_value=proc))
                 mocks.enter_context(patch.object(self.api.os, "pidfd_open",
                                                 side_effect=lambda child: os.open(os.devnull, os.O_RDONLY)))
                 mocks.enter_context(patch.object(self.api.signal, "pidfd_send_signal"))
@@ -4515,7 +4551,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         stream = SimpleNamespace(fileno=fileno, close=lambda: None)
         proc = SimpleNamespace(pid=pid, stdout=stream, stderr=stream)
         with ExitStack() as mocks:
-            mocks.enter_context(patch.object(self.api.subprocess, "Popen", return_value=proc))
+            mocks.enter_context(patch.object(self.api, "_launch_native", return_value=proc))
             selector = mocks.enter_context(patch.object(self.api.selectors, "DefaultSelector"))
             selector.return_value.__enter__.return_value.select.side_effect = lambda timeout: advance(timeout) or []
             selector.return_value.__enter__.return_value.get_map.return_value = {}
@@ -4581,7 +4617,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                     scans.append(now)
                     self.assertNotIn(leader, waits, "Numeric census after leader consumption")
                     return 0, 0, [leader] if waits else [leader, adopted]
-                with patch.object(self.api.subprocess, 'Popen', return_value=proc), \
+                with patch.object(self.api, '_launch_native', return_value=proc), \
                      patch.object(self.api, '_signal_group'), patch.object(self.api, '_group_usage', side_effect=members), \
                      patch.object(self.api.os, 'wait4', side_effect=wait), \
                      patch.object(os, 'waitid', side_effect=lambda k,p,f: SimpleNamespace(si_pid=p)), \
@@ -4639,7 +4675,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                         mocks.enter_context(patch.object(self.api, '_RuntimeTrace', return_value=trace))
                         mocks.enter_context(patch.object(self.api.fcntl, 'fcntl', return_value=255))
                     terminal = SimpleNamespace(si_pid=child.pid, si_code=os.CLD_KILLED, si_status=signal.SIGKILL)
-                    with patch.object(self.api.subprocess, "Popen", return_value=child), \
+                    with patch.object(self.api, "_launch_native", return_value=child), \
                          patch.object(self.api.time, 'monotonic', return_value=100), \
                          patch.object(self.api, "_signal_group", side_effect=[signal_error, None]) as group_signal, \
                          patch.object(self.api.os, 'waitid', return_value=terminal) as peek, \
@@ -4704,7 +4740,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 stack.enter_context(patch.object(self.api.selectors, "DefaultSelector",
                                                  return_value=recording("selector", selector)))
                 stack.enter_context(patch.object(Path, "open", new=open_output))
-                stack.enter_context(patch.object(self.api.subprocess, "Popen", return_value=proc,
+                stack.enter_context(patch.object(self.api, "_launch_native", return_value=proc,
                                                  side_effect=body))
                 stack.enter_context(patch.object(os, "pidfd_open", side_effect=ProcessLookupError))
                 stack.enter_context(patch.object(os, "set_blocking"))
@@ -4739,7 +4775,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 raise cancellation
             stream = SimpleNamespace(fileno=fail_setup, close=lambda: None)
             child = SimpleNamespace(pid=42001, stdout=stream, stderr=stream)
-            with patch.object(self.api.subprocess, 'Popen', return_value=child), \
+            with patch.object(self.api, '_launch_native', return_value=child), \
                  patch.object(self.api.time, 'monotonic', side_effect=lambda: clock[0]), \
                  patch.object(self.api, '_signal_group', side_effect=interrupted_signal) as group_signal, \
                  patch.object(self.api.os, 'waitid', return_value=None) as peek, \
@@ -4784,7 +4820,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                      patch.object(self.api,'_RuntimeTrace',return_value=trace), \
                      patch.object(self.api.fcntl,'fcntl',return_value=255), \
                      patch.object(self.api.os,'set_blocking'), \
-                     patch.object(self.api.subprocess,'Popen',return_value=child), \
+                     patch.object(self.api,'_launch_native',return_value=child), \
                      patch.object(self.api.selectors,'DefaultSelector',return_value=Selector()), \
                      patch.object(self.api,'_group_usage',return_value=(0,0,[])):
                     with self.assertRaises(type(cancellation)) as caught:
@@ -5675,6 +5711,23 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
             result.artifacts[0].content = b"changed"
 
     def test_t05b_constructed_positions_two_seven_and_contig_end(self):
+        # Exact record keys must preserve compact JSON, including escaping and
+        # the optional SAM float projection, under the record-hashing budget.
+        cigar = ((1, "M"),) + ((23, "P"),) * 32
+        escaped = 'quoted" and backslash\\' * 16
+        f = struct.pack("<f", 1.2345678)
+        r = self.api._Record(b"unit", 65, 0, 0, 60, cigar, 0, 1, 0, b"A", b"!",
+                             (("Za", "Z", escaped), ("Zb", "f", f)))
+        for readback in (None, time.monotonic() + 30):
+            encoded_float = f if readback is None else struct.pack("<f", float(format(struct.unpack("<f", f)[0], ".6g")))
+            payload = ["unit", 65, 0, 0, 60, cigar, 0, 1, 0, "A", "!",
+                       [("Za", "Z", escaped), ("Zb", "f", encoded_float.hex())]]
+            self.assertEqual(self.api._record_hash(r, readback_deadline=readback),
+                             hashlib.sha256(canonical(payload)).digest())
+        with patch.object(self.api, "_rss", return_value=self.api.MAX_PARENT_RSS - 32):
+            self.failure("resource_limit_exceeded", lambda: self.api._record_hash(r))
+        self.failure("deadline_exceeded", lambda: self.api._record_hash(r, readback_deadline=time.monotonic()-1))
+
         # Physical-coordinate vectors, not a substitute for a native human oracle.
         starts = [1, 6, CONTIGS[0][1] - 400]
         r1, r2 = make_pair_at(starts)
@@ -6099,7 +6152,7 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
                 stack.enter_context(patch.object(self.api, "_sealed_copy", side_effect=sealed))
                 stack.enter_context(patch.object(self.api, "_run_native", side_effect=observe_command))
                 stack.enter_context(patch.object(self.api, "_limits", side_effect=lambda *a, **kw: self.small_limits()))
-                stack.enter_context(patch.object(self.api.subprocess, "Popen", side_effect=popen))
+                stack.enter_context(patch.object(self.api, "_launch_native", side_effect=popen))
                 stack.enter_context(patch.object(self.api.os, "waitid", side_effect=peek))
                 stack.enter_context(patch.object(self.api.os, "wait4", side_effect=wait4))
                 stack.enter_context(patch.object(self.api.os, "close", side_effect=observed_close))
@@ -6377,7 +6430,7 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
         # An unavailable tracing primitive after a real exec cannot turn into
         # an unverified success, and the stopped child must be reaped.
         original_ptrace = self.api._RuntimeTrace._ptrace
-        original_popen = self.api.subprocess.Popen
+        original_popen = self.api._launch_native
         child_pids = []
 
         def deny_syscall_info(trace, request, tid, addr=0, data=0):
@@ -6391,7 +6444,7 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
             return proc
 
         with patch.object(self.api._RuntimeTrace, "_ptrace", deny_syscall_info), \
-                patch.object(self.api.subprocess, "Popen", side_effect=capture_child):
+                patch.object(self.api, "_launch_native", side_effect=capture_child):
             self.failure("executor_unavailable",
                          lambda: self.run_runtime_fixture(guard, label="trace-unavailable"))
         self.assertEqual(len(child_pids), 1)
@@ -6447,7 +6500,7 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
                 with patch.object(self.api._RuntimeTrace, "finish", new=finish_then_advance), \
                         patch.object(self.api.time, "monotonic", side_effect=controlled_monotonic), \
                         patch.object(self.api, "_rss", side_effect=rss_then_advance), \
-                        patch.object(self.api.subprocess, "Popen", side_effect=capture_child):
+                        patch.object(self.api, "_launch_native", side_effect=capture_child):
                     def run_verified():
                         return self.api._run_native(
                             [f"/proc/self/fd/{guard.executable_fd}"], cwd=work,
@@ -6481,7 +6534,7 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
 
         sleep_guard = self.pinned_runtime_fixture(wanted, "sleep")
         child_pids.clear()
-        with patch.object(self.api.subprocess, "Popen", side_effect=capture_child):
+        with patch.object(self.api, "_launch_native", side_effect=capture_child):
             self.failure("deadline_exceeded",
                          lambda: self.run_runtime_fixture(sleep_guard, label="traced-deadline",
                                                           wall=1, arguments=("30",)))
@@ -7239,6 +7292,30 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
 
 
     def test_t14a_owned_child_memory_exhaustion_refuses(self):
+        # Unmapped reads have no CIGAR allocation that could mask a tag-field refusal.
+        prefix = b"unit\t69\t*\t0\t0\t*\t*\t0\t0\tA\t!"
+        optional = b"Za:Z:" + b"x" * 2048
+        line = prefix + b"\t" + optional + b"\tZb:i:-2"
+        class ObservedLine(bytes):
+            def split(self, sep=None, maxsplit=-1):
+                if sep == b"\t" and maxsplit < 0:
+                    raise AssertionError("SAM parser split all optional fields at once")
+                return super().split(sep, maxsplit)
+
+        with self.subTest(sam_field_budget="bounded_split"):
+            value = self.api._parse_sam_record(ObservedLine(line), (), {})
+            self.assertEqual(value.tags, (("Za", "Z", "x" * 2048), ("Zb", "i", -2)))
+        with self.subTest(sam_field_budget="before_value_copy"), \
+                patch.object(self.api, "_rss", return_value=self.api.MAX_PARENT_RSS - 1536):
+            self.failure("resource_limit_exceeded", lambda: self.api._parse_sam_record(line, (), {}))
+        tags = [f"A{letter}:i:2".encode("ascii") for letter in "abcdefghijklmnop"]
+        tagged = prefix + b"\t" + b"\t".join(reversed(tags))
+        self.assertEqual(len(self.api._parse_sam_record(tagged, (), {}).tags), len(tags))
+        with patch.object(self.api, "_rss", return_value=self.api.MAX_PARENT_RSS - 2048):
+            self.failure("resource_limit_exceeded", lambda: self.api._parse_sam_record(tagged, (), {}))
+        for suffix in (b"\t", b"\tZb:i:1\tZb:i:2"):
+            self.failure("malformed_output", lambda: self.api._parse_sam_record(prefix + suffix, (), {}))
+
         # The declared record fits. The decoded auxiliary payload exceeds the
         # remaining adapter RSS allowance by one byte in either input format.
         for subtype, fmt, items in (("i", "i", [2, -1, 2]), ("f", "f", [0.25, -0.0, 0.25])):
@@ -7456,7 +7533,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 with patch.object(self.api, "time", SimpleNamespace(
                         monotonic=lambda: admission_clock[0], sleep=time.sleep)), \
                         patch.object(Path, "open", new=expire_output_setup), \
-                        patch.object(self.api.subprocess, "Popen",
+                        patch.object(self.api, "_launch_native",
                                      side_effect=AssertionError("Expired admission must not launch")) as launch:
                     self.failure("deadline_exceeded", lambda: self.api._run_native(
                         [sys.executable, "-I", "-B", "-c", "pass"], cwd=admission_work,
@@ -7511,7 +7588,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     self.counter += 1
                     work = self.work / ("failed-receipt-" + str(self.counter))
                     work.mkdir()
-                    with patch.object(self.api.subprocess, "Popen", side_effect=error), \
+                    with patch.object(self.api, "_launch_native", side_effect=error), \
                             patch.object(self.api, "_private_json", side_effect=fail_receipt):
                         with self.assertRaises(type(error)) as caught:
                             self.api._run_native(
@@ -7559,7 +7636,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
 
             with self.subTest(public_receipt_failure=type(receipt_error).__name__), \
                     patch.object(self.api, "_observe_resources", side_effect=fail_observation), \
-                    patch.object(self.api.subprocess, "Popen",
+                    patch.object(self.api, "_launch_native",
                                  side_effect=self.api._Failure("deadline_exceeded")), \
                     patch.object(self.api, "_private_json", side_effect=fail_receipt), \
                     patch.object(self.api, "_promote",
@@ -7775,7 +7852,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                         CheckedReader(stream, label) for stream, label in zip(streams, ("stdout", "stderr"))]
                     proc = SimpleNamespace(pid=pid, stdout=readers[0], stderr=readers[1], returncode=None)
                     with ExitStack() as stack:
-                        launch = stack.enter_context(patch.object(self.api.subprocess, "Popen", return_value=proc))
+                        launch = stack.enter_context(patch.object(self.api, "_launch_native", return_value=proc))
                         stack.enter_context(patch.object(self.api, "_RuntimeTrace", return_value=trace))
                         stack.enter_context(patch.object(self.api, "_signal_group", side_effect=signal_group))
                         stack.enter_context(patch.object(self.api.os, "wait4", side_effect=wait))
@@ -7965,7 +8042,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     expected = (prior_failure if isinstance(prior_failure, (KeyboardInterrupt, SystemExit))
                                 else new_cancellation)
                     receipt_fault[0] = new_cancellation
-                    with patch.object(self.api.subprocess, "Popen", side_effect=prior_failure), \
+                    with patch.object(self.api, "_launch_native", side_effect=prior_failure), \
                             patch.object(self.api, "_private_json", side_effect=fail_receipt) as store:
                         with self.assertRaises(type(expected)) as caught:
                             self.api._run_native(
@@ -8455,7 +8532,112 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
             require_observed_sample_cadence(
                 [100.0, 100.01], [101.0], ["periodic", "periodic", "held_terminal"], 3, "held_terminal")
 
-        original_launch = self.api.subprocess.Popen
+        # Hold the real exec-status pipe open at the fork boundary. The modeled
+        # child is stopped before setsid; it must never receive a group signal.
+        for has_pidfd in (True, False):
+            with self.subTest(pre_session_timeout=True, has_pidfd=has_pidfd), ExitStack() as stack:
+                work = self.work / ("pre-session-" + str(has_pidfd))
+                work.mkdir()
+                leader = 42001
+                direct_signals, collected, status_fds, launch_pins, vfork = [], [], [], [], []
+                clock = [100.0]
+                usage = SimpleNamespace(ru_maxrss=7, ru_utime=0, ru_stime=0)
+                real_read, real_open = os.read, os.open
+                real_select = self.api.selectors.DefaultSelector.select
+
+                def fork_with_pending_exec(*arguments):
+                    vfork.append(arguments[-1])
+                    self.assertEqual(arguments[4], work)
+                    reader, writer = arguments[12:14]
+                    status_fds.append(reader)
+                    extra = os.dup(writer)
+                    stack.callback(os.close, extra)
+                    return leader
+
+                def guarded_read(fd, count):
+                    self.assertNotIn(fd, status_fds, "Blocking exec-status read before readiness")
+                    return real_read(fd, count)
+
+                def stalled_readiness(selector, timeout=None):
+                    if selector.get_map() and status_fds[0] in selector.get_map():
+                        self.assertEqual(timeout, 1)
+                        clock[0] += timeout
+                        return []
+                    return real_select(selector, timeout)
+
+                def proc_open(path, *args, **kwargs):
+                    if path == f"/proc/{leader}":
+                        fd = real_open("/proc/self", os.O_RDONLY | os.O_DIRECTORY)
+                        launch_pins.append(fd)
+                        return fd
+                    return real_open(path, *args, **kwargs)
+
+                def open_pidfd(pid):
+                    self.assertEqual(pid, leader)
+                    if not has_pidfd:
+                        raise OSError(errno.EMFILE, "Constructed missing pidfd")
+                    launch_pins.append(real_open(os.devnull, os.O_RDONLY))
+                    return launch_pins[-1]
+
+                def signal_pin(pin, sig, info=None, flags=0):
+                    if sig == 0:
+                        if flags:
+                            raise OSError(errno.EINVAL, "Linux 6.8 leader-only pin")
+                        return
+                    self.assertEqual((pin, sig, flags), (launch_pins[-1], signal.SIGKILL, 0))
+                    direct_signals.append(sig)
+
+                def peek(kind, pid, flags):
+                    self.assertEqual((kind, pid), (os.P_PID, leader))
+                    self.assertEqual(direct_signals, [signal.SIGKILL])
+                    return SimpleNamespace(si_pid=leader, si_code=os.CLD_KILLED)
+
+                def consume(pid, flags):
+                    self.assertEqual((pid, flags), (leader, os.WNOHANG))
+                    collected.append(pid)
+                    return pid, signal.SIGKILL, usage
+
+                stack.enter_context(patch.object(self.api.time, "monotonic", side_effect=lambda: clock[0]))
+                stack.enter_context(patch.object(self.api.subprocess, "_fork_exec", new=fork_with_pending_exec))
+                stack.enter_context(patch.object(os, "open", new=proc_open))
+                stack.enter_context(patch.object(os, "pidfd_open", new=open_pidfd))
+                stack.enter_context(patch.object(os, "read", new=guarded_read))
+                stack.enter_context(patch.object(os, "getpgid", side_effect=lambda pid: os.getpgrp()))
+                stack.enter_context(patch.object(os, "waitid", new=peek))
+                stack.enter_context(patch.object(os, "wait4", new=consume))
+                stack.enter_context(patch.object(signal, "pidfd_send_signal", new=signal_pin))
+                stack.enter_context(patch.object(self.api, "_signal_group", side_effect=AssertionError("Inherited group")))
+                stack.enter_context(patch.object(self.api, "_group_usage", side_effect=AssertionError("Inherited group scan")))
+                stack.enter_context(patch.object(self.api.selectors.DefaultSelector, "select", new=stalled_readiness))
+                self.failure("deadline_exceeded", lambda: self.api._run_native(
+                    [sys.executable, "-I", "-c", "pass"], cwd=work, deadline=101,
+                    limits=self.small_limits(wall=1), stdout_path=work/"out", stderr_path=work/"err"))
+                self.assertEqual(vfork, [False], "vfork waits for child setup before yielding the PID")
+                self.assertEqual(collected, [leader])
+                saved = json.loads((work/"out.receipt.json").read_bytes())
+                self.assertEqual((saved["diagnostic"], saved["exit_code"], saved["final_maxrss_bytes"]),
+                                 ("deadline_exceeded", -signal.SIGKILL, 7168))
+                for fd in {*launch_pins, *status_fds}:
+                    with self.assertRaises(OSError):
+                        os.fstat(fd)
+
+        # If neither Linux interface can pin a direct child for signaling,
+        # refuse while there is still no child to retire.
+        original_open = os.open
+
+        def no_proc_pin(path, *args, **kwargs):
+            if path == "/proc/self":
+                raise PermissionError("Constructed procfs signal pin unavailable")
+            return original_open(path, *args, **kwargs)
+
+        with patch.object(os, "open", new=no_proc_pin), \
+                patch.object(os, "pidfd_open", side_effect=PermissionError), \
+                patch.object(self.api.subprocess, "_fork_exec") as fork:
+            self.failure("executor_unavailable", lambda: self.api._launch_native(
+                [sys.executable, "-I", "-c", "pass"], cwd=self.work, env={}, pass_fds=()))
+            fork.assert_not_called()
+
+        original_launch = self.api._launch_native
         original_wait4 = self.api.os.wait4
         runner_pid = os.getpid()
 
@@ -8538,7 +8720,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     patches.enter_context(patch.object(self.api.time, "monotonic", side_effect=observe_clock))
                     patches.enter_context(patch.object(os, "waitid", side_effect=observe_waitid))
                     usage_calls = patches.enter_context(patch.object(self.api, "_group_usage", side_effect=observe_usage))
-                launches = patches.enter_context(patch.object(self.api.subprocess, "Popen", side_effect=capture_launch))
+                launches = patches.enter_context(patch.object(self.api, "_launch_native", side_effect=capture_launch))
                 patches.enter_context(patch.object(self.api.os, "wait4", side_effect=capture_wait4))
                 started = real_clock()
                 caller = threading.Thread(target=run_command, daemon=True)
@@ -9059,6 +9241,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                         late_retirements.append((proc.pid, retired))
                         registration_done.set()
                         self.assertTrue(retired, "Late launch retirement did not complete")
+                        proc.parent_ends.close()
                         raise retired_launch
                     registration_done.set()
                     return proc
@@ -9119,7 +9302,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                         # unarmed one-second clock without weakening that clock.
                         fixture_bootstrap = "import time\ntime.sleep(1.2)\n" + fixture_bootstrap
                     descendant_caller = threading.Thread(target=run_descendant_group, daemon=True)
-                    with patch.object(self.api.subprocess, "Popen", side_effect=capture_group_launch), \
+                    with patch.object(self.api, "_launch_native", side_effect=capture_group_launch), \
                             patch.object(self.api, "_NATIVE_BOOTSTRAP", fixture_bootstrap), \
                             patch.object(self.api.os, "wait4", side_effect=observe_owned_wait4), \
                             patch.object(signal, "pidfd_send_signal", side_effect=observe_signal), \
@@ -9258,7 +9441,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
         # Constructor failure is a required-binding refusal before child creation.
         with patch.object(self.api, "_RuntimeTrace",
                           side_effect=self.api._Failure("executor_unavailable")), \
-                patch.object(self.api.subprocess, "Popen") as launch:
+                patch.object(self.api, "_launch_native") as launch:
             self.failure("executor_unavailable",
                          lambda: self.run_runtime_fixture(failure_guard, label="trace-constructor"))
         launch.assert_not_called()
