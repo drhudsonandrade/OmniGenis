@@ -187,6 +187,7 @@
                       "type": "string"
                     },
                     {
+                      "const": "reference-binding:sha256:f4172eee11b11b628094cc77789ce5985c44533798ab7d87901ee64fc6931782",
                       "maxLength": 89,
                       "minLength": 89,
                       "pattern": "^reference-binding:sha256:[0-9a-f]{64}$",
@@ -231,13 +232,13 @@
             "zlib_compile_version": {
               "maxLength": 64,
               "minLength": 1,
-              "pattern": "^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}(?![\\s\\S])",
               "type": "string"
             },
             "zlib_runtime_version": {
               "maxLength": 64,
               "minLength": 1,
-              "pattern": "^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}(?![\\s\\S])",
               "type": "string"
             }
           },

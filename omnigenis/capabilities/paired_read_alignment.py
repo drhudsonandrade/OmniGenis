@@ -77,7 +77,7 @@ PROFILE_FILES = {
             "96dfd057e19dbeb4480b705667ee047cd6cfe7b1b349159d67929c46c25d9d0e"),
 }
 SCHEMA_PATH = "schemas/paired-read-alignment-result.v1.schema.json"
-SCHEMA_SHA256 = "e9cfd75176cb6edde6e7c348e2118a89d8ce3f55e0258eb9c79af960b237a140"
+SCHEMA_SHA256 = "2d47d92a0687688a68fd90db47a45a644fc43d9c78616c56c72438445a88f723"
 ARTIFACT_SCHEMA_SHA256 = "cbb32abed32b25392cc349f72cc9983d1e240b855c134c7f0dbaf3597db39d6a"
 _EXECUTION = {"schema_version": "1.0.0", "execution_profile_id": EXECUTION_PROFILE_ID,
               "executor_id": "omnigenis.local-paired-alignment", "executor_version": "1.0.0",
@@ -816,11 +816,42 @@ class _RuntimeGuard:
     profile_digest: str
 
 
+def _wait_terminal_pidfd(pidfd, expected_pid, flags):
+    """Consume this Linux x86-64 child's terminal status and kernel rusage."""
+    import ctypes
+    import resource
+    _require(pidfd is not None and sys.platform == "linux" and platform.machine() == "x86_64"
+             and ctypes.sizeof(ctypes.c_long) == 8, "native_execution_failed")
+    # On this ABI siginfo_t is 128 bytes with its SIGCHLD payload at offset 16.
+    # struct rusage contains two (seconds, microseconds) pairs and 14 longs.
+    siginfo = (ctypes.c_long * 16)()
+    rusage = (ctypes.c_long * 18)()
+    syscall = ctypes.CDLL(None, use_errno=True).syscall
+    syscall.restype = ctypes.c_long
+    # __NR_waitid on x86-64. Python's os.waitid omits the fifth argument.
+    result = syscall(247, os.P_PIDFD, pidfd, ctypes.byref(siginfo), flags | os.WEXITED, ctypes.byref(rusage))
+    if result == -1:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+    signo, _, code, pid, _, value = struct.unpack_from("=iii4xiii", siginfo)
+    _require(result == 0, "native_execution_failed")
+    if pid == 0 and flags & os.WNOHANG and signo == 0:
+        return 0, 0, None
+    _require(signo == signal.SIGCHLD and pid == expected_pid and
+             code in (os.CLD_EXITED, os.CLD_KILLED, os.CLD_DUMPED), "native_execution_failed")
+    status = value << 8 if code == os.CLD_EXITED else value | (0x80 if code == os.CLD_DUMPED else 0)
+    usage = resource.struct_rusage((rusage[0] + rusage[1] / 1e6, rusage[2] + rusage[3] / 1e6,
+                                    *rusage[4:]))
+    return pid, status, usage
+
+
 class _RuntimeTrace:
     """Collect image identities at kernel stops, including brief commands."""
     _WALL = 0x40000000
     _WNOTHREAD = 0x20000000
     leader_wait_started = False
+    leader_wait_result = None
+    leader_pin = None  # Borrowed from the command supervisor through retirement.
     _OPTIONS = 1 | 2 | 4 | 8 | 16 | 0x100000
     _ARCH = 0xC000003E
 
@@ -1132,6 +1163,41 @@ class _RuntimeTrace:
             status = result.si_status | (0x80 if result.si_code == os.CLD_DUMPED else 0)
         return tid, status, None
 
+    def _collect_leader(self, flags):
+        # Keep the result, including usage, before an ordinary terminal Ctrl-C
+        # can unwind the caller. A direct exception from the wait leaves the
+        # outcome ambiguous; only the launch-time pidfd may subsequently wait.
+        previous = signal.getsignal(signal.SIGINT)
+        defer = threading.current_thread() is threading.main_thread() and callable(previous)
+        pending = None
+
+        def defer_interrupt(signum, frame):
+            nonlocal pending
+            try:
+                previous(signum, frame)
+            except BaseException as error:
+                if pending is None:
+                    pending = error
+
+        try:
+            if defer:
+                signal.signal(signal.SIGINT, defer_interrupt)
+            if self.leader_wait_started:
+                result = _wait_terminal_pidfd(self.leader_pin, self.leader, flags)
+            else:
+                self.leader_wait_started = True
+                result = os.wait4(self.leader, flags)
+            _require(result[0] == self.leader, "native_execution_failed")
+            self.leader_wait_result = result
+        finally:
+            try:
+                if defer:
+                    signal.signal(signal.SIGINT, previous)
+            finally:
+                if pending is not None:
+                    raise pending
+        return result
+
     def _wait_owned(self, target, flags, *, retiring=False, time_left=None):
         """Keep the leader waitable until its private group has been retired."""
         if self.leader_wait_started or self.leader_exit is not None:
@@ -1216,8 +1282,7 @@ class _RuntimeTrace:
             _require(time_left(), "native_execution_failed")
         # A cancellation can land after the kernel consumed the status.
         # From this point no numeric operation may retry against this leader.
-        self.leader_wait_started = True
-        return os.wait4(target, flags)
+        return self._collect_leader(flags)
 
     def drain(self):
         events = 0
@@ -1336,7 +1401,6 @@ class _RuntimeTrace:
         self.retirement_verified = False
         if self.leader is None:
             return
-        _require(not self.leader_wait_started or self.leader_exit is not None, "native_execution_failed")
         cancellation = None
 
         def remember(error):
@@ -1358,6 +1422,22 @@ class _RuntimeTrace:
             observed = read_clock()
             return observed is not None and observed < end
 
+        def recover_leader():
+            if not self.leader_wait_started:
+                return
+            outstanding = self.leader_wait_result is None
+            if outstanding:
+                _require(time_left(), "native_execution_failed")
+                try:
+                    self._collect_leader(os.WNOHANG | self._WALL)
+                except (KeyboardInterrupt, SystemExit) as error:
+                    remember(error)
+            _require(self.leader_wait_result is not None, "native_execution_failed")
+            self._cleanup_status(*self.leader_wait_result, time_left, remember)
+            if outstanding:
+                observed = read_clock()
+                _require(observed is not None and observed <= end, "native_execution_failed")
+
         try:
             end = cleanup_deadline
             if end is None:
@@ -1365,6 +1445,7 @@ class _RuntimeTrace:
                 _require(start is not None, "native_execution_failed")
                 end = start + 5
             _require(type(end) in (int, float) and math.isfinite(end), "native_execution_failed")
+            recover_leader()
             allow_expired_wait = False
             if not require_time_on_entry and not self.tids and self.leader_exit is not None:
                 # A known expired entry still admits one nonblocking group wait.
@@ -1375,6 +1456,7 @@ class _RuntimeTrace:
                 self._stop_tracee(tid, time_left, remember)
             while allow_expired_wait or time_left():
                 try:
+                    recover_leader()
                     empty, progress = self._reap_ready(end, time_left=time_left, on_cancel=remember)
                     if empty and allow_expired_wait:
                         # The recorded leader exit and this ECHILD complete the proof.
@@ -1562,6 +1644,8 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
     retained_terminal = False
     retained_group_killed = False
     retained_sample = None
+    final_group_sample = None
+    original_leader_gone = False
     last_usage, members = started - 0.025, []
     cleanup_errors, trace_reaping_verified = [], False
     omitted_errors = 0
@@ -1576,15 +1660,8 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                                        getattr(trace, "leader_wait_started", False) is not True))):
             # The unconsumed session leader still reserves this numeric group ID.
             _signal_group(proc.pid, signum)
-            if signum == signal.SIGKILL and trace is None and not group_pin:
+            if signum == signal.SIGKILL and trace is None:
                 retained_group_killed = True
-        elif reaped and group_pin and members != []:
-            # Once wait4 consumed the leader, only the original kernel handle
-            # can address its surviving group, even if the number is reused.
-            try:
-                signal.pidfd_send_signal(leader_pin, signum, None, _PIDFD_SIGNAL_PROCESS_GROUP)
-            except ProcessLookupError:
-                pass
 
     def note_cleanup_failure(stage, error):
         nonlocal retirement_cancellation, omitted_errors
@@ -1618,34 +1695,24 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
         if trace is not None and getattr(trace, "leader_wait_started", False) is True:
             _require(trace.leader_exit is not None, "native_execution_failed")
             return 0, 0.0, []
-        if trace is None and not group_pin and reaped:
-            # Keep the last measured group sample, taken after the owned group
-            # received SIGKILL. A numeric lookup now could see a new group.
-            _require(retained_sample is not None, "native_execution_failed")
-            return retained_sample
+        if trace is None and final_group_sample is not None:
+            # Only the terminal leader remained at the final consuming wait.
+            # The group number may already have been released.
+            if reaped or original_leader_gone:
+                return final_group_sample
+            return final_group_sample[0], final_group_sample[1], None
         if retained_sample is not None:
             sample, retained_sample = retained_sample, None
             return sample
-        if trace is None and not group_pin:
+        if trace is None:
             _require(not leader_may_be_reaped, "native_execution_failed")
         return _group_usage(proc.pid)
 
-    def wait_untraced(target):
-        nonlocal leader_may_be_reaped, retained_terminal, retained_sample
-        if group_pin:
-            if target > 0:
-                leader_may_be_reaped = True
-            result = os.wait4(target, os.WNOHANG)
-            if target > 0:
-                leader_may_be_reaped = bool(result[0])
-            return result
-
+    def wait_untraced(*, cleanup=False):
+        nonlocal leader_may_be_reaped, retained_terminal, retained_sample, final_group_sample, original_leader_gone
         pending_wait = (0, 0, None)
         if reaped:
             return pending_wait
-        # Losing the leader or interrupting its consuming wait leaves no
-        # numeric identity for a retry. Preserve the unknown outcome.
-        _require(not leader_may_be_reaped, "native_execution_failed")
 
         def within_cutoff():
             if cleanup_deadline is None:
@@ -1654,6 +1721,19 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
             return now is not None and now <= cleanup_deadline
 
         options = os.WEXITED | os.WNOHANG | os.WNOWAIT
+        if leader_may_be_reaped:
+            # A signal may have interrupted the final wait before or after it
+            # consumed the status. Wait on the original descriptor so another
+            # reaper cannot replace the child between proof and consumption.
+            _require(final_group_sample is not None and leader_pin is not None, "native_execution_failed")
+            if not within_cutoff():
+                return pending_wait
+            try:
+                return _wait_terminal_pidfd(leader_pin, proc.pid, os.WNOHANG)
+            except ChildProcessError:
+                original_leader_gone = True
+                raise
+
         retained_sample = None
         if not retained_terminal:
             try:
@@ -1667,8 +1747,18 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
 
         # The terminal, unconsumed leader reserves its group's numeric ID on
         # kernels both with and without group-scoped pidfds.
-        retained_sample = _group_usage(proc.pid)
-        if not retained_group_killed and all(pid == proc.pid for pid in retained_sample[2]):
+        def retained_census():
+            nonlocal leader_may_be_reaped
+            sample = _group_usage(proc.pid)
+            if proc.pid not in sample[2]:
+                # A terminal waitable leader remains visible even as its peers
+                # exit. Losing that witness invalidates every numeric operation.
+                leader_may_be_reaped = True
+                raise _Failure("native_execution_failed")
+            return sample
+
+        retained_sample = retained_census()
+        if not retained_group_killed and retained_sample[2] == [proc.pid]:
             # A fork can change the group during /proc enumeration. SIGKILL to
             # the reserved group also covers concurrent forks on Linux. The
             # terminal leader's status is fixed; only the subsequent census
@@ -1679,11 +1769,11 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
             signal_owned_group(signal.SIGKILL)
             if not within_cutoff():
                 return pending_wait
-            retained_sample = _group_usage(proc.pid)
+            retained_sample = retained_census()
         rss, cpu_used, observed = retained_sample
         siblings = [pid for pid in observed if pid != proc.pid]
         if siblings:
-            if killed_at is not None or target < 0:
+            if killed_at is not None or cleanup:
                 for sibling in siblings:
                     if not within_cutoff():
                         break
@@ -1700,16 +1790,17 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                         result = os.wait4(sibling, os.WNOHANG)
                     except (ChildProcessError, ProcessLookupError):
                         continue
-                    return result if target < 0 else pending_wait
+                    return result if cleanup else pending_wait
             return pending_wait
         if not within_cutoff():
             return pending_wait
         retained_sample = None
+        final_group_sample = (rss, cpu_used, [])
         leader_may_be_reaped = True
         result = os.wait4(proc.pid, os.WNOHANG)
         leader_may_be_reaped = bool(result[0])
-        if result[0]:
-            retained_sample = (rss, cpu_used, [])
+        if not result[0]:
+            final_group_sample = None
         return result
 
     bootstrap_argv = [sys.executable, "-I", "-S", "-B", "-c", _NATIVE_BOOTSTRAP,
@@ -1757,6 +1848,11 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     handoff = "trace_registration"
                     trace.start(proc.pid)
                     trace_registered = True
+                    try:
+                        leader_pin = os.pidfd_open(proc.pid)
+                        trace.leader_pin = leader_pin
+                    except OSError:
+                        pass  # An ambiguous wait must then fail closed.
                 else:
                     handoff = "leader_pidfd"
                     try:
@@ -1810,7 +1906,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                             proc.returncode = trace.leader_exit
                             receipt["exit_code"] = proc.returncode
                     else:
-                        pid, wait_status, child_usage = wait_untraced(proc.pid)
+                        pid, wait_status, child_usage = wait_untraced()
                         if pid:
                             members = None  # A pre-wait sample cannot establish that the group is empty now.
                             reaped, just_reaped, usage = True, True, child_usage
@@ -1878,7 +1974,8 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     cleanup_deadline = start_cleanup + 5
             require_retirement_time = False
             allow_cutoff_wait = False
-            ambiguous_direct_wait = trace is None and group_pin and leader_may_be_reaped and not reaped
+            ambiguous_direct_wait = (trace is None and group_pin and leader_may_be_reaped
+                                     and final_group_sample is None and not reaped)
 
             for attempt in range(2):
                 if ambiguous_direct_wait:
@@ -1964,7 +2061,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     wait_interrupted = False
                     if wait_children:
                         try:
-                            waited, wait_status, child_usage = wait_untraced(-proc.pid)
+                            waited, wait_status, child_usage = wait_untraced(cleanup=True)
                         except ChildProcessError as cleanup_error:
                             if wait_leader:
                                 note_cleanup_failure("leader_wait", cleanup_error)
@@ -2004,7 +2101,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                             note_cleanup_failure("group_observation", cleanup_error)
                             observe_group = False
                         else:
-                            if not remaining_group_member_ids:
+                            if remaining_group_member_ids == []:
                                 if not confirm_initial_group:
                                     after_scan = cleanup_time(retry_before=cleanup_deadline)
                                     if after_scan is None or after_scan > cleanup_deadline:
@@ -3813,21 +3910,20 @@ def _validate_alignment_outputs(snapshot, *, contigs, read_group, sam_path: Path
         initiating_error = error
         raise
     finally:
-        active_error = initiating_error
         owned_readers = (("physical", physical), ("native", native),
                          ("indexed", indexed), ("source", source))
         physical = native = indexed = source = None
-        failure, notes = None, []
+        target, notes = initiating_error, []
         for name, reader in owned_readers:
             if reader is not None:
                 try:
                     reader.close()
                 except BaseException as error:
-                    if failure is None:
-                        failure = error
+                    if target is None or (isinstance(error, (KeyboardInterrupt, SystemExit))
+                                          and not isinstance(target, (KeyboardInterrupt, SystemExit))):
+                        target = error
                     notes.append("_validate_alignment_outputs." + name + ": "
                                  + type(error).__name__[:64])
-        target = active_error if active_error is not None else failure
         if target is not None:
             try:
                 retained = getattr(target, "__notes__", [])
@@ -3836,8 +3932,10 @@ def _validate_alignment_outputs(snapshot, *, contigs, read_group, sam_path: Path
                         target.add_note(note)
             except BaseException:
                 pass
-        if active_error is None and failure is not None:
-            raise failure
+            if target is not initiating_error:
+                if initiating_error is not None:
+                    raise target from initiating_error
+                raise target
 
 
 def _bind_output(path, maximum, deadline):
