@@ -75,10 +75,10 @@ PROFILE_FILES = {
     "reference": ("resources/reference-profiles/grch38-p14-ncbi-refseq-full-alignment-v1.json",
                   "5f3a6f48f5645a9780d2ba3cfaa6a90c4b5f01d555b4a6b89a8567cbf143ba01"),
     "bom": ("resources/scientific-resource-bom/grch38-p14-ncbi-refseq-full-alignment-v1.json",
-            "96dfd057e19dbeb4480b705667ee047cd6cfe7b1b349159d67929c46c25d9d0e"),
+            "516f1243fce314660b981fb6542f3406304811d1ff57299014d8226d3fdb1f57"),
 }
 SCHEMA_PATH = "schemas/paired-read-alignment-result.v1.schema.json"
-SCHEMA_SHA256 = "2d47d92a0687688a68fd90db47a45a644fc43d9c78616c56c72438445a88f723"
+SCHEMA_SHA256 = "cba4113dc8d3b47281a0321bc03963733edf9ea759aa92d642e0f8e6faa04aad"
 ARTIFACT_SCHEMA_SHA256 = "cbb32abed32b25392cc349f72cc9983d1e240b855c134c7f0dbaf3597db39d6a"
 _EXECUTION = {"schema_version": "1.0.0", "execution_profile_id": EXECUTION_PROFILE_ID,
               "executor_id": "omnigenis.local-paired-alignment", "executor_version": "1.0.0",
@@ -411,15 +411,31 @@ class PairedReadAlignmentResult:
         _require(type(self._canonical_json) is bytes and len(self._canonical_json) <= MAX_RESULT_BYTES
                  and type(self.artifacts) is tuple, "promotion_failed")
         payload = json.loads(self._canonical_json)
-        valid = payload["canonical_status"] == "VALID"
+        _require(type(payload) is dict, "promotion_failed")
+        valid = payload.get("canonical_status") == "VALID"
         _require((valid and len(self.artifacts) == 2) or (not valid and not self.artifacts), "promotion_failed")
         if valid:
+            # Saved results enter through the same structural and arithmetic
+            # boundary as newly produced results. Refusals remain constructible
+            # when validation itself is unavailable.
+            _validate_export(payload)
             accepted = payload["canonical_payload"]["accepted_alignment"]
             for artifact, key in zip(self.artifacts, ("bam_artifact", "bai_artifact")):
                 _require(type(artifact) is PreparedAlignmentArtifact and type(artifact.content) is bytes
                          and artifact.to_manifest() == accepted[key]
                          and verify_artifact_bytes(artifact.to_manifest(), artifact.content).passed,
                          "promotion_failed")
+        else:
+            # The fixed refusal contract is checkable without disk access, even
+            # after an exhausted deadline or unavailable schema validator.
+            canonical_payload = payload.get("canonical_payload")
+            _require(type(canonical_payload) is dict, "promotion_failed")
+            diagnostics = canonical_payload.get("diagnostics")
+            _require(type(diagnostics) is list and len(diagnostics) == 1
+                     and type(diagnostics[0]) is dict, "promotion_failed")
+            code = diagnostics[0].get("code")
+            _require(type(code) is str and code in _CODES
+                     and payload == _payload(code=code), "promotion_failed")
 
     @property
     def is_valid(self):
@@ -476,6 +492,9 @@ def _validate_export(payload):
         artifact_schema = json.loads(artifact_raw)
         accepted = payload["canonical_payload"]["accepted_alignment"]
         if accepted is not None:
+            counts = accepted["accounting"]
+            _require(counts["no_coordinate"] <= counts["primary_unmapped"]
+                     + counts["nonprimary_union"], "output_schema_failed")
             for key in ("bam_artifact", "bai_artifact"):
                 artifact = accepted[key]
                 Draft202012Validator(artifact_schema).validate(artifact)
@@ -489,11 +508,12 @@ def _validate_export(payload):
         raise _Failure("output_schema_failed") from None
 
 
-def _refusal(code, *, initiating_error=None):
+def _refusal(code, *, initiating_error=None, validate_export=True):
     _require(code in _CODES, "malformed_output")
     payload = _payload(code=code)
     try:
-        _validate_export(payload)
+        if validate_export:
+            _validate_export(payload)
     except _Failure as validation_failure:
         if initiating_error is None:
             payload = _payload(code=validation_failure.code)
@@ -725,24 +745,50 @@ def _owned_size(root, *, index_view=None):
     return total
 
 
-def _private_json(path, value, *, replace=False):
+def _private_json(path, value, *, replace=False, deadline=None):
     raw = _canonical(value) + b"\n"
     _require(len(raw) <= _MAX_PRIVATE_JSON_BYTES, "resource_limit_exceeded")
     target = path.with_name(path.name + ".replacement") if replace else path
     def opener(name, flags):
         return os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
 
-    with open(target, "wb", opener=opener) as stream:
-        stream.write(raw)
+    if deadline is not None:
+        _remaining(deadline)
+    # An unbuffered close cannot flush pending diagnostic bytes after refusal
+    # admission has expired. Each storage operation is admitted separately.
+    with _owned_context(open(target, "wb", buffering=0, opener=opener), "private_json.close") as stream:
+        remaining = memoryview(raw)
+        while remaining:
+            if deadline is not None:
+                _remaining(deadline)
+            written = stream.write(remaining)
+            _require(type(written) is int and written > 0, "resource_unavailable")
+            remaining = remaining[written:]
+        if deadline is not None:
+            _remaining(deadline)
         stream.flush()
+        if deadline is not None:
+            _remaining(deadline)
         os.fsync(stream.fileno())
     if replace:
+        if deadline is not None:
+            _remaining(deadline)
         os.replace(target, path)
+
+
+def _refusal_budget_available(deadline):
+    if deadline is None:
+        return False
+    try:
+        return time.monotonic() < deadline
+    except Exception:
+        return False
 
 
 def _store_command_receipt(path, receipt, deadline):
     if receipt["status"] != "PASS":
-        _private_json(path, receipt)
+        if _refusal_budget_available(deadline):
+            _private_json(path, receipt, deadline=deadline)
         return
 
     failure = None
@@ -782,11 +828,12 @@ def _store_command_receipt(path, receipt, deadline):
     if failure is None:
         attempt(_remaining, deadline)
     if held is not None:
-        if failure is not None:
+        if failure is not None and _refusal_budget_available(deadline):
             attempt(held.truncate, 0)
         if not attempt(held.close) and not held.closed:
             # The stream still owns this descriptor after the interrupted close.
-            attempt(held.truncate, 0)
+            if _refusal_budget_available(deadline):
+                attempt(held.truncate, 0)
             attempt(held.close)
     if failure is None and attempt(_remaining, deadline):
         return
@@ -801,10 +848,14 @@ def _store_command_receipt(path, receipt, deadline):
             return False
 
     owned = published_inode()
-    if owned or isinstance(failure, _Failure):
-        receipt["status"] = "FAIL"
-        receipt["diagnostic"] = failure.code if isinstance(failure, _Failure) else "native_execution_failed"
-        if not attempt(_private_json, path, receipt, replace=owned) and published_inode():
+    # The caller always receives the failed outcome. A canonical diagnostic may
+    # remain stale if the deadline prevents rewriting it; it cannot qualify an
+    # alignment without a successful API result and matching terminal seal.
+    receipt["status"] = "FAIL"
+    receipt["diagnostic"] = failure.code if isinstance(failure, _Failure) else "native_execution_failed"
+    if (owned or isinstance(failure, _Failure)) and _refusal_budget_available(deadline):
+        if (not attempt(_private_json, path, receipt, replace=owned, deadline=deadline)
+                and _refusal_budget_available(deadline) and published_inode()):
             # Replacing, unlinking and truncating have independent failure modes.
             if not attempt(path.unlink) and published_inode():
                 try:
@@ -1702,8 +1753,10 @@ def _load_native_spawn(owned, deadline):
         raise _Failure("executor_unavailable") from error
 
 
-def _launch_native(argv, *, cwd, env, pass_fds):
+def _launch_native(argv, *, cwd, env, pass_fds, birth_owner):
     import ctypes
+    _require(type(birth_owner) is list and len(birth_owner) == 1
+             and birth_owner[0] is None, "native_execution_failed")
     _require(sys.implementation.name == "cpython" and (3, 11) <= sys.version_info[:2] <= (3, 13),
              "executor_unavailable")
     deadline = float(env.get("OMNIGENIS_NATIVE_DEADLINE", "inf"))
@@ -1752,21 +1805,24 @@ def _launch_native(argv, *, cwd, env, pass_fds):
 
         owned.callback(close_pidfd)
         _remaining(deadline)
-        try:
-            error = spawn(os.fsencode(cwd), c_argv, c_envp, stdin.fileno(), out_w, err_w,
-                          status_w, c_keep, len(keep), result)
-            if error:
-                raise _Failure("executor_unavailable") from OSError(error, os.strerror(error))
-        except BaseException as error:
-            if result[0] <= 0 or result[1] < 0:
-                raise
-            # A pending exception may surface as ctypes returns. Hand the
-            # already-created child to the supervisor before propagating it.
-            child.launch_error = error
+        # Publish the child and C result storage before birth. A Python signal
+        # handler can raise after spawn or between return and the caller's
+        # assignment; the supervisor already owns this retirement record.
+        birth_owner[0] = (child, result)
+        error = spawn(os.fsencode(cwd), c_argv, c_envp, stdin.fileno(), out_w, err_w,
+                      status_w, c_keep, len(keep), result)
+        if error:
+            raise _Failure("executor_unavailable") from OSError(error, os.strerror(error))
         _require(result[0] > 0 and result[1] >= 0, "executor_unavailable")
         child.pid, child.signal_pin = result
         return child
     except BaseException as error:
+        if birth_owner[0] is not None:
+            _, result = birth_owner[0]
+            if result[0] > 0 and result[1] >= 0:
+                # The supervisor must retire this exact child before releasing
+                # its launch resources. Preserve the initiating exception.
+                raise
         try:
             owned.close()
         except BaseException as cleanup_error:
@@ -1884,6 +1940,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
     effective_deadline = min(deadline, started + wall)
     environment["OMNIGENIS_NATIVE_DEADLINE"] = repr(effective_deadline)
     proc, usage, code, trace = None, None, None, None
+    birth_owner = [None]
     trace_registered = False
     initiating_error = None
     reaped, killed_at, last_disk = False, None, started
@@ -2155,7 +2212,8 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
             try:
                 if defer:
                     signal.signal(signal.SIGINT, defer_interrupt)
-                proc = _launch_native(bootstrap_argv, cwd=cwd, env=environment, pass_fds=pass_fds)
+                proc = _launch_native(bootstrap_argv, cwd=cwd, env=environment,
+                                      pass_fds=pass_fds, birth_owner=birth_owner)
                 if isinstance(proc, _NativeChild):
                     leader_pin = proc.signal_pin
                     proc.child_ends.close()
@@ -2299,6 +2357,17 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
         receipt["status"] = "PASS"
     except BaseException as error:
         initiating_error = error
+        if birth_owner[0] is not None:
+            birth_child, birth_result = birth_owner[0]
+            if (proc is None or proc is birth_child) and birth_result[0] > 0 and birth_result[1] >= 0:
+                # Recover ownership even if _launch_native never returned or
+                # cancellation interrupted the caller's assignment. The normal
+                # pre-ACK cleanup below uses this birth pidfd and its single
+                # existing five-second allowance; no target grant was issued.
+                proc = birth_child
+                proc.pid, proc.signal_pin = birth_result
+                if leader_pin is None:
+                    leader_pin = proc.signal_pin
         cause = output_body_failure if output_body_failure is not None else error
         diagnostic = code or (cause.code if isinstance(cause, _Failure) else "native_execution_failed")
         receipt["diagnostic"] = diagnostic
@@ -3721,6 +3790,9 @@ class _BgzfReader:
         _remaining(self.deadline)
         if self.eof:
             return False
+        # Compressed input, decoded output, inflater state and temporary copies
+        # can coexist with the previous block and accumulated record pieces.
+        _array_budget(4 * 65536, self.deadline)
         offset = self.compressed
         fixed = self.stream.read(12)
         _require(len(fixed) == 12, "truncated_output")
@@ -3745,6 +3817,8 @@ class _BgzfReader:
         _require(offset + size <= self.identity[2], "truncated_output")
         tail = self.stream.read(size - 12 - xlen)
         _require(len(tail) == size - 12 - xlen, "truncated_output")
+        _array_budget(_payload_pages(65537) + _payload_pages(len(tail) - 8)
+                      + 65536, self.deadline)
         inflater = zlib.decompressobj(-15)
         try:
             data = inflater.decompress(tail[:-8], 65537)
@@ -3759,7 +3833,7 @@ class _BgzfReader:
         self.decoded += len(data)
         _require(self.decoded <= MAX_DECODED_BYTES, "resource_limit_exceeded")
         self.buffer, self.buffer_pos = data, 0
-        if fixed + extra + tail == BGZF_EOF:
+        if size == len(BGZF_EOF) and fixed + extra + tail == BGZF_EOF:
             _require(self.compressed == self.identity[2], "malformed_output")
             self.eof = True
         elif self.compressed == self.identity[2]:
@@ -3777,6 +3851,10 @@ class _BgzfReader:
                     break
                 continue
             count = min(remaining, len(self.buffer) - self.buffer_pos)
+            # Reserve the slice and a replacement parts-list allocation before
+            # either allocation; earlier pieces remain live until the final join.
+            list_growth = sys.getsizeof(parts) + 2 * (len(parts) + 1) * struct.calcsize("@P")
+            _array_budget(_payload_pages(count) + _payload_pages(list_growth), self.deadline)
             parts.append(self.buffer[self.buffer_pos:self.buffer_pos + count])
             self.buffer_pos += count
             self.pos += count
@@ -4605,7 +4683,7 @@ def _promote(bam_bytes: bytes, bai_bytes: bytes, accepted_alignment: dict) -> Pa
                  - counts["secondary_and_supplementary"]
              and counts["secondary_and_supplementary"] <= min(counts["secondary"], counts["supplementary"])
              and counts["records"] == counts["primary"] + counts["nonprimary_union"]
-             and counts["no_coordinate"] <= counts["records"]
+             and counts["no_coordinate"] <= counts["primary_unmapped"] + counts["nonprimary_union"]
              and counts["orientation_restored_multiplicity_equal_FASTQ"] is True, "promotion_failed")
     bam_manifest = _artifact_manifest("BAM", bam_bytes, _parent_ids(accepted))
     bai_manifest = _artifact_manifest("BAI", bai_bytes, [bam_manifest["artifact_id"]])
@@ -4644,6 +4722,9 @@ def _save_terminal(workspace, result, started, *, replace=False, deadline=None, 
     is final; no refusal-capable acceptance check follows it.
     """
     _require(not replace or not result.is_valid, "promotion_failed")
+    refusal_deadline = deadline if not result.is_valid else None
+    if refusal_deadline is not None:
+        _remaining(refusal_deadline)
     result_replaced = False
     if result.is_valid:
         _require(deadline is not None and maximum is not None
@@ -4659,6 +4740,8 @@ def _save_terminal(workspace, result, started, *, replace=False, deadline=None, 
             for name in ("result.json", "result.pending", "terminal.pending",
                          "result.json.replacement", "terminal.json.replacement"):
                 try:
+                    if refusal_deadline is not None:
+                        _remaining(refusal_deadline)
                     (workspace / name).unlink(missing_ok=True)
                 except BaseException as error:
                     if name == "result.json" and isinstance(error, OSError):
@@ -4671,7 +4754,8 @@ def _save_terminal(workspace, result, started, *, replace=False, deadline=None, 
             if result_unlink_error is not None and cancellation_error is None:
                 # The seal is gone. A refused unlink can still permit atomic replacement.
                 try:
-                    _private_json(workspace / "result.json", result.to_dict(), replace=True)
+                    _private_json(workspace / "result.json", result.to_dict(), replace=True,
+                                  deadline=refusal_deadline)
                     result_replaced = True
                 except Exception as error:
                     cleanup_error = result_unlink_error
@@ -4689,14 +4773,14 @@ def _save_terminal(workspace, result, started, *, replace=False, deadline=None, 
                 raise cleanup_error
         result_path, terminal_path = workspace / "result.json", workspace / "terminal.json"
     if not result_replaced:
-        _private_json(result_path, result.to_dict())
+        _private_json(result_path, result.to_dict(), deadline=refusal_deadline)
     _private_json(terminal_path, {
         "capability_id": CAPABILITY_ID,
         "status": result.to_dict()["canonical_status"],
         "wall_seconds": round(time.monotonic() - started, 6),
         "result_sha256": _sha(result._canonical_json),
         "artifact_ids": [artifact.artifact_id for artifact in result.artifacts],
-    })
+    }, deadline=refusal_deadline)
     if result.is_valid:
         _require(_owned_size(workspace) <= maximum, "resource_limit_exceeded")
         _remaining(deadline)
@@ -4719,12 +4803,15 @@ def align_paired_fastq(
     consumes sealed copies of those exact bytes. Resource acquisition, index
     construction, alternate executors and default-route activation are absent.
     Private command/SAM evidence remains in a unique caller-owned work directory.
-    One shared deadline covers all work and the result rename. Only an admitted
-    final terminal-seal rename may finish after the cutoff and still return VALID.
+    One shared deadline governs success admission and the result rename. An
+    admitted final terminal-seal rename may finish later and still return VALID.
+    Refusal cleanup may outlast that deadline; exhausted refusals return without
+    starting diagnostic persistence or rereading the result schema.
     """
     started = time.monotonic()
     workspace, snapshot, observed = None, None, None
     result, initiating_error, refusal_code = None, None, None
+    deadline = None
     try:
         _require(type(timeout_seconds) is int and 1 <= timeout_seconds <= 3600, "deadline_exceeded")
         deadline = started + timeout_seconds
@@ -4915,12 +5002,13 @@ def align_paired_fastq(
                 pass
         if preserved_error is not initiating_error:
             raise preserved_error from initiating_error
-    result = _refusal(refusal_code, initiating_error=initiating_error)
-    if workspace is not None:
+    result = _refusal(refusal_code, initiating_error=initiating_error,
+                      validate_export=_refusal_budget_available(deadline))
+    if workspace is not None and _refusal_budget_available(deadline):
         try:
             replace = any((workspace / name).exists() for name in (
                 "result.json", "terminal.json", "result.pending", "terminal.pending"))
-            _save_terminal(workspace, result, started, replace=replace)
+            _save_terminal(workspace, result, started, replace=replace, deadline=deadline)
         except Exception as cleanup_error:
             # Preserve the initiating refusal; failed storage does not imply a saved terminal.
             if initiating_error is not None:
@@ -4932,9 +5020,9 @@ def align_paired_fastq(
                 except Exception:
                     pass
         else:
-            if replace:
+            if replace and _refusal_budget_available(deadline):
                 try:
-                    _private_json(workspace / "promotion-refusal.json", result.to_dict())
+                    _private_json(workspace / "promotion-refusal.json", result.to_dict(), deadline=deadline)
                 except Exception as cleanup_error:
                     # Auxiliary logging cannot change a saved canonical refusal.
                     if initiating_error is not None:

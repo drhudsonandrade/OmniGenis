@@ -4,6 +4,7 @@
       "additionalProperties": false,
       "properties": {
         "accounting": {
+          "$comment": "Saved VALID results also require no_coordinate <= primary_unmapped + nonprimary_union. Draft 2020-12 does not express arithmetic between instance properties. The paired_read_alignment.PairedReadAlignmentResult constructor enforces this semantic invariant in addition to this structural schema and artifact verification; standalone schema validation alone is insufficient.",
           "additionalProperties": false,
           "properties": {
             "no_coordinate": {

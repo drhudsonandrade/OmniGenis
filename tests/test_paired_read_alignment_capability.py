@@ -721,6 +721,10 @@ def _run_fixture_watchdog(action, *, budget=24, stop_fd=None, ready_fd=None, req
         _fixture_own_close(caller,close_writer,'fixture cancellation writer close')
         _fixture_own_close(caller,lambda:os.close(r),'fixture result reader close')
         owner_exit=[]
+        # SIGINT is still blocked from before fork. Keep the exact owner in
+        # custody before any mask restoration or interruptible reporting.
+        owner_key=(os.getpid(),pid)
+        _FIXTURE_RETAINED_OWNER_WAITS[owner_key]=owner_exit
         inherited=[cancel_r,w]
         mask_restored=False
         end=None
@@ -783,13 +787,14 @@ def _run_fixture_watchdog(action, *, budget=24, stop_fd=None, ready_fd=None, req
                 error.add_note('fixture watchdog owner exit '+str(os.waitstatus_to_exitcode(owner_exit[0]))+' already collected')
                 if end is not None and cancel_start is not None and cancel_start<end:
                     status=owner_exit[0]
-            if not owner_exit:
-                # Preserve the exact forked child after the reporting cutoff.
-                # A later nonblocking wait is housekeeping, never timely PASS.
-                _FIXTURE_RETAINED_OWNER_WAITS[(os.getpid(), pid)] = owner_exit
             if isinstance(error,KeyboardInterrupt) and status is not None:
                 error.fixture_watchdog_owner_exitcode=os.waitstatus_to_exitcode(status)
             raise
+        finally:
+            if owner_exit:
+                # Only a recorded consuming wait releases this owner. An
+                # uncollected owner remains for separate nonblocking teardown.
+                _FIXTURE_RETAINED_OWNER_WAITS.pop(owner_key,None)
 
 
 def _fixture_own_terminal_probe(action, *, budget=20, cancel_fd=None):
@@ -1034,6 +1039,65 @@ class FixtureWatchdogContractTests(unittest.TestCase):
             _fixture_drain_retained_owners()
             if sibling is not None:
                 os.waitpid(sibling, os.WNOHANG)
+
+    def test_watchdog_second_interrupt_keeps_owner_custody_before_report(self):
+        owner, sibling = 51001, 51002
+        key, sibling_key = (os.getpid(), owner), (os.getpid(), sibling)
+        sibling_exit, custody_at_interrupt, cutoffs = [], [], []
+        second = KeyboardInterrupt('second terminal interrupt during late-owner reporting')
+
+        class InitialCancellation(KeyboardInterrupt):
+            def add_note(error, note):
+                if note == 'fixture watchdog retirement not verified':
+                    custody_at_interrupt.append(key in _FIXTURE_RETAINED_OWNER_WAITS)
+                    raise second
+                super().add_note(note)
+
+        first = InitialCancellation('original caller cancellation')
+
+        def finish(pid, end, owner_exit):
+            self.assertEqual((pid, end, owner_exit), (owner, 105., []))
+            cutoffs.append(end)
+            return None
+
+        with ExitStack() as mocks:
+            mocks.enter_context(patch.dict(_FIXTURE_RETAINED_OWNER_WAITS,
+                                           {sibling_key: sibling_exit}, clear=True))
+            mocks.enter_context(patch(__name__+'._fixture_reap_retained_owners', return_value={sibling}))
+            mocks.enter_context(patch.object(signal, 'getsignal', return_value=signal.SIG_DFL))
+            mocks.enter_context(patch.object(signal, 'pthread_sigmask', return_value=set()))
+            mocks.enter_context(patch.object(os, 'listdir', return_value=['one thread']))
+            mocks.enter_context(patch.object(os, 'pipe2', side_effect=[(3, 4), (5, 6)]))
+            mocks.enter_context(patch.object(os, 'fork', return_value=owner))
+            mocks.enter_context(patch.object(os, 'close'))
+            mocks.enter_context(patch.object(os, 'write', side_effect=lambda fd, data: len(data)))
+            mocks.enter_context(patch.object(time, 'monotonic', return_value=105.))
+            mocks.enter_context(patch(__name__+'._fixture_cleanup_time', return_value=100.))
+            mocks.enter_context(patch(__name__+'._fixture_poll', side_effect=first))
+            mocks.enter_context(patch(__name__+'._fixture_finish_owner', side_effect=finish))
+            with self.assertRaises(InitialCancellation) as caught:
+                _run_fixture_watchdog(lambda: self.fail('constructed owner must not run'))
+            self.assertIs(caught.exception, first)
+            self.assertEqual(custody_at_interrupt, [True])
+            self.assertEqual(cutoffs, [105.], 'the second interrupt cannot extend the reporting cutoff')
+            self.assertEqual(first.__notes__, ['fixture watchdog cleanup: KeyboardInterrupt'])
+            self.assertFalse(hasattr(first, 'fixture_watchdog_owner_exitcode'))
+            owner_exit = _FIXTURE_RETAINED_OWNER_WAITS.pop(key)
+            self.assertEqual(owner_exit, [])
+            self.assertEqual(_FIXTURE_RETAINED_OWNER_WAITS, {sibling_key: sibling_exit})
+
+        # A separate exact, nonblocking wait records the late owner once and
+        # leaves an inherited sibling entry untouched.
+        inherited_key = (os.getpid() + 1, sibling)
+        with patch.dict(_FIXTURE_RETAINED_OWNER_WAITS,
+                        {key: owner_exit, inherited_key: sibling_exit}, clear=True), \
+                patch.object(signal, 'pthread_sigmask', return_value=set()), \
+                patch.object(os, 'waitpid', return_value=(owner, 0)) as wait:
+            self.assertEqual(_fixture_reap_retained_owners(), set())
+            self.assertEqual(_fixture_reap_retained_owners(), set())
+            wait.assert_called_once_with(owner, os.WNOHANG)
+            self.assertEqual(owner_exit, [0])
+            self.assertEqual(_FIXTURE_RETAINED_OWNER_WAITS, {inherited_key: sibling_exit})
 
     def test_watchdog_child_setup_refusal_exits_after_closing_owned_ends(self):
         class ChildExit(BaseException):
@@ -2416,12 +2480,304 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
             callback()
         self.assertEqual(caught.exception.code, code)
 
+    def capture_command_receipts(self):
+        """Observe real persistence without adding clock reads or storage work."""
+        previous = getattr(self, "_command_receipt_observation", None)
+        if previous is not None:
+            previous.stop()
+        observations = {}
+        original_store = self.api._store_command_receipt
+
+        def store(path, receipt, deadline):
+            observation = SimpleNamespace(receipt=None, deadline=deadline, clocks=[], error=None)
+            self.assertNotIn(path, observations)
+            observations[path] = observation
+            original_clock = self.api.time.monotonic
+
+            def clock():
+                try:
+                    value = original_clock()
+                except BaseException as error:
+                    observation.clocks.append(error)
+                    raise
+                observation.clocks.append(value)
+                return value
+
+            try:
+                with patch.object(self.api.time, "monotonic", side_effect=clock):
+                    return original_store(path, receipt, deadline)
+            except BaseException as error:
+                observation.error = error
+                raise
+            finally:
+                observation.receipt = copy.deepcopy(receipt)
+
+        observer = patch.object(self.api, "_store_command_receipt", side_effect=store)
+        observer.start()
+        self._command_receipt_observation = observer
+        self.addCleanup(observer.stop)
+        return observations
+
+    def command_receipt_evidence(self, path, observations):
+        """Require durable admitted bytes; identify exhausted evidence as memory only."""
+        observation = observations[path]
+        self.assertTrue(observation.clocks, "Receipt persistence did not check its effective deadline")
+        admitted = [not isinstance(stamp, BaseException) and stamp < observation.deadline
+                    for stamp in observation.clocks]
+        if all(admitted):
+            self.assertIsNone(observation.error, "Admitted diagnostic persistence failed")
+            saved = json.loads(path.read_bytes())
+            self.assertEqual(saved, observation.receipt)
+            return saved
+        self.assertEqual(observation.receipt["status"], "FAIL")
+        if not admitted[0]:
+            self.assertFalse(path.exists(), "Unadmitted refusal created a diagnostic file")
+        elif path.exists():
+            # A write admitted before a clock failure may leave empty or
+            # complete FAIL bytes. Neither is evidence of a successful command.
+            self.assertIn(path.read_bytes(), (b"", canonical(observation.receipt) + b"\n"))
+        return observation.receipt
+
     def unused_resources(self):
         return self.api.AlignmentResources(
             self.work / "reference.fna", self.work / "reference.fna.fai",
             self.work / "reference.dict", self.work / "reference-index",
             self.work / "bwa-mem2.sse41", self.work / "samtools", self.work,
         )
+
+    def test_refusal_receipt_persistence_requires_remaining_budget(self):
+        receipt = {"status": "FAIL", "diagnostic": "deadline_exceeded", "exit_code": None}
+        for clock in (105., 106., OSError("Constructed unavailable refusal clock")):
+            with self.subTest(clock=clock), \
+                    patch.object(self.api.time, "monotonic", side_effect=[clock]), \
+                    patch.object(self.api, "_private_json",
+                                 side_effect=AssertionError("Expired refusal started JSON storage")) as store, \
+                    patch.object(self.api.os, "fsync",
+                                 side_effect=AssertionError("Expired refusal started fsync")) as sync:
+                path = self.work / "expired.receipt.json"
+                self.api._store_command_receipt(path, dict(receipt), 105.)
+                store.assert_not_called()
+                sync.assert_not_called()
+                self.assertFalse(path.exists())
+
+        original_private_json = self.api._private_json
+        for status in ("FAIL", "PASS"):
+            path = self.work / (status.lower() + ".receipt.json")
+            value = dict(receipt, status=status)
+            with self.subTest(remaining_budget_status=status), \
+                    patch.object(self.api.time, "monotonic", return_value=100.), \
+                    patch.object(self.api, "_private_json", wraps=original_private_json) as store, \
+                    patch.object(self.api.os, "fsync", wraps=os.fsync) as sync:
+                self.api._store_command_receipt(path, value, 105.)
+            self.assertEqual(json.loads(path.read_bytes()), value)
+            self.assertEqual(store.call_count, 1)
+            self.assertGreaterEqual(sync.call_count, 1)
+
+        # A tiny constructed stream isolates the changed close-precedence
+        # boundary. No native work or resource-pressure scenario is involved.
+        for body_error in (None, self.api._Failure("deadline_exceeded"),
+                           KeyboardInterrupt("Constructed receipt cancellation"),
+                           SystemExit("Constructed receipt cancellation")):
+            with self.subTest(receipt_close_precedence=type(body_error).__name__):
+                close_error = OSError("Constructed receipt close failure")
+                writes, exits, closes, flushes = [], [], [], []
+
+                class TinyStream:
+                    def __enter__(stream):
+                        return stream
+
+                    def __exit__(stream, kind, error, traceback):
+                        exits.append((kind, error))
+                        stream.close()
+
+                    def write(stream, value):
+                        writes.append(bytes(value))
+                        if body_error is not None:
+                            raise body_error
+                        return len(value)
+
+                    def flush(stream):
+                        flushes.append(True)
+
+                    def fileno(stream):
+                        return 71
+
+                    def close(stream):
+                        closes.append(True)
+                        raise close_error
+
+                expected = close_error if body_error is None else body_error
+                path = self.work / "constructed-close.receipt.json"
+                value = {"status": "FAIL"}
+                with patch.object(self.api, "open", return_value=TinyStream(), create=True) as opened, \
+                        patch.object(self.api.time, "monotonic", return_value=100.), \
+                        patch.object(self.api.os, "fsync") as sync, \
+                        self.assertRaises(type(expected)) as caught:
+                    self.api._private_json(path, value, deadline=105.)
+                self.assertIs(caught.exception, expected)
+                self.assertEqual(writes, [canonical(value) + b"\n"])
+                self.assertEqual(exits, [(None, None)] if body_error is None else [(type(body_error), body_error)])
+                self.assertEqual(closes, [True])
+                self.assertEqual(flushes, [True] if body_error is None else [])
+                self.assertEqual(opened.call_args.args, (path, "wb"))
+                self.assertEqual(opened.call_args.kwargs["buffering"], 0)
+                self.assertEqual(expected.__notes__, ["private_json.close: OSError"])
+                if body_error is None:
+                    sync.assert_called_once_with(71)
+                else:
+                    sync.assert_not_called()
+                self.assertFalse(path.exists())
+
+    def test_alignment_snapshot_deadline_skips_refusal_schema_and_storage(self):
+        r1, r2 = fixture_pair()
+        profiles = self.api._load_profiles()
+        workspace = self.work / "expired-snapshot"
+        workspace.mkdir()
+        clock, schema_reads = [100.], []
+        failure = self.api._Failure("deadline_exceeded")
+        original_read = self.api._read_bounded
+
+        def schema_read(*args, **kwargs):
+            self.assertLess(clock[0], 105., "Refusal reread a schema after its shared cutoff")
+            schema_reads.append(args[0])
+            return original_read(*args, **kwargs)
+
+        def snapshot_refusal(left, right, profile, work, deadline):
+            self.assertEqual((left, right, work, deadline), (r1, r2, workspace, 105.))
+            clock[0] = deadline
+            raise failure
+
+        with patch.object(self.api.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(self.api, "_load_profiles", return_value=profiles), \
+                patch.object(self.api, "_workspace", return_value=workspace), \
+                patch.object(self.api, "_read_bounded", side_effect=schema_read), \
+                patch.object(self.api, "_validate_export", wraps=self.api._validate_export) as validate, \
+                patch.object(self.api, "_snapshot_inputs", side_effect=snapshot_refusal), \
+                patch.object(self.api, "_observe_resources",
+                             side_effect=AssertionError("Expired snapshot reached native resource observation")), \
+                patch.object(self.api, "_save_terminal",
+                             side_effect=AssertionError("Expired refusal started result or seal persistence")) as save, \
+                patch.object(self.api, "_private_json",
+                             side_effect=AssertionError("Expired refusal started diagnostic storage")) as store, \
+                patch.object(self.api, "_refusal", wraps=self.api._refusal) as refuse:
+            result = self.api.align_paired_fastq(
+                r1, r2, bound_profile(r1, r2), execution_profile=execution_profile(),
+                resources=self.unused_resources(), timeout_seconds=5)
+        self.assertFalse(result.is_valid)
+        self.assertEqual(result.artifacts, ())
+        self.assertEqual(result.to_dict()["canonical_payload"]["diagnostics"], [{"code": "deadline_exceeded"}])
+        self.assertEqual(validate.call_count, 1, "Only initial schema admission is allowed")
+        self.assertTrue(schema_reads)
+        self.assertIs(refuse.call_args.kwargs["initiating_error"], failure)
+        self.assertFalse(refuse.call_args.kwargs["validate_export"])
+        save.assert_not_called()
+        store.assert_not_called()
+        self.assertEqual(list(workspace.iterdir()), [])
+
+    def test_launch_interruptions_preserve_birth_custody_before_return(self):
+        def exercise(stage):
+            self._outcome = None
+            work = self.work / ("birth-handoff-" + stage)
+            work.mkdir()
+            first = (SystemExit("interrupted post-spawn result check") if stage == "post-spawn"
+                     else KeyboardInterrupt("interrupted caller assignment"))
+            births, events, group_signals, direct_signals = [], [], [], []
+            real_launch, real_require = self.api._launch_native, self.api._require
+            real_send, real_wait, real_close = signal.pidfd_send_signal, self.api._wait_terminal_pidfd, os.close
+            real_waitid = os.waitid
+            injected = [False]
+
+            def spawn(cwd, argv, env, stdin_fd, out, err, status, keep, count, result):
+                hold_r, hold_w = os.pipe()
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        real_close(hold_w)
+                        os.read(hold_r, 1)
+                    finally:
+                        os._exit(74)
+                real_close(hold_r)
+                birth = {"pid": pid, "hold": hold_w, "pin": None, "witness": None}
+                births.append(birth)
+                birth["pin"] = os.pidfd_open(pid)
+                birth["witness"] = os.dup(birth["pin"])
+                result[0], result[1] = pid, birth["pin"]
+                return 0
+
+            def require(condition, code):
+                if stage == "post-spawn" and births and code == "executor_unavailable" and not injected[0]:
+                    injected[0] = True
+                    raise first
+                return real_require(condition, code)
+
+            def launch(*args, **kwargs):
+                child = real_launch(*args, **kwargs)
+                if stage == "caller-handoff":
+                    self.assertIs(kwargs["birth_owner"][0][0], child)
+                    injected[0] = True
+                    raise first
+                return child
+
+            def send(fd, sig, info=None, flags=0):
+                if sig:
+                    direct_signals.append((fd, sig, flags))
+                return real_send(fd, sig, info, flags)
+
+            def wait(pin, pid, options):
+                observed = real_wait(pin, pid, options)
+                if observed[0]:
+                    events.append(("reaped", observed[0]))
+                return observed
+
+            def close(fd):
+                if births and fd == births[0]["pin"] and not any(event[0] == "pin-close" for event in events):
+                    events.append(("pin-close", births[0]["pid"]))
+                return real_close(fd)
+
+            try:
+                with patch.object(self.api, "_load_native_spawn", return_value=spawn), \
+                        patch.object(self.api, "_require", side_effect=require), \
+                        patch.object(self.api, "_launch_native", side_effect=launch), \
+                        patch.object(self.api, "_wait_terminal_pidfd", side_effect=wait), \
+                        patch.object(signal, "pidfd_send_signal", side_effect=send), \
+                        patch.object(os, "close", side_effect=close), \
+                        patch.object(self.api, "_signal_group", side_effect=lambda *args: group_signals.append(args)):
+                    with self.assertRaises(type(first)) as caught:
+                        self.api._run_native(
+                            [sys.executable, "-I", "-c", "pass"], cwd=work,
+                            deadline=time.monotonic() + 5, limits=self.small_limits(),
+                            stdout_path=work / "out", stderr_path=work / "err")
+                self.assertIs(caught.exception, first)
+                self.assertTrue(injected[0])
+                self.assertEqual(len(births), 1)
+                birth = births[0]
+                self.assertEqual(group_signals, [])
+                self.assertEqual(direct_signals, [(birth["pin"], signal.SIGKILL, 0)])
+                self.assertEqual(events, [("reaped", birth["pid"]), ("pin-close", birth["pid"])])
+                with self.assertRaises(ChildProcessError):
+                    real_waitid(os.P_PIDFD, birth["witness"], os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            finally:
+                for birth in births:
+                    try:
+                        if birth["witness"] is not None:
+                            try:
+                                real_send(birth["witness"], signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                        else:
+                            os.kill(birth["pid"], signal.SIGKILL)
+                        try:
+                            self.assertIsNotNone(_fixture_wait(birth["pid"], time.monotonic() + 2))
+                        except ChildProcessError:
+                            pass
+                    finally:
+                        real_close(birth["hold"])
+                        if birth["witness"] is not None:
+                            real_close(birth["witness"])
+
+        for stage in ("post-spawn", "caller-handoff"):
+            with self.subTest(birth_interruption=stage):
+                self.assertEqual(_run_fixture_watchdog(lambda: exercise(stage), budget=10), ("pass", 0))
 
     def test_failure_cleanup_preserves_first_cancellation_and_closes_both_owners(self):
         refusal = lambda: self.api._Failure("input_identity_changed")
@@ -2651,6 +3007,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                     self.assertIn("_run_native.receipt: KeyboardInterrupt",original.__notes__)
 
     def test_traced_retirement_survives_interrupted_pause(self):
+        receipts = self.capture_command_receipts()
         class Guard:
             executable_fd, loader_fd = 71, 72
 
@@ -2713,7 +3070,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                     self.api._run_native(['/proc/self/fd/71'], cwd=work, deadline=105, limits=self.small_limits(),
                                          stdout_path=work/'out', stderr_path=work/'err', runtime_guard=Guard())
                 self.assertIs(caught.exception, primary)
-                receipt = json.loads((work/'out.receipt.json').read_text())
+                receipt = self.command_receipt_evidence(work / "out.receipt.json", receipts)
                 failure = receipt['cleanup_failure']
                 group_signal.assert_called_once_with(pid, signal.SIGKILL)
                 self.assertCountEqual([call.args for call in signal_tid.call_args_list],
@@ -2784,7 +3141,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 self.assertEqual([entry.args for entry in wait.call_args_list],
                                  [(-pid, os.WNOHANG | trace._WALL)] * 2)
                 self.assertTrue(trace.retirement_verified)
-                receipt = json.loads((work/'out.receipt.json').read_bytes())
+                receipt = self.command_receipt_evidence(work / "out.receipt.json", receipts)
                 self.assertEqual((receipt['status'], receipt['exit_code']), ('FAIL', -signal.SIGKILL))
                 self.assertEqual(receipt['runtime_binding'], {'tracees_created': 1, 'remaining_tracees': 0})
 
@@ -2832,6 +3189,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
 
     @_fixture_group_capable_pin()
     def test_untraced_retirement_resumes_interrupted_wait_and_pause(self):
+        receipts = self.capture_command_receipts()
         pid = 42001
         usage = SimpleNamespace(ru_maxrss=0, ru_utime=0, ru_stime=0)
         for origin in ('wait', 'pause'):
@@ -2888,7 +3246,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                             limits=self.small_limits(), stdout_path=work/'out', stderr_path=work/'err')
                     self.assertIs(caught.exception, primary)
                     group_signal.assert_called_once_with(pid, signal.SIGKILL)
-                    receipt = json.loads((work/'out.receipt.json').read_text())
+                    receipt = self.command_receipt_evidence(work / "out.receipt.json", receipts)
                     failure = receipt['cleanup_failure']
                     self.assertEqual(failure['group_exit_verified'], window == 'available')
                     self.assertEqual(failure['unreaped_leader_pid'], None if window == 'available' else pid)
@@ -2900,6 +3258,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
 
     @_fixture_group_capable_pin()
     def exercise_untraced_clock(self, gate, outcome):
+        receipts = self.capture_command_receipts()
         pid, cutoff, now = 42001, 105, 100
         first, second = KeyboardInterrupt("first cancellation"), SystemExit("clock interrupted")
         refusal = self.api._Failure("deadline_exceeded")
@@ -2997,7 +3356,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         kill.assert_called_once_with(pid, signal.SIGKILL)
         self.assertEqual(closed, ["out", "err"])
         self.assertTrue(faults)
-        receipt = json.loads((work/"out.receipt.json").read_bytes())
+        receipt = self.command_receipt_evidence(work / "out.receipt.json", receipts)
         failure = receipt["cleanup_failure"]
         self.assertEqual((receipt["status"], receipt["diagnostic"]), ("FAIL", refusal.code))
         self.assertEqual(receipt["wall_seconds"] is None, outcome == "unavailable")
@@ -3417,6 +3776,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 self.assertEqual(trace.retirement_verified, retry == "timely")
 
     def test_interrupted_tracee_signal_retries_before_first_retirement_wait(self):
+        receipts = self.capture_command_receipts()
         class Guard:
             executable_fd, loader_fd = 71, 72
 
@@ -3492,11 +3852,12 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 if outcome != "expired":
                     self.assertEqual(signals.count(worker), 1)
                 self.assertEqual(bool(waits), outcome != "expired")
-                receipt = json.loads((work/"out.receipt.json").read_bytes())
+                receipt = self.command_receipt_evidence(work / "out.receipt.json", receipts)
                 self.assertEqual(receipt["exit_code"], -signal.SIGKILL if outcome == "delivered" else None)
                 self.assertEqual(receipt["cleanup_failure"]["reaping_verified"], outcome == "delivered")
 
     def test_traced_signal_and_first_wait_require_remaining_time(self):
+        receipts = self.capture_command_receipts()
         class Guard:
             executable_fd, loader_fd = 71, 72
 
@@ -3568,7 +3929,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 self.assertEqual(len(set(signals)), len(signals))
                 self.assertEqual(waits, [-leader, worker, -leader] if retired else [])
                 self.assertEqual(len(faults), 2 if transition == "cancel" else 0)
-                receipt = json.loads((work/"out.receipt.json").read_bytes())
+                receipt = self.command_receipt_evidence(work / "out.receipt.json", receipts)
                 self.assertEqual(receipt["exit_code"], -signal.SIGKILL if retired else None)
                 if retired:
                     self.assertNotIn("cleanup_failure", receipt)
@@ -3579,6 +3940,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
 
     @_fixture_group_capable_pin()
     def test_untraced_first_wait_refuses_strictly_late_unreaped_leader(self):
+        receipts = self.capture_command_receipts()
         leader, cutoff = 42001, 105
         usage = SimpleNamespace(ru_maxrss=0, ru_utime=0, ru_stime=0)
         for after_signal in (104, 105, 106):
@@ -3610,7 +3972,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                         limits=self.small_limits(), stdout_path=work/"out", stderr_path=work/"err")
                 self.assertIs(caught.exception, first)
                 stop.assert_called_once_with(leader, signal.SIGKILL)
-                receipt = json.loads((work/"out.receipt.json").read_bytes())
+                receipt = self.command_receipt_evidence(work / "out.receipt.json", receipts)
                 self.assertEqual(receipt["status"], "FAIL")
                 if after_signal <= cutoff:
                     peek.assert_called_once_with(os.P_PID, leader, os.WEXITED | os.WNOHANG | os.WNOWAIT)
@@ -3854,6 +4216,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 self.assertEqual(census.call_count, 2)
 
     def test_traced_empty_group_receipt_preserves_expired_entry_proof(self):
+        receipts = self.capture_command_receipts()
         class Guard:
             executable_fd, loader_fd = 71, 72
 
@@ -3928,7 +4291,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 numeric.assert_not_called()
                 self.assertEqual(group_wait.call_count, 1)
                 self.assertEqual(group_wait.call_args.args, (-leader, os.WNOHANG | trace._WALL))
-                receipt = json.loads((work/'out.receipt.json').read_bytes())
+                receipt = self.command_receipt_evidence(work / "out.receipt.json", receipts)
                 self.assertEqual((receipt['status'], receipt['exit_code']), ('FAIL', 0))
                 cleanup = receipt['cleanup_failure']
                 self.assertEqual(cleanup['reaping_verified'], window in (
@@ -4023,6 +4386,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                         real_close(pin)
 
     def test_interrupted_direct_wait_retries_only_on_the_live_original_leader_pin(self):
+        receipts = self.capture_command_receipts()
         leader, first, second = 42001, 42002, 42003
         flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
         usage = SimpleNamespace(ru_maxrss=3, ru_utime=1, ru_stime=0)
@@ -4146,7 +4510,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                     self.assertEqual(calls, [leader] if normal_signal else [first, second, leader])
                     expect_probe = capability != "missing" and fault != "probe cutoff" and fault not in signal_faults
                     self.assertEqual(bool(proofs), expect_probe)
-                    saved = json.loads((work/"out.receipt.json").read_bytes())
+                    saved = self.command_receipt_evidence(work / "out.receipt.json", receipts)
                     self.assertEqual((saved["status"], saved["exit_code"], saved["final_maxrss_bytes"]),
                                      ("FAIL", 0 if recovered else None, 3072 if recovered else None))
                     known_empty = recovered or (fault == "consumed" and capability != "missing")
@@ -4230,11 +4594,13 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                         limits=self.small_limits(), stdout_path=work/"out", stderr_path=work/"err")
                 self.assertEqual(numeric_signals, [signal.SIGKILL] if lost_at == "second census" else [])
                 self.assertEqual(len(pinned_signals), {"retry": 2, "no group pin": 0}.get(pin_result, 1))
-                saved = json.loads((work/"out.receipt.json").read_bytes())
+                saved = self.command_receipt_evidence(work / "out.receipt.json", receipts)
                 self.assertEqual((saved["status"], saved["exit_code"], saved["final_maxrss_bytes"]),
                                  ("FAIL", None, None))
                 self.assertFalse(saved["cleanup_failure"]["group_exit_verified"])
 
+    @unittest.skipUnless(os.environ.get("OMNIGENIS_QUALIFY_PINNED_RUNTIME") == "1",
+                         "Pinned-runtime qualification NOT_RUN; set OMNIGENIS_QUALIFY_PINNED_RUNTIME=1")
     def test_interrupted_group_delivery_reaps_the_leader_and_its_live_descendant(self):
         def exercise(work, force_leader_only):
             self._outcome = None
@@ -4357,6 +4723,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
 
     @_fixture_group_capable_pin()
     def test_interrupted_child_wait_requires_fresh_membership_evidence(self):
+        receipts = self.capture_command_receipts()
         leader, adopted = 42001, 42002
         usage = SimpleNamespace(ru_maxrss=0, ru_utime=0, ru_stime=0)
         for late in (False, True):
@@ -4394,7 +4761,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 self.assertIs(caught.exception, cancellation)
                 self.assertEqual(pending, [leader] if late else [])
                 self.assertEqual(scan.call_count, 1 if late else 3)
-                receipt = json.loads((work/"out.receipt.json").read_bytes())
+                receipt = self.command_receipt_evidence(work / "out.receipt.json", receipts)
                 self.assertEqual((receipt["status"], receipt["exit_code"]), ("FAIL", None if late else -signal.SIGKILL))
                 failure = receipt["cleanup_failure"]
                 self.assertIn("group_child_wait", [row["stage"] for row in failure["errors"]])
@@ -4453,6 +4820,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 self.assertEqual([row["stage"] for row in receipt["cleanup_failure"]["errors"]], expected[failure_at])
 
     def test_signal_retry_clock_failure_preserves_retirement_cutoff(self):
+        receipts = self.capture_command_receipts()
         class Guard:
             executable_fd, loader_fd = 71, 72
 
@@ -4618,7 +4986,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                             self.assertEqual(terminal_signals, [(pid, signal.SIGKILL)])
                             self.assertEqual(scans, [pid, pid])
                             self.assertEqual(sent, [])
-                            receipt = json.loads((work/"out.receipt.json").read_bytes())
+                            receipt = self.command_receipt_evidence(work / "out.receipt.json", receipts)
                             self.assertEqual((receipt["status"], receipt["diagnostic"], receipt["exit_code"]),
                                              ("FAIL", initial.code, 0))
                             self.assertIsNone(receipt.get("cleanup_failure", {}).get("unreaped_leader_pid"))
@@ -4629,7 +4997,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                             self.assertEqual(retirement_deadlines, [cutoff])
                             self.assertEqual(waits, [] if outcome == "unavailable" else [-pid])
                             self.assertEqual(trace.retirement_verified, outcome != "unavailable")
-                            receipt = json.loads((work/"out.receipt.json").read_bytes())
+                            receipt = self.command_receipt_evidence(work / "out.receipt.json", receipts)
                             self.assertEqual((receipt["status"], receipt["diagnostic"], receipt["exit_code"]),
                                              ("FAIL", initial.code, 0))
                             if expected is second:
@@ -4650,7 +5018,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                         self.assertEqual(tid_signals, [(pid, signal.SIGKILL)] if recovered and traced and not already_reaped else [])
                         if traced and recovered:
                             self.assertEqual(retire.call_args.args, (cutoff,))
-                        receipt = json.loads((work/"out.receipt.json").read_bytes())
+                        receipt = self.command_receipt_evidence(work / "out.receipt.json", receipts)
                         failure = receipt["cleanup_failure"]
                         self.assertEqual((receipt["status"], receipt["diagnostic"]), ("FAIL", initial.code))
                         self.assertEqual(receipt["exit_code"], 0 if already_reaped else -signal.SIGKILL if recovered else None)
@@ -4662,6 +5030,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
             for survivor in ("none", "exits on signal", "adopted", "missed by first census", "late census"):
                 with self.subTest(pin=pin, survivor=survivor):
                     self.exercise_retained_group(pin, survivor)
+        receipts = self.capture_command_receipts()
         pid, worker = 42001, 42002
         usage = SimpleNamespace(ru_maxrss=0, ru_utime=0, ru_stime=0)
         for outcome in ("empty", "survivor", "interrupted", "timely", "wait_crosses",
@@ -4742,7 +5111,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 self.assertEqual(signals, [signal.SIGKILL])
                 expected_waits = {"empty": [pid], "timely": [worker, pid], "expired_entry": []}
                 self.assertEqual(waits, expected_waits.get(outcome, [worker]))
-                receipt = json.loads((work/"out.receipt.json").read_bytes())
+                receipt = self.command_receipt_evidence(work / "out.receipt.json", receipts)
                 self.assertEqual(receipt["diagnostic"], "deadline_exceeded")
                 if outcome in ("empty", "timely"):
                     self.assertEqual(receipt["exit_code"], -signal.SIGKILL)
@@ -4756,6 +5125,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                         self.assertEqual(set(failure["remaining_group_member_ids"]), {pid, worker + 1})
 
     def exercise_retained_group(self, pin, survivor):
+        receipts = self.capture_command_receipts()
         # Model a waitable leader. A wildcard group wait can return it first,
         # even when another member is still running or awaiting its own wait.
         pid, worker = 42001, 42002
@@ -4847,7 +5217,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                     self.api._run_native([sys.executable, "-c", "pass"], **args)
                 self.assertEqual(caught.exception.code,
                                  "deadline_exceeded" if survivor == "late census" else "native_execution_failed")
-        receipt = json.loads((work/"out.receipt.json").read_bytes())
+        receipt = self.command_receipt_evidence(work / "out.receipt.json", receipts)
         self.assertEqual(receipt["status"], "PASS" if survivor == "none" else "FAIL")
         if survivor == "late census":
             self.assertEqual(collected, [])
@@ -4863,6 +5233,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
 
     @_fixture_group_capable_pin()
     def test_untraced_wait_invalidates_cached_adopted_child_membership(self):
+        receipts = self.capture_command_receipts()
         leader, adopted = 42001, 42002
         usage = SimpleNamespace(ru_maxrss=0, ru_utime=0, ru_stime=0)
         for late in (True, False):
@@ -4900,7 +5271,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                     self.api._run_native([sys.executable, '-c', 'pass'], cwd=work, deadline=105,
                         limits=self.small_limits(), stdout_path=work/'out', stderr_path=work/'err')
                 self.assertIs(raised.exception, initial)
-                receipt = json.loads((work/'out.receipt.json').read_text())
+                receipt = self.command_receipt_evidence(work / "out.receipt.json", receipts)
                 self.assertEqual(receipt['exit_code'], None if late else -signal.SIGKILL)
                 self.assertEqual(waits, [adopted] if late else [adopted, leader])
                 self.assertEqual(scans, [100] if late else [100, 101, 101])
@@ -4914,6 +5285,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
 
     @_fixture_group_capable_pin()
     def test_group_cleanup_and_pipe_close_preserve_first_cancellation(self):
+        receipts = self.capture_command_receipts()
         class Guard:
             executable_fd, loader_fd = 71, 72
 
@@ -4960,7 +5332,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                     expected = initial if isinstance(initial, SystemExit) else signal_error
                     self.assertIs(caught.exception, expected)
                     self.assertEqual(closed, ["stdout", "stderr"])
-                    receipt = json.loads((work/"out.receipt.json").read_text())
+                    receipt = self.command_receipt_evidence(work / "out.receipt.json", receipts)
                     self.assertEqual(receipt["status"], "FAIL")
                     self.assertEqual([c.args for c in group_signal.call_args_list], [(child.pid, signal.SIGKILL)]*2)
                     self.assertIsNone(receipt['cleanup_failure']['unreaped_leader_pid'])
@@ -5031,7 +5403,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 if body is not None and selected != "body":
                     self.assertIs(caught.exception.__cause__, body)
                 self.assertEqual(attempts, ["selector", "err", "out"])
-                receipt = json.loads((work/"out.receipt.json").read_bytes())
+                receipt = self.command_receipt_evidence(work / "out.receipt.json", receipts)
                 self.assertEqual(receipt["status"], "FAIL")
                 self.assertEqual(receipt["diagnostic"], body.code if isinstance(body, self.api._Failure)
                                  else "native_execution_failed")
@@ -5061,7 +5433,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
             group_signal.assert_called_once_with(child.pid, signal.SIGKILL)
             peek.assert_called_once_with(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
             wait.assert_not_called()
-            failure = json.loads((work/'out.receipt.json').read_text())['cleanup_failure']
+            failure = self.command_receipt_evidence(work / "out.receipt.json", receipts)['cleanup_failure']
             self.assertEqual(failure['unreaped_leader_pid'], child.pid)
             self.assertFalse(failure['group_exit_verified'])
             self.assertEqual(failure['remaining_group_member_ids'], [child.pid])
@@ -5769,9 +6141,18 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
         r1, r2 = fixture_pair()
         r2 = r2.replace(b":1101:1:1 2:", b":1101:999:1 2:", 1)
         self.public_refusal(r1, r2, bound_profile(r1, r2), "input_intake_refused")
+        with patch.object(self.api, "_load_native_spawn",
+                          side_effect=AssertionError("Ordinary index controls cannot load the native launcher")):
+            self._exercise_t04_bound_index_replacement(qualify_pinned_runtime=False)
 
-        # A small owned child reads the already verified objects while the
-        # operator-visible index directory contains different bytes.
+    @unittest.skipUnless(os.environ.get("OMNIGENIS_QUALIFY_PINNED_RUNTIME") == "1",
+                         "Pinned-runtime qualification NOT_RUN; set OMNIGENIS_QUALIFY_PINNED_RUNTIME=1")
+    def test_t04_pinned_runtime_bound_index_qualification(self):
+        self._exercise_t04_bound_index_replacement(qualify_pinned_runtime=True)
+
+    def _exercise_t04_bound_index_replacement(self, *, qualify_pinned_runtime):
+        # Bound objects remain unchanged when the visible directory is replaced.
+        # The explicit qualification also checks inheritance by an owned child.
         original, replacement, saved = (self.work / name for name in ("index-original", "index-other", "index-held"))
         original.mkdir()
         replacement.mkdir()
@@ -5911,20 +6292,29 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
                 + "suffixes=" + repr(self.api.INDEX_SUFFIXES) + "\n"
                 + "print(b''.join(Path(prefix+s).read_bytes()for s in suffixes).hex(),flush=True)\n")
         updater = threading.Thread(target=replace_index_directory, daemon=True)
-        updater.start()
+        if qualify_pinned_runtime:
+            updater.start()
         try:
-            receipt = self.api._run_native(
-                [sys.executable, "-I", "-S", "-B", "-c", code, str(view.prefix)],
-                cwd=child_work, deadline=time.monotonic() + 10, limits=self.small_limits(),
-                stdout_path=child_work / "index.stdout", stderr_path=child_work / "index.stderr",
-                pass_fds=view.fds, index_view=view)
-            self.assertEqual(receipt["status"], "PASS")
-            self.assertEqual((child_work / "index.stdout").read_text().strip(),
-                             b"".join(contents[s] for s in self.api.INDEX_SUFFIXES).hex())
+            if qualify_pinned_runtime:
+                receipt = self.api._run_native(
+                    [sys.executable, "-I", "-S", "-B", "-c", code, str(view.prefix)],
+                    cwd=child_work, deadline=time.monotonic() + 10, limits=self.small_limits(),
+                    stdout_path=child_work / "index.stdout", stderr_path=child_work / "index.stderr",
+                    pass_fds=view.fds, index_view=view)
+                self.assertEqual(receipt["status"], "PASS")
+                self.assertEqual((child_work / "index.stdout").read_text().strip(),
+                                 b"".join(contents[s] for s in self.api.INDEX_SUFFIXES).hex())
+            else:
+                original.rename(saved)
+                replacement.rename(original)
+                self.assertEqual(b"".join(Path(str(view.prefix) + suffix).read_bytes()
+                                          for suffix in self.api.INDEX_SUFFIXES),
+                                 b"".join(contents[s] for s in self.api.INDEX_SUFFIXES))
             self.assertEqual((original / "ref.0123").read_bytes(), b"unverified-replacement")
         finally:
-            updater.join(4)
-            self.assertFalse(updater.is_alive())
+            if updater.ident is not None:
+                updater.join(4)
+                self.assertFalse(updater.is_alive())
             if saved.exists():
                 if original.exists():
                     original.rename(replacement)
@@ -5982,6 +6372,36 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
         self.assertEqual(result.to_dict()["canonical_payload"]["diagnostics"], [])
         with self.assertRaises((FrozenInstanceError, AttributeError)):
             result.artifacts[0].content = b"changed"
+
+        # A saved result with otherwise valid artifacts must repeat the
+        # semantic accounting check at its public construction boundary.
+        invalid = result.to_dict()
+        invalid["canonical_payload"]["accepted_alignment"]["accounting"]["no_coordinate"] = 3
+        self.failure("output_schema_failed", lambda: self.api._validate_export(invalid))
+        self.failure("output_schema_failed", lambda: self.api.PairedReadAlignmentResult(
+            canonical(invalid), result.artifacts))
+
+        # Invalid/unknown statuses cannot smuggle accepted alignment data into
+        # the schema-free refusal constructor. A genuine fixed refusal still
+        # works when its deadline has expired and schema IO is unavailable.
+        for alteration in ("accepted", "impossible-accounting", "unknown-status"):
+            with self.subTest(saved_refusal_boundary=alteration):
+                refused = self.api._payload(code="deadline_exceeded")
+                if alteration == "unknown-status":
+                    refused["canonical_status"] = "UNKNOWN"
+                else:
+                    accepted_payload = copy.deepcopy(result.to_dict()["canonical_payload"]["accepted_alignment"])
+                    if alteration == "impossible-accounting":
+                        accepted_payload["accounting"]["no_coordinate"] = 3
+                    refused["canonical_payload"]["accepted_alignment"] = accepted_payload
+                with patch.object(self.api, "_validate_export",
+                                  side_effect=AssertionError("Refusal construction cannot reread schemas")):
+                    self.failure("promotion_failed", lambda: self.api.PairedReadAlignmentResult(
+                        canonical(refused), ()))
+        with patch.object(self.api, "_validate_export",
+                          side_effect=AssertionError("Expired refusal cannot reread schemas")):
+            refused = self.api._refusal("deadline_exceeded", validate_export=False)
+        self.assertEqual(refused.to_dict(), self.api._payload(code="deadline_exceeded"))
 
     def test_t05b_constructed_positions_two_seven_and_contig_end(self):
         # Exact record keys must preserve compact JSON, including escaping and
@@ -6700,6 +7120,7 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
         self.assertEqual(digest(system_libc.read_bytes()), admitted["sha256"])
 
     def check_pinned_trace_deadlines(self, guard, wanted):
+        receipts = self.capture_command_receipts()
         # An unavailable tracing primitive after a real exec cannot turn into
         # an unverified success, and the stopped child must be reaped.
         original_ptrace = self.api._RuntimeTrace._ptrace
@@ -6725,7 +7146,7 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
             with self.assertRaises(ProcessLookupError):
                 os.kill(pid, 0)
         failure_path = self.work / f"trace-unavailable-{self.counter}" / "child.stdout.receipt.json"
-        refusal = json.loads(failure_path.read_text())
+        refusal = self.command_receipt_evidence(failure_path, receipts)
         self.assertEqual(refusal["status"], "FAIL")
         self.assertEqual(refusal["runtime_binding"]["status"], "FAIL")
         self.assertFalse(refusal["runtime_binding"]["complete"])
@@ -6798,7 +7219,7 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
                 self.assertEqual(len(child_pids), 1)
                 with self.assertRaises(ProcessLookupError):
                     os.kill(child_pids[0], 0)
-                saved = json.loads((work / "command.stdout.receipt.json").read_text())
+                saved = self.command_receipt_evidence(work / "command.stdout.receipt.json", receipts)
                 self.assertEqual(saved["status"], "PASS" if within_budget else "FAIL")
                 self.assertTrue(saved["runtime_binding"]["complete"])
                 self.assertEqual(saved["runtime_binding"]["remaining_tracees"], 0)
@@ -6815,7 +7236,7 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
         with self.assertRaises(ProcessLookupError):
             os.kill(child_pids[0], 0)
         failure_path = self.work / f"traced-deadline-{self.counter}" / "child.stdout.receipt.json"
-        refusal = json.loads(failure_path.read_text())
+        refusal = self.command_receipt_evidence(failure_path, receipts)
         self.assertEqual(refusal["diagnostic"], "deadline_exceeded")
         self.assertEqual(refusal["runtime_binding"]["remaining_tracees"], 0)
         self.assertFalse(refusal["runtime_binding"]["complete"])
@@ -6826,6 +7247,83 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
         paths, _ = self.vectors(record_vectors(r1, r2))
         paths["bam_path"].write_bytes(paths["bam_path"].read_bytes()[:-len(BGZF_EOF) - 6])
         self.failure("truncated_output", lambda: self.validate(snapshot, paths))
+
+    def test_bgzf_admission_precedes_decode_and_piece_copy(self):
+        payload = b"A" * 65536
+        physical = self.work / "bgzf-admission.bgzf"
+        physical.write_bytes(bgzf_block(payload) + BGZF_EOF)
+        for stage in ("physical-read", "inflate"):
+            with self.subTest(bgzf_admission=stage):
+                reader = self.api._BgzfReader(physical, time.monotonic() + 10)
+                reads = []
+                original_read = reader.stream.read
+
+                def read(size):
+                    reads.append(size)
+                    return original_read(size)
+
+                def rss():
+                    exhausted = stage == "physical-read" or len(reads) == 3
+                    return self.api.MAX_PARENT_RSS - 1 if exhausted else 0
+
+                try:
+                    with patch.object(reader.stream, "read", side_effect=read), \
+                            patch.object(self.api, "_rss", side_effect=rss), \
+                            patch.object(zlib, "decompressobj",
+                                         side_effect=AssertionError("Inflater started without prospective headroom")) as inflate:
+                        self.failure("resource_limit_exceeded", reader._block)
+                    self.assertEqual(len(reads), 0 if stage == "physical-read" else 3)
+                    inflate.assert_not_called()
+                    self.assertEqual((reader.buffer, reader.pos, reader.decoded, reader.compressed, reader.blocks),
+                                     (b"", 0, 0, 0, {}))
+                finally:
+                    reader.close()
+
+        copies = []
+
+        class ObservedBlock(bytes):
+            def __getitem__(self, key):
+                copies.append(key)
+                return super().__getitem__(key)
+
+        reader = self.api._BgzfReader(physical, time.monotonic() + 10)
+        try:
+            reader.buffer = ObservedBlock(payload)
+            with patch.object(self.api, "_rss", return_value=self.api.MAX_PARENT_RSS - 1):
+                self.failure("resource_limit_exceeded", lambda: reader.read(1024))
+            self.assertEqual(copies, [])
+            self.assertEqual((reader.pos, reader.buffer_pos), (0, 0))
+            with patch.object(self.api, "_rss", return_value=0):
+                self.assertEqual(reader.read(1024), payload[:1024])
+            self.assertEqual(copies, [slice(0, 1024)])
+            self.assertEqual((reader.pos, reader.buffer_pos), (1024, 1024))
+        finally:
+            reader.close()
+
+        # A first resident piece must not authorize decoding the next block
+        # after the remaining headroom is exhausted.
+        piece = payload[:32768]
+        encoded = bgzf_block(piece)
+        spanning = self.work / "bgzf-next-block-admission.bgzf"
+        spanning.write_bytes(encoded + encoded + BGZF_EOF)
+        reader = self.api._BgzfReader(spanning, time.monotonic() + 10)
+        try:
+            with patch.object(self.api, "_rss", side_effect=lambda:
+                              self.api.MAX_PARENT_RSS - 1 if reader.pos else 0):
+                self.failure("resource_limit_exceeded", lambda: reader.read(2 * len(piece)))
+            self.assertEqual((reader.pos, reader.decoded, reader.compressed),
+                             (len(piece), len(piece), len(encoded)))
+            self.assertEqual(reader.blocks, {0: (0, len(piece))})
+        finally:
+            reader.close()
+
+        reader = self.api._BgzfReader(physical, time.monotonic() + 10)
+        try:
+            self.assertEqual(reader.read(len(payload)), payload)
+            self.assertEqual(reader.read(1, at_eof=True), b"")
+            reader.finish()
+        finally:
+            reader.close()
 
     def test_t10b_middle_block_crc_refuses(self):
         r1, r2 = fixture_pair()
@@ -6859,8 +7357,9 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
                             self.failure("resource_limit_exceeded", lambda: reader.read(len(expected)))
                         else:
                             self.assertEqual(reader.read(len(expected)), expected)
-                            self.assertEqual(reader.read(1, at_eof=True), b"")
-                            reader.finish()
+                    if fits:
+                        self.assertEqual(reader.read(1, at_eof=True), b"")
+                        reader.finish()
                 finally:
                     reader.close()
 
@@ -7890,9 +8389,6 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 self.assertEqual(rss_queries, [] if mode in ("owned_stat_unreadable", "disappeared")
                                  else [owned_pid])
 
-        command = "import time;data=bytearray(96*1024*1024);print(len(data),flush=True);time.sleep(8)"
-        self.failure("resource_limit_exceeded",
-                     lambda: self.run_small(command, self.small_limits(rss=64 * 1024**2, wall=5)))
         transient = self.work / "transient-sort-files"
         transient.mkdir()
         (transient / "retained").write_bytes(b"abc")
@@ -7961,18 +8457,17 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 (parent / "memory.max").write_text(str(threshold + 127))
                 self.failure("resource_unavailable", lambda: self.api._capacity(capacity_work, profiles))
 
-    def test_t14b_owned_child_deadline_kills_and_reaps(self):
-        # Ordinary contracts must remain runnable without the pinned launcher.
-        with patch.object(self.api, "_load_native_spawn",
-                          side_effect=AssertionError("Native qualification requires explicit opt-in")), \
-                patch.object(self.api, "_native_spawn_directory",
-                             side_effect=AssertionError("Ordinary controls cannot read native qualification files")):
-            self._exercise_t14b_deadline_cleanup(qualify_pinned_runtime=False)
+    @unittest.skipUnless(os.environ.get("OMNIGENIS_QUALIFY_PINNED_RUNTIME") == "1",
+                         "Pinned-runtime qualification NOT_RUN; set OMNIGENIS_QUALIFY_PINNED_RUNTIME=1")
+    def test_t14a_pinned_runtime_memory_qualification(self):
+        command = "import time;data=bytearray(96*1024*1024);print(len(data),flush=True);time.sleep(8)"
+        self.failure("resource_limit_exceeded",
+                     lambda: self.run_small(command, self.small_limits(rss=64 * 1024**2, wall=5)))
 
     @unittest.skipUnless(os.environ.get("OMNIGENIS_QUALIFY_PINNED_RUNTIME") == "1",
                          "Pinned-runtime qualification NOT_RUN; set OMNIGENIS_QUALIFY_PINNED_RUNTIME=1")
-    def test_t14b_pinned_runtime_deadline_qualification(self):
-        # This separate gate runs every native control and its constructed baselines.
+    def test_t14b_owned_child_deadline_kills_and_reaps(self):
+        # Keep T14b as one qualification, including every constructed baseline.
         self._exercise_t14b_deadline_cleanup(qualify_pinned_runtime=True)
 
     def _exercise_t14b_deadline_cleanup(self, *, qualify_pinned_runtime):
@@ -8148,10 +8643,8 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                         deadline=shared_cutoff, limits=self.small_limits(wall=command_wall),
                         stdout_path=out_path, stderr_path=err_path))
                 launch.assert_not_called()
-                admission_receipt = json.loads((admission_work / "command.stdout.receipt.json").read_text())
-                self.assertEqual(admission_receipt["status"], "FAIL")
-                self.assertEqual(admission_receipt["diagnostic"], "deadline_exceeded")
-                self.assertIsNone(admission_receipt["exit_code"])
+                self.assertFalse((admission_work / "command.stdout.receipt.json").exists(),
+                                 "Expired launch admission cannot start diagnostic persistence")
 
         # Exercise the actual bootstrap before exec and its environment boundary.
         # These bounded Python controls do not run a scientific executor.
@@ -8175,19 +8668,58 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     writer.write(b"1")
                 if admission != "held":
                     writer.close()
-                cutoff = time.monotonic() + {"expired": -1, "held": 0.2}.get(admission, 10)
+                cutoff = time.monotonic() + (-1 if admission == "expired" else 10)
                 bootstrap_environment = {
                     "PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C", "TZ": "UTC",
                     deadline_key: repr(cutoff), gate_key: str(start_r), ready_key: str(ready_w)}
-                bootstrap_probe = self.api.subprocess.run(
-                    [sys.executable, "-I", "-S", "-B", "-c", self.api._NATIVE_BOOTSTRAP,
-                     str(min(os.sched_getaffinity(0))), str(512 * 1024**2), "5", str(1024**2),
-                     "plain", sys.executable, "-I", "-B", "-c", bootstrap_control],
-                    env=bootstrap_environment, pass_fds=(start_r, ready_w), capture_output=True,
-                    start_new_session=admission != "inherited-group", text=True, timeout=5, check=False)
-                ready_writer.close()
-                self.assertEqual(os.read(ready_r, 2),
-                                 b"" if admission in ("expired", "inherited-group") else b"R")
+                bootstrap_source = self.api._NATIVE_BOOTSTRAP
+                inherited = (start_r, ready_w)
+                if admission == "held":
+                    # This fixture arms its short clock only after the parent
+                    # observes the actual bootstrap ACK. Its extra clock pipe
+                    # is outside the product grant/session/timeout logic.
+                    arm_r, arm_w = os.pipe2(os.O_CLOEXEC)
+                    stack.callback(os.close, arm_r)
+                    arm_writer = stack.enter_context(os.fdopen(arm_w, "wb", buffering=0))
+                    gate_boundary = "with os.fdopen(int(os.environ.pop('OMNIGENIS_NATIVE_START_FD'))"
+                    self.assertEqual(bootstrap_source.count(gate_boundary), 1)
+                    fixture_clock_arm = (
+                        f"with os.fdopen({arm_r},'rb',buffering=0) as arm:\n"
+                        " arm_poll=select.poll();arm_poll.register(arm,select.POLLIN)\n"
+                        " if not arm_poll.poll(4000):raise SystemExit(125)\n"
+                        " cutoff=float(arm.read(64))\n")
+                    bootstrap_source = bootstrap_source.replace(
+                        gate_boundary, fixture_clock_arm + gate_boundary, 1)
+                    inherited += (arm_r,)
+                argv = [sys.executable, "-I", "-S", "-B", "-c", bootstrap_source,
+                        str(min(os.sched_getaffinity(0))), str(512 * 1024**2), "5", str(1024**2),
+                        "plain", sys.executable, "-I", "-B", "-c", bootstrap_control]
+                if admission == "held":
+                    probe = self.api.subprocess.Popen(
+                        argv, env=bootstrap_environment, pass_fds=inherited,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        start_new_session=True, text=True)
+                    try:
+                        ready_writer.close()
+                        self.assertTrue(_fixture_poll([ready_r], 4), "Bootstrap ACK missed its startup window")
+                        self.assertEqual(os.read(ready_r, 2), b"R")
+                        armed_at = time.monotonic()
+                        arm_writer.write(repr(armed_at + 0.2).encode("ascii"))
+                        arm_writer.close()
+                        stdout, stderr = probe.communicate(timeout=3)
+                        self.assertGreaterEqual(time.monotonic() - armed_at, 0.2)
+                        bootstrap_probe = subprocess.CompletedProcess(argv, probe.returncode, stdout, stderr)
+                    finally:
+                        if probe.poll() is None:
+                            probe.kill()
+                        probe.communicate(timeout=2)
+                else:
+                    bootstrap_probe = self.api.subprocess.run(
+                        argv, env=bootstrap_environment, pass_fds=inherited, capture_output=True,
+                        start_new_session=admission != "inherited-group", text=True, timeout=5, check=False)
+                    ready_writer.close()
+                    self.assertEqual(os.read(ready_r, 2),
+                                     b"" if admission in ("expired", "inherited-group") else b"R")
                 self.assertEqual(bootstrap_probe.stderr, "")
                 self.assertEqual(bootstrap_probe.returncode, expected_exit)
                 if expected_exit:
@@ -8309,7 +8841,8 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
             state = SimpleNamespace(trace=trace, stages=[], waits=[], wait_times=[],
                                     sleep_delays=[], launches=0, group_observations=[],
                                     wait_children=[], cleanup_deadlines=[], signal_observations=[],
-                                    leader_returned=False, adopted_returns=[], consumed=[], child_peeks=[])
+                                    leader_returned=False, adopted_returns=[], consumed=[], child_peeks=[],
+                                    receipt_observations=[])
             clock, drains = [100.0], [0]
             state.clock = clock
             pending_adopted = [role for role in adopted_order if role != "leader"]
@@ -8478,8 +9011,19 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     readers = streams if pipe_close_error is None else [
                         CheckedReader(stream, label) for stream, label in zip(streams, ("stdout", "stderr"))]
                     proc = SimpleNamespace(pid=pid, stdout=readers[0], stderr=readers[1], returncode=None)
+                    store_receipt = self.api._store_command_receipt
+
+                    def observe_receipt(path, receipt, deadline):
+                        observation = [path, None, clock[0], deadline]
+                        state.receipt_observations.append(observation)
+                        try:
+                            return store_receipt(path, receipt, deadline)
+                        finally:
+                            observation[1] = copy.deepcopy(receipt)
+
                     with ExitStack() as stack:
                         launch = stack.enter_context(patch.object(self.api, "_launch_native", return_value=proc))
+                        stack.enter_context(patch.object(self.api, "_store_command_receipt", side_effect=observe_receipt))
                         stack.enter_context(patch.object(self.api, "_RuntimeTrace", return_value=trace))
                         stack.enter_context(patch.object(self.api, "_signal_group", side_effect=signal_group))
                         stack.enter_context(patch.object(self.api.os, "wait4", side_effect=wait))
@@ -8512,6 +9056,21 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                         stream.close()
 
             return invoke, work, state
+
+        def command_receipt_evidence(work, state):
+            # Cleanup details remain observable in memory after a cutoff, but
+            # exhausted diagnostic storage cannot become a test requirement.
+            # Calls with remaining budget still require the real saved bytes.
+            self.assertEqual(len(state.receipt_observations), 1)
+            path, receipt, observed_at, deadline = state.receipt_observations[0]
+            self.assertEqual(path, work / "command.stdout.receipt.json")
+            if observed_at >= deadline:
+                self.assertEqual(receipt["status"], "FAIL")
+                self.assertFalse(path.exists(), "Expired refusal attempted canonical receipt persistence")
+                return receipt
+            saved = json.loads(path.read_bytes())
+            self.assertEqual(saved, receipt)
+            return saved
 
         # The ordinary EOF path must close both actual readers before any fixture fallback.
         eof_command, _, eof_state = constructed_command()
@@ -8575,7 +9134,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     ("flush", "command.stdout"), ("flush", "command.stderr"),
                     ("fsync", "command.stdout"), ("fsync", "command.stderr")])
                 self.assertEqual(state.readers_closed_at_return, (True, True))
-                saved = json.loads((work / "command.stdout.receipt.json").read_text())
+                saved = command_receipt_evidence(work, state)
                 self.assertEqual(saved["status"], "PASS" if diagnostic is None else "FAIL")
                 if diagnostic is not None:
                     self.assertEqual(saved["diagnostic"], diagnostic)
@@ -8590,9 +9149,10 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 path = work / "command.stdout.receipt.json"
                 interrupt = KeyboardInterrupt("Constructed receipt interruption after fsync")
                 close_error = OSError("Constructed close failure after release")
-                write_statuses, held_closes = [], []
+                write_statuses, held_closes, truncations = [], [], []
                 real_close, real_link = state.trace.close, os.link
                 real_cleanup, real_open = tempfile.TemporaryDirectory.cleanup, Path.open
+                real_fsync = os.fsync
 
                 def close_trace():
                     real_close()
@@ -8600,6 +9160,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                         state.clock[0] = 101.0
 
                 def write_receipt(target, value, **kwargs):
+                    self.assertLess(state.clock[0], 101., "Receipt storage began after its effective cutoff")
                     if value["status"] == "FAIL" and boundary == "late publication with refusal write denied":
                         raise PermissionError("Constructed refusal storage failure")
                     original_private_json(target, value, **kwargs)
@@ -8636,6 +9197,8 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                             return stream.closed
 
                         def truncate(self, length):
+                            self.assertLess(state.clock[0], 101., "Receipt truncation began after its cutoff")
+                            truncations.append(length)
                             if boundary == "late publication with truncate denied":
                                 raise PermissionError("Constructed held-descriptor truncation failure")
                             return stream.truncate(length)
@@ -8652,9 +9215,14 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
 
                     return HeldReceipt()
 
+                def receipt_fsync(fd):
+                    self.assertLess(state.clock[0], 101., "Receipt fsync began after its effective cutoff")
+                    return real_fsync(fd)
+
                 with patch.object(state.trace, "close", side_effect=close_trace), \
                         patch.object(self.api, "_private_json", side_effect=write_receipt), \
                         patch.object(os, "link", side_effect=publish_receipt), \
+                        patch.object(os, "fsync", side_effect=receipt_fsync), \
                         patch.object(tempfile.TemporaryDirectory, "cleanup", new=clean_directory), \
                         patch.object(Path, "open", new=open_receipt):
                     if boundary == "on time":
@@ -8669,12 +9237,6 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                         self.assertFalse(path.exists())
                         if boundary == "write interrupt with cleanup failure":
                             self.assertIn("_run_native.receipt: OSError", interrupt.__notes__)
-                    elif boundary == "late publication with refusal write denied":
-                        with self.assertRaises(self.api._Failure) as refused:
-                            invoke()
-                        self.assertEqual(refused.exception.code, "deadline_exceeded")
-                        self.assertIn("_run_native.receipt: PermissionError", refused.exception.__notes__)
-                        self.assertFalse(path.exists())
                     elif boundary in ("failed final close", "interrupted final close"):
                         expected = close_error if boundary == "failed final close" else interrupt
                         with self.assertRaises(type(expected)) as caught:
@@ -8687,11 +9249,23 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                         with self.assertRaises(self.api._Failure) as refused:
                             invoke()
                         self.assertEqual(refused.exception.code, "deadline_exceeded")
-                        if boundary == "late publication with truncate denied":
-                            self.assertIn("_run_native.receipt: PermissionError", refused.exception.__notes__)
-                        failure = json.loads(path.read_bytes())
-                        self.assertEqual((failure["status"], failure["diagnostic"]), ("FAIL", "deadline_exceeded"))
-                        self.assertEqual(write_statuses, ["FAIL"] if boundary == "trace close" else ["PASS", "FAIL"])
+                        self.assertEqual(truncations, [])
+                        self.assertNotIn("_run_native.receipt: PermissionError",
+                                         getattr(refused.exception, "__notes__", []))
+                        if boundary in ("trace close", "durable write"):
+                            self.assertFalse(path.exists())
+                        else:
+                            # The admitted publication finished too late. Its
+                            # bytes remain a stale diagnostic; the raised error,
+                            # failed in-memory receipt and absent result/seal
+                            # prohibit qualification or scientific promotion.
+                            self.assertEqual(json.loads(path.read_bytes())["status"], "PASS")
+                        failed = state.receipt_observations[0][1]
+                        self.assertEqual((failed["status"], failed["diagnostic"]),
+                                         ("FAIL", "deadline_exceeded"))
+                        self.assertEqual(write_statuses, [] if boundary == "trace close" else ["PASS"])
+                        self.assertFalse((work / "result.json").exists())
+                        self.assertFalse((work / "terminal.json").exists())
                 self.assertEqual(state.launches, 1)
                 self.assertEqual(state.readers_closed_at_return, (True, True))
                 self.assertEqual(list(work.glob(".command-receipt-*")), [])
@@ -8763,7 +9337,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     self.assertEqual(state.consumed, [])
                     self.assertEqual(state.wait_times[-1], cutoff)
                     self.assertEqual(state.sleep_delays, [])
-                saved = json.loads((work / "command.stdout.receipt.json").read_text())
+                saved = command_receipt_evidence(work, state)
                 self.assertEqual(saved["status"], "FAIL")
                 self.assertEqual(saved["diagnostic"], "deadline_exceeded")
 
@@ -8785,7 +9359,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
         self.assertEqual(state.consumed, [(42002, cutoff)])
         self.assertEqual(state.adopted_returns, ["worker"])
         self.assertEqual(state.sleep_delays, [])
-        saved = json.loads((work / "command.stdout.receipt.json").read_text())
+        saved = command_receipt_evidence(work, state)
         self.assertEqual(saved["status"], "FAIL")
         self.assertEqual(saved["diagnostic"], "deadline_exceeded")
         self.assertIsNone(saved["exit_code"])
@@ -8816,7 +9390,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 self.assertEqual([child for child, _ in state.consumed], [42002, 42001])
                 self.assertEqual(len(state.child_peeks), 2 if order[0] == "leader" else 1)
                 self.assertEqual(state.wait_children, [42001] * (1 if initially_terminal else 2))
-                saved = json.loads((work / "command.stdout.receipt.json").read_text())
+                saved = command_receipt_evidence(work, state)
                 self.assertEqual(saved["diagnostic"], "deadline_exceeded")
                 self.assertEqual(saved["exit_code"], 0 if initially_terminal else -self.api.signal.SIGKILL)
                 self.assertEqual(saved["final_maxrss_bytes"], 0)
@@ -8832,7 +9406,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     invoke()
                 self.assertEqual(caught.exception.code, diagnostic)
                 self.assertEqual(str(caught.exception), diagnostic)
-                saved = json.loads((work / "command.stdout.receipt.json").read_text())
+                saved = command_receipt_evidence(work, state)
                 self.assertEqual(saved["status"], "FAIL")
                 self.assertEqual(saved["diagnostic"], diagnostic)
                 self.assertEqual(saved["runtime_binding"]["remaining_tracees"], 0)
@@ -8847,7 +9421,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     with self.assertRaises(type(error)) as caught:
                         invoke()
                     self.assertIs(caught.exception, error)
-                    saved = json.loads((work / "command.stdout.receipt.json").read_text())
+                    saved = command_receipt_evidence(work, state)
                     self.assertEqual(saved["status"], "FAIL")
                     self.assertEqual(saved["diagnostic"],
                                      error.code if isinstance(error, self.api._Failure) else "native_execution_failed")
@@ -8873,7 +9447,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
             with self.assertRaises(self.api._Failure) as caught:
                 invoke()
             self.assertIs(caught.exception, error)
-            saved = json.loads((work / "command.stdout.receipt.json").read_text())
+            saved = command_receipt_evidence(work, state)
             self.assertEqual(saved["status"], "FAIL")
             self.assertEqual(saved["cleanup_failure"]["remaining_tracee_ids"], [])
             self.assertEqual(saved["cleanup_failure"]["remaining_tracees"], 0)
@@ -8891,7 +9465,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 with self.assertRaises(self.api._Failure) as caught:
                     invoke()
                 self.assertIs(caught.exception, error)
-                saved = json.loads((work / "command.stdout.receipt.json").read_text())
+                saved = command_receipt_evidence(work, state)
                 self.assertEqual(saved["status"], "FAIL")
                 self.assertEqual(saved["diagnostic"], "deadline_exceeded")
                 self.assertEqual(tuple(row["stage"] for row in saved["cleanup_failure"]["errors"]), stages)
@@ -8919,7 +9493,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                         self.assertEqual(state.launches, 1)
                         self.assertGreaterEqual(len(state.waits), 3)
                         self.assertTrue(all(options == os.WEXITED | os.WNOHANG | os.WNOWAIT for options in state.waits))
-                        saved = json.loads((work / "command.stdout.receipt.json").read_text())
+                        saved = command_receipt_evidence(work, state)
                         self.assertEqual(saved["status"], "FAIL")
                         self.assertEqual(saved["diagnostic"],
                                          error.code if isinstance(error, self.api._Failure)
@@ -8983,7 +9557,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 self.assertEqual(state.launches, 1)
                 self.assertTrue(state.group_observations)
                 self.assertEqual(state.wait_children, [42001] * (1 if initially_terminal else 3))
-                saved = json.loads((work / "command.stdout.receipt.json").read_text())
+                saved = command_receipt_evidence(work, state)
                 self.assertEqual(saved["status"], "FAIL")
                 self.assertEqual(saved["diagnostic"],
                                  error.code if isinstance(error, self.api._Failure)
@@ -9027,7 +9601,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
         self.assertEqual(len(state.waits), 7)
         self.assertEqual(state.wait_times[-1] - state.wait_times[1], 5.0)
         self.assertEqual(len(state.sleep_delays), 5)
-        saved = json.loads((work / "command.stdout.receipt.json").read_text())
+        saved = command_receipt_evidence(work, state)
         self.assertEqual(saved["diagnostic"], "resource_limit_exceeded")
         cleanup = saved["cleanup_failure"]
         self.assertEqual([row["stage"] for row in cleanup["errors"]], ["leader_wait", "group_wait"])
@@ -9046,7 +9620,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
         self.assertIs(caught.exception, error)
         self.assertEqual(len(state.waits), 2)
         self.assertEqual(len(state.group_observations), 3)
-        saved = json.loads((work / "command.stdout.receipt.json").read_text())
+        saved = command_receipt_evidence(work, state)
         self.assertEqual(saved["diagnostic"], "deadline_exceeded")
         cleanup = saved["cleanup_failure"]
         self.assertEqual([row["stage"] for row in cleanup["errors"]], ["group_child_wait"])
@@ -9065,7 +9639,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 self.assertIs(caught.exception, error)
                 self.assertEqual(state.waits, [os.WEXITED | os.WNOHANG | os.WNOWAIT] * 2)
                 self.assertEqual(state.sleep_delays, [])
-                saved = json.loads((work / "command.stdout.receipt.json").read_text())
+                saved = command_receipt_evidence(work, state)
                 self.assertEqual(saved["status"], "FAIL")
                 self.assertEqual(saved["diagnostic"], "deadline_exceeded")
                 cleanup = saved["cleanup_failure"]
@@ -9103,7 +9677,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                         with self.assertRaises(type(close_error)) as caught:
                             invoke_with_caller()
                         self.assertIs(caught.exception, close_error)
-                        saved = json.loads((work / "command.stdout.receipt.json").read_text())
+                        saved = command_receipt_evidence(work, state)
                         self.assertEqual(saved["status"], "FAIL")
                         self.assertEqual(saved["diagnostic"], "native_execution_failed")
                         self.assertEqual(saved["cleanup_failure"]["errors"], [{
@@ -9227,6 +9801,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
             import resource
 
             self._outcome = None
+            receipts = self.capture_command_receipts()
             work = self.work / ("birth-" + scenario)
             work.mkdir()
             clock_offset = 0.0
@@ -9340,7 +9915,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     [sys.executable, "-I", "-c", "pass"], cwd=work, deadline=time.monotonic()+5,
                     limits=self.small_limits(), stdout_path=work/"out", stderr_path=work/"err"))
                 self.assertEqual(len(observations), 1)
-                receipt = json.loads((work/"out.receipt.json").read_bytes())
+                receipt = self.command_receipt_evidence(work / "out.receipt.json", receipts)
                 self.assertEqual((receipt["status"], receipt["diagnostic"]), ("FAIL", diagnostic))
                 if scenario == "no-descriptor":
                     self.assertEqual((direct_signals, consumed), ([], []))
@@ -9385,11 +9960,13 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
 
         original_launch = self.api._launch_native
         original_wait4 = self.api.os.wait4
+        original_group_descriptor_wait = self.api._wait_terminal_pidfd
         runner_pid = os.getpid()
 
         def live_leader_control(delayed_bootstrap):
             # An assertion in the child must propagate to its independent owner.
             self._outcome = None
+            receipts = self.capture_command_receipts()
             self.assertNotEqual(os.getpid(), runner_pid)
             launched_pids, reaped_pids, failures = [], [], []
             periodic, terminal, phases, jitter = [], [], [], []
@@ -9505,7 +10082,8 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     os.kill(launched_pids[0], 0)
                 if delayed_bootstrap:
                     self.assertEqual((bootstrap_work / "startup.stdout").read_bytes(), b"")
-                    receipt = json.loads((bootstrap_work / "startup.stdout.receipt.json").read_text())
+                    receipt = self.command_receipt_evidence(
+                        bootstrap_work / "startup.stdout.receipt.json", receipts)
                     self.assertEqual(receipt["status"], "FAIL")
                     self.assertEqual(receipt["diagnostic"], "deadline_exceeded")
                 else:
@@ -9525,9 +10103,10 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
         case = self
 
         class FixtureGroupOwnership:
-            def __init__(self, lock, signal_group):
+            def __init__(self, lock, signal_group, *, descriptor_wait=None):
                 self.lock = lock
                 self.signal_group = signal_group
+                self.descriptor_wait = descriptor_wait
                 self.rows = {}
 
             def _row(self, proc):
@@ -9586,6 +10165,22 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     if (row["state"] in ("RETIRED", "UNPROVED") or row["owner"] is not owner
                             or row["actor"] is not threading.current_thread() or row["final_wait_started"]):
                         return False
+                    pin = row["leader_pin"]
+                    if pin is None:
+                        self._finish(row, "UNPROVED")
+                        return False
+                    try:
+                        # A stale ACTIVE row cannot authorize a numeric signal.
+                        # The retained descriptor must still name our waitable
+                        # child, and that exact child must still own its group.
+                        observed = os.waitid(os.P_PIDFD, pin, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                        verified = ((observed is None or observed.si_pid == proc.pid)
+                                    and os.getpgid(proc.pid) == proc.pid)
+                    except OSError:
+                        verified = False
+                    if not verified:
+                        self._finish(row, "UNPROVED")
+                        return False
                     try:
                         self.signal_group(proc.pid, signum)
                     except ProcessLookupError:
@@ -9623,7 +10218,8 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                         case.assertEqual(target, proc.pid)
                         case.assertIsNotNone(row["leader_pin"], "Ambiguous final wait has no recovery pin")
                         try:
-                            observed = case.api._wait_terminal_pidfd(row["leader_pin"], target, os.WNOHANG)
+                            descriptor_wait = self.descriptor_wait or case.api._wait_terminal_pidfd
+                            observed = descriptor_wait(row["leader_pin"], target, os.WNOHANG)
                         except ChildProcessError:
                             # The final wait consumed the original status. Its
                             # group was already drained before that wait.
@@ -9641,6 +10237,55 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                         elif not recovering:
                             row["final_wait_started"] = False
                     return observed
+
+        # A bootstrap can retire through its birth descriptor before wait4 is
+        # ever called. That consuming observation retires the same registry row.
+        token = object()
+        proc = SimpleNamespace(pid=42008, returncode=None)
+        registry = FixtureGroupOwnership(threading.RLock(), lambda *_: self.fail("Signal after retirement"))
+        with patch.object(os, "pidfd_open", side_effect=lambda _: os.open(os.devnull, os.O_RDONLY)):
+            registry.register(proc, token, threading.current_thread())
+        pin = registry.rows[proc.pid]["leader_pin"]
+        with patch.object(os, "wait4", side_effect=AssertionError("Descriptor retirement cannot use wait4")):
+            observed = registry.wait(proc, token, proc.pid, lambda: (proc.pid, 73 << 8, None))
+        self.assertEqual(observed, (proc.pid, 73 << 8, None))
+        self.assertEqual(proc.returncode, 73)
+        self.assertEqual(registry.active(), ())
+        self.assertFalse(registry.claim(proc, object()))
+        self.assertFalse(registry.signal(proc, token, signal.SIGKILL))
+        with self.assertRaises(OSError):
+            os.fstat(pin)
+
+        for witness in ("missing", "consumed", "wrong-group", "wrong-pid", "running", "terminal"):
+            with self.subTest(fallback_leader_witness=witness):
+                token = object()
+                proc = SimpleNamespace(pid=42009, returncode=None)
+                signals = []
+                registry = FixtureGroupOwnership(threading.RLock(), lambda *args: signals.append(args))
+                opening = (OSError(errno.EMFILE, "No identity pin") if witness == "missing"
+                           else lambda _: os.open(os.devnull, os.O_RDONLY))
+                with patch.object(os, "pidfd_open", side_effect=opening):
+                    registry.register(proc, token, threading.current_thread())
+                pin = registry.rows[proc.pid]["leader_pin"]
+                observed = (ChildProcessError("Original child already consumed") if witness == "consumed"
+                            else None if witness == "running"
+                            else SimpleNamespace(si_pid=proc.pid + (witness == "wrong-pid")))
+                try:
+                    self.assertTrue(registry.claim(proc, token))
+                    with patch.object(os, "waitid", side_effect=[observed]) as wait, \
+                            patch.object(os, "getpgid", return_value=proc.pid + (witness == "wrong-group")):
+                        self.assertEqual(registry.signal(proc, token, signal.SIGKILL),
+                                         witness in ("running", "terminal"))
+                    self.assertEqual(signals, [(proc.pid, signal.SIGKILL)]
+                                     if witness in ("running", "terminal") else [])
+                    if witness == "missing":
+                        wait.assert_not_called()
+                    else:
+                        wait.assert_called_once_with(os.P_PIDFD, pin, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                    self.assertEqual(registry.rows[proc.pid]["state"],
+                                     "CLEANING" if witness in ("running", "terminal") else "UNPROVED")
+                finally:
+                    registry._finish(registry.rows[proc.pid], "UNPROVED")
 
         for interrupt_last_wait in (False, True):
             with self.subTest(fixture_pin_unavailable=True, interrupt_last_wait=interrupt_last_wait):
@@ -9816,6 +10461,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
             self.assertIsNone(observe_startup(lambda: True, lambda: self.fail("Poll after cutoff"), 8.0))
 
         def live_owned_group(late_registration, group_number, *, graceful_control=False, force_leader_only=False):
+            receipts = self.capture_command_receipts()
             with self.subTest(live_descendant_timeout=not late_registration and not graceful_control,
                               graceful_descendant_receipt=graceful_control,
                               late_launch_cleanup=late_registration, leader_only=force_leader_only):
@@ -9837,7 +10483,8 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 terminal_observations = []
                 fallback_signal_attempts, bootstrap_cutoffs = [], []
                 registration_lock = threading.RLock()
-                group_ownership = FixtureGroupOwnership(registration_lock, os.killpg)
+                group_ownership = FixtureGroupOwnership(
+                    registration_lock, os.killpg, descriptor_wait=original_group_descriptor_wait)
                 supervisor_owner, callback_owner, fallback_owner = object(), object(), object()
                 cleanup_started = [False]
                 registration_done = threading.Event()
@@ -10010,6 +10657,24 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     bootstrap_cutoffs.append((incoming_cutoff, fixture_startup_cutoff))
                     launch_kwargs["env"] = launch_environment
                     proc = original_launch(*args, **launch_kwargs)
+
+                    def release_retired_birth():
+                        # This wrapper sometimes completes custody before it
+                        # can return. Release the supervisor's durable slot
+                        # only after the wrapper's exact wait has succeeded.
+                        birth_owner = kwargs["birth_owner"]
+                        self.assertIs(birth_owner[0][0], proc)
+                        birth_owner[0] = None
+
+                    def retire_launch_group(end):
+                        self.assertTrue(reap_owned_group(proc, callback_owner, end),
+                                        "Launch group retirement missed its cutoff")
+                        release_retired_birth()
+
+                    def retire_launch_child(end):
+                        self.assertIsNotNone(_fixture_finish_owner(proc.pid, end, []))
+                        release_retired_birth()
+
                     with registration_lock:
                         created_pids.append(proc.pid)
                         pid_captured.set()
@@ -10040,15 +10705,15 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                                         group_processes.append(proc)
                                         group_ownership.register(proc, callback_owner,
                                                                  threading.current_thread(), cleaning=True)
-                                    _fixture_own_close(retirement, lambda: self.assertTrue(
-                                        reap_owned_group(proc, callback_owner, end)), "launch group wait")
+                                    _fixture_own_close(retirement, lambda: retire_launch_group(end),
+                                                       "launch group wait")
                                     _fixture_own_close(retirement, lambda: signal_owned_group(
                                         proc, callback_owner), "launch group stop")
                                 else:
                                     # No grant was attempted. Only this direct
                                     # child can exist and its birth pidfd is owned.
-                                    _fixture_own_close(retirement, lambda: self.assertIsNotNone(
-                                        _fixture_finish_owner(proc.pid, end, [])), "launch child wait")
+                                    _fixture_own_close(retirement, lambda: retire_launch_child(end),
+                                                       "launch child wait")
                                     _fixture_own_close(retirement, lambda: signal.pidfd_send_signal(
                                         pin, signal.SIGKILL), "launch child stop")
                                 _fixture_own_close(retirement, proc.start_owner.close, "launch start gate")
@@ -10069,6 +10734,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                             retired = reap_owned_group(proc, callback_owner, time.monotonic() + 2)
                             late_retirements.append((proc.pid, retired))
                             self.assertTrue(retired, "Late launch retirement missed the cutoff")
+                            release_retired_birth()
                             raise retired_launch
                     registration_done.set()
                     return proc
@@ -10095,6 +10761,18 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                             if pid == proved_descendant:
                                 self.assertEqual(observed[0], pid)
                                 exact_descendant_exits.append(pid)
+                        return observed
+
+                def observe_owned_descriptor_wait(pin, pid, options):
+                    self.assertEqual(options, os.WNOHANG)
+                    with registration_lock:
+                        self.assertEqual(created_pids, [pid])
+                        proc = next(proc for proc in group_processes if proc.pid == pid)
+                        observed = group_ownership.wait(
+                            proc, supervisor_owner, pid,
+                            lambda: original_group_descriptor_wait(pin, pid, options))
+                        if observed[0]:
+                            terminal_observations.append((observed[0], observed[1]))
                         return observed
 
                 def supervisor_now():
@@ -10136,6 +10814,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     with patch.object(self.api, "_launch_native", side_effect=capture_group_launch), \
                             patch.object(self.api, "_NATIVE_BOOTSTRAP", fixture_bootstrap), \
                             patch.object(self.api.os, "wait4", side_effect=observe_owned_wait4), \
+                            patch.object(self.api, "_wait_terminal_pidfd", side_effect=observe_owned_descriptor_wait), \
                             patch.object(signal, "pidfd_send_signal", side_effect=observe_signal), \
                             patch.object(self.api, "time", SimpleNamespace(
                                 monotonic=supervisor_now, sleep=time.sleep)), \
@@ -10212,7 +10891,8 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                                     os.kill(exited_pid, 0)
                             self.assertIn(leader_pid, group_ownership.retired_ids())
                             self.assertEqual(registered_processes(), ())
-                            group_receipt = json.loads((group_work / "group.stdout.receipt.json").read_text())
+                            group_receipt = self.command_receipt_evidence(
+                                group_work / "group.stdout.receipt.json", receipts)
                             self.assertEqual(group_receipt["status"], "PASS" if graceful_control else "FAIL")
                             self.assertNotIn("cleanup_failure", group_receipt)
                             if not graceful_control:
@@ -10238,7 +10918,8 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     self.assertEqual(group_results, [])
                     self.assertEqual(len(group_failures), 1)
                     self.assertIs(group_failures[0], retired_launch)
-                    retired_receipt = json.loads((group_work / "group.stdout.receipt.json").read_text())
+                    retired_receipt = self.command_receipt_evidence(
+                        group_work / "group.stdout.receipt.json", receipts)
                     self.assertEqual(retired_receipt["status"], "FAIL")
                     self.assertEqual(retired_receipt["diagnostic"], "native_execution_failed")
                     self.assertNotIn("cleanup_failure", retired_receipt)
@@ -11604,6 +12285,9 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                      "size_cleanup_denied", "deadline_cleanup_denied", "interrupted_commit",
                      "canonical_refusal_failure"):
             clock = [time.monotonic()]
+            initial_time = clock[0]
+            finalization_cutoff = initial_time + shared_deadline_seconds
+            terminal_admissions, write_admissions = [], []
             success_written = [False]
             failures = {"optional": 0, "cleanup": 0, "commit": 0, "canonical": 0}
 
@@ -11639,6 +12323,9 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 return stream
 
             def controlled_private_json(path, value, **kwargs):
+                write_admissions.append((path.name, clock[0]))
+                self.assertLess(clock[0], finalization_cutoff,
+                                "Finalization started diagnostic storage after its cutoff")
                 if path.name == "promotion-refusal.json" and mode == "optional_log_failure":
                     failures["optional"] += 1
                     raise OSError("Constructed auxiliary log failure")
@@ -11673,6 +12360,13 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     raise OSError("Constructed terminal seal failure")
                 return original_rename(src, dst, *args, **kwargs)
 
+            def controlled_save(workspace, result, started, **kwargs):
+                terminal_admissions.append((result.is_valid, clock[0], kwargs.get("deadline")))
+                self.assertEqual(kwargs.get("deadline"), finalization_cutoff)
+                self.assertLess(clock[0], finalization_cutoff,
+                                "Finalization started result or seal persistence after its cutoff")
+                return real_save_terminal(workspace, result, started, **kwargs)
+
             with self.subTest(finalization=mode), ExitStack() as stack:
                 stack.enter_context(patch.object(self.api, "_observe_resources", side_effect=observed_controls))
                 stack.enter_context(patch.object(self.api, "_command", side_effect=materialize_controls))
@@ -11686,6 +12380,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     stack.enter_context(patch.object(self.api, "_open_read", new=observe_payload_reads))
                     stack.enter_context(patch.object(self.api, "_rss", new=artifact_rss))
                 stack.enter_context(patch.object(self.api, "_private_json", side_effect=controlled_private_json))
+                stack.enter_context(patch.object(self.api, "_save_terminal", side_effect=controlled_save))
                 stack.enter_context(patch.object(self.api, "_owned_size", side_effect=controlled_owned_size))
                 stack.enter_context(patch.object(Path, "unlink", new=controlled_unlink))
                 stack.enter_context(patch.object(self.api.os, "rename", side_effect=controlled_rename))
@@ -11694,6 +12389,8 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     resources=self.unused_resources())
             workspace = control_workspaces[-1]
             exported = finalized.to_dict()
+            self.assertTrue(all(stamp < finalization_cutoff for _, stamp in write_admissions))
+            self.assertTrue(all(stamp < deadline for _, stamp, deadline in terminal_admissions))
             if mode == "success":
                 self.assertTrue(finalized.is_valid)
                 self.assertEqual(payload_reads, [("alignment.bam", len(bam)), ("alignment.bam.bai", len(bai))])
@@ -11739,39 +12436,54 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 self.assertEqual(len(final_artifacts), 2)
                 self.assertEqual(payload_reads, [], "Read a final payload before checking joint headroom")
                 self.assertEqual(exported["canonical_payload"]["diagnostics"], [{"code": "resource_limit_exceeded"}])
-            if mode in ("size_cleanup_denied", "deadline_cleanup_denied"):
-                self.assertGreater(failures["cleanup"], 0)
-                expected_code = ("resource_limit_exceeded" if mode == "size_cleanup_denied"
-                                 else "deadline_exceeded")
-                self.assertEqual(exported["canonical_payload"]["diagnostics"], [{"code": expected_code}])
-            elif mode == "canonical_refusal_failure":
-                self.assertEqual(failures["canonical"], 1)
+            if mode in ("late_deadline", "deadline_cleanup_denied", "optional_log_failure",
+                        "canonical_refusal_failure"):
+                self.assertGreaterEqual(clock[0], finalization_cutoff)
+                self.assertEqual(terminal_admissions, [(True, initial_time, finalization_cutoff)])
+                self.assertEqual(failures, {"optional": 0, "cleanup": 0, "commit": 0, "canonical": 0})
                 self.assertEqual(exported["canonical_payload"]["diagnostics"], [{"code": "deadline_exceeded"}])
+                # Both writes were admitted before expiry, but neither rename
+                # was admitted. Their exact pending bytes remain unqualified;
+                # exhausted refusal must not start rollback or rewrite them.
+                for name in ("result.json", "terminal.json", "promotion-refusal.json"):
+                    self.assertFalse((workspace / name).exists())
+                self.assertEqual({path.name for path in workspace.glob("*.pending")},
+                                 {"result.pending", "terminal.pending"})
+                pending_result = json.loads((workspace / "result.pending").read_bytes())
+                pending_terminal = json.loads((workspace / "terminal.pending").read_bytes())
+                self.assertEqual((pending_result["canonical_status"], pending_terminal["status"]),
+                                 ("VALID", "VALID"))
+                self.assertEqual(pending_terminal["result_sha256"], digest(canonical(pending_result)))
+                self.assertFalse(committed_valid(workspace))
+                self.assertFalse(list(workspace.glob("*.replacement")))
+            elif mode == "size_cleanup_denied":
+                self.assertGreater(failures["cleanup"], 0)
+                self.assertEqual(exported["canonical_payload"]["diagnostics"], [{"code": "resource_limit_exceeded"}])
             else:
                 self.assertEqual(json.loads((workspace / "result.json").read_text()), exported)
                 terminal = json.loads((workspace / "terminal.json").read_text())
                 self.assertEqual(terminal["status"], exported["canonical_status"])
                 self.assertEqual(terminal["result_sha256"], digest(finalized._canonical_json))
                 self.assertEqual(terminal["artifact_ids"], [item.artifact_id for item in finalized.artifacts])
-                if mode == "optional_log_failure":
-                    self.assertEqual(failures["optional"], 1)
-                    self.assertEqual(exported["canonical_payload"]["diagnostics"], [{"code": "deadline_exceeded"}])
-                elif mode == "late_size":
+                if mode == "late_size":
                     self.assertEqual(exported["canonical_payload"]["diagnostics"], [{"code": "resource_limit_exceeded"}])
-                elif mode == "late_deadline":
-                    self.assertEqual(exported["canonical_payload"]["diagnostics"], [{"code": "deadline_exceeded"}])
                 elif mode == "interrupted_commit":
                     self.assertEqual(failures["commit"], 1)
                 self.assertFalse(list(workspace.glob("*.replacement")))
 
 
-        # Denial of one uncommitted pending file must not prevent attempts
-        # on the other owned pending files or replace the initiating diagnostic.
+        # Exhausted finalization must not begin pending-file rollback. Retain
+        # both uncommitted documents without qualifying either as saved success.
         rollback_clock = [time.monotonic()]
+        rollback_cutoff = rollback_clock[0] + shared_deadline_seconds
         rollback_attempts, denied_pending = [], []
+        rollback_writes = []
         rollback_workspace = None
 
         def expire_after_pending(path, value, **kwargs):
+            rollback_writes.append((path.name, rollback_clock[0]))
+            self.assertLess(rollback_clock[0], rollback_cutoff,
+                            "Expired finalization attempted diagnostic persistence")
             original_private_json(path, value, **kwargs)
             if value.get("status") == "VALID":
                 rollback_clock[0] += shared_deadline_seconds + 1
@@ -11805,13 +12517,21 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
             self.assertEqual(rollback_result.artifacts, ())
             self.assertEqual(rollback_result.to_dict()["canonical_payload"]["diagnostics"],
                              [{"code": "deadline_exceeded"}])
-            self.assertEqual(denied_pending, ["result.pending"])
-            self.assertEqual(rollback_attempts, [
-                "terminal.json", "result.json", "result.pending", "terminal.pending",
-                "result.json.replacement", "terminal.json.replacement"])
+            self.assertGreaterEqual(rollback_clock[0], rollback_cutoff)
+            self.assertTrue(all(stamp < rollback_cutoff for _, stamp in rollback_writes))
+            self.assertEqual(denied_pending, [])
+            self.assertEqual(rollback_attempts, [])
             self.assertTrue((rollback_workspace / "result.pending").exists())
-            self.assertFalse((rollback_workspace / "terminal.pending").exists())
+            self.assertTrue((rollback_workspace / "terminal.pending").exists())
+            self.assertFalse((rollback_workspace / "result.json").exists())
             self.assertFalse((rollback_workspace / "terminal.json").exists())
+            self.assertFalse((rollback_workspace / "promotion-refusal.json").exists())
+            self.assertFalse(list(rollback_workspace.glob("*.replacement")))
+            pending_result = json.loads((rollback_workspace / "result.pending").read_bytes())
+            pending_terminal = json.loads((rollback_workspace / "terminal.pending").read_bytes())
+            self.assertEqual((pending_result["canonical_status"], pending_terminal["status"]),
+                             ("VALID", "VALID"))
+            self.assertEqual(pending_terminal["result_sha256"], digest(canonical(pending_result)))
             self.assertIsNone(sealed_success(rollback_workspace))
         finally:
             if rollback_workspace is not None:
@@ -11881,6 +12601,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 shared_cutoff = initial_time + shared_deadline_seconds
                 admitted_at, observed_deadlines = [], []
                 denied_result_unlinks, replacement_attempts = [], []
+                save_admissions, write_admissions = [], []
 
                 def timing_observation(resources, workspace, deadline, profiles):
                     observed_deadlines.append(("observation", deadline))
@@ -11895,6 +12616,9 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
 
                 def timing_save(workspace, result, started, *, replace=False,
                                 deadline=None, maximum=None):
+                    save_admissions.append((result.is_valid, clock[0], deadline))
+                    self.assertLess(clock[0], shared_cutoff,
+                                    "Expired finalization started refusal persistence")
                     if result.is_valid:
                         observed_deadlines.append(("terminal", deadline))
                     return original_save_terminal(
@@ -11921,6 +12645,9 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     return original_unlink(path, *args, **kwargs)
 
                 def timing_write(path, value, **kwargs):
+                    write_admissions.append((path.name, clock[0]))
+                    self.assertLess(clock[0], shared_cutoff,
+                                    "Expired finalization started diagnostic storage")
                     if kwargs.get("replace") and path.name == "result.json":
                         replacement_attempts.append(value["canonical_status"])
                     if mode == "workspace_becomes_readonly" and clock[0] > shared_cutoff:
@@ -11946,6 +12673,10 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                                  ["observation", "alignment", "sort", "index", "decode", "indexed", "terminal"])
                 self.assertTrue(all(deadline == shared_cutoff for _, deadline in observed_deadlines))
                 self.assertGreater(clock[0], shared_cutoff)
+                self.assertEqual(save_admissions, [(True, initial_time, shared_cutoff)])
+                self.assertTrue(all(stamp < shared_cutoff for _, stamp in write_admissions))
+                self.assertEqual(denied_result_unlinks, [])
+                self.assertEqual(replacement_attempts, [])
                 workspace = control_workspaces[-1]
                 exported = finalized.to_dict()
                 if mode == "terminal_rename_finishes_late":
@@ -11960,12 +12691,19 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     self.assertIsNone(sealed_success(workspace))
                     self.assertEqual(exported["canonical_payload"]["diagnostics"],
                                      [{"code": "deadline_exceeded"}])
-                if mode in ("result_unlink_denied", "workspace_becomes_readonly"):
-                    self.assertEqual(denied_result_unlinks, ["VALID"])
-                    self.assertEqual(replacement_attempts, ["INVALID"])
-                if mode == "workspace_becomes_readonly":
-                    self.assertEqual(json.loads((workspace / "result.json").read_bytes())["canonical_status"], "VALID")
+                    # The result rename completed before expiry; the final seal
+                    # was never admitted. These preserved VALID bytes are not
+                    # an accepted result and cannot qualify the failed API call.
+                    unsealed = json.loads((workspace / "result.json").read_bytes())
+                    pending_terminal = json.loads((workspace / "terminal.pending").read_bytes())
+                    self.assertEqual((unsealed["canonical_status"], pending_terminal["status"]),
+                                     ("VALID", "VALID"))
+                    self.assertEqual(pending_terminal["result_sha256"], digest(canonical(unsealed)))
                     self.assertFalse((workspace / "terminal.json").exists())
+                    self.assertFalse((workspace / "result.pending").exists())
+                    self.assertFalse((workspace / "promotion-refusal.json").exists())
+                    self.assertFalse(list(workspace.glob("*.replacement")))
+                    self.assertFalse(committed_valid(workspace))
                     continue
                 self.assertEqual(json.loads((workspace / "result.json").read_text()), exported)
                 terminal = json.loads((workspace / "terminal.json").read_text())
