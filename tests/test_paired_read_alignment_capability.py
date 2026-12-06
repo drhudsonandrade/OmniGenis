@@ -5747,6 +5747,86 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
     def test_group_cleanup_and_pipe_close_preserve_first_cancellation(self):
         importlib.import_module("queue")
         receipts = self.capture_command_receipts()
+        for boundary in ("before_publication", "after_publication", "acquired_lock"):
+            with self.subTest(reservation=boundary), ExitStack() as mocks:
+                work = self.work / ("custody-" + boundary)
+                work.mkdir()
+                first = KeyboardInterrupt("reservation handoff")
+                owners = []
+                original_reserve = self.api._reserve_native_custody
+
+                def reserve(owner):
+                    owners.append(owner)
+                    if boundary == "before_publication":
+                        raise first
+                    original_reserve(owner)
+                    if boundary == "after_publication":
+                        raise first
+
+                mocks.enter_context(patch.object(self.api, "_reserve_native_custody", side_effect=reserve))
+                mocks.enter_context(patch.object(self.api, "_launch_native",
+                    side_effect=AssertionError("Reservation cancellation must precede native launch")))
+                stores_before = self.api._store_command_receipt.call_count
+                with self.mocked_native_custody() as case, ExitStack() as handoff:
+                    lock = self.api._NATIVE_CUSTODY_LOCK
+                    releases = []
+                    if boundary == "acquired_lock":
+                        self.assertIs(threading.current_thread(), threading.main_thread())
+
+                        handler_errors = [ValueError("reservation handoff ordinary failure"), first]
+
+                        def previous_handler(signum, frame):
+                            raise handler_errors.pop(0)
+
+                        handlers = [previous_handler]
+
+                        def set_handler(signum, handler):
+                            self.assertEqual(signum, signal.SIGINT)
+                            previous, handlers[0] = handlers[0], handler
+                            return previous
+
+                        class AcquiredLock:
+                            def acquire(_, *, blocking):
+                                self.assertFalse(blocking)
+                                acquired = lock.acquire(blocking=False)
+                                if acquired:
+                                    # Invoke only the constructed handler slot;
+                                    # no process receives a real signal here.
+                                    handlers[0](signal.SIGINT, None)
+                                return acquired
+
+                            def release(_):
+                                releases.append("released")
+                                lock.release()
+                                handlers[0](signal.SIGINT, None)
+
+                        handoff.enter_context(patch.object(self.api, "_NATIVE_CUSTODY_LOCK", new=AcquiredLock()))
+                        handoff.enter_context(patch.object(signal, "getsignal", side_effect=lambda _: handlers[0]))
+                        handoff.enter_context(patch.object(signal, "signal", side_effect=set_handler))
+                    with self.assertRaises(KeyboardInterrupt) as caught:
+                        self.api._run_native([sys.executable, "-c", "pass"], cwd=work,
+                            deadline=time.monotonic() + 3, limits=self.small_limits(),
+                            stdout_path=work/"out", stderr_path=work/"err")
+                    self.assertIs(caught.exception, first)
+                    self.assertEqual(len(owners), 1)
+                    owner = owners[0]
+                    self.assertFalse(owner.active)
+                    self.assertTrue(owner.releasable())
+                    self.assertIsNone(owner.birth_owner[0])
+                    self.assertIsNone(owner.proc)
+                    self.assertIsNone(owner.output)
+                    self.assertEqual(case.outputs, [])
+                    case.launcher.assert_not_called()
+                    self.assertIs(case.slot[0], None if boundary == "before_publication" else owner)
+                    self.assertTrue(lock.acquire(blocking=False), "Reservation must release its constructed lock")
+                    lock.release()
+                    if boundary == "acquired_lock":
+                        self.assertEqual(releases, ["released"])
+                        self.assertEqual(handler_errors, [])
+                        self.assertIs(handlers[0], previous_handler)
+                self.assertEqual(self.api._store_command_receipt.call_count,
+                                 stores_before + (boundary != "before_publication"))
+
         class Guard:
             executable_fd, loader_fd = 71, 72
 
@@ -5820,6 +5900,9 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 work = self.work / ("command-output-close-" + str(self.counter))
                 work.mkdir()
                 attempts = []
+                delayed_close = selected == "err" and isinstance(body, self.api._Failure)
+                close_entered, release_close = threading.Event(), threading.Event()
+                stop_seen, completion_observed = [False], [False]
                 real_open = Path.open
                 real_selector = self.api.selectors.DefaultSelector
 
@@ -5843,6 +5926,9 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                     def close(stream):
                         attempts.append(stream.role)
                         stream.raw.close()
+                        if delayed_close and stream.role == "err":
+                            close_entered.set()
+                            self.assertTrue(release_close.wait(1), "Fixture close publication must be released")
                         if stream.role in faults:
                             raise faults[stream.role]
 
@@ -5854,18 +5940,33 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
 
                 def completed_close_owner(*args, **kwargs):
                     output = real_output_owner(*args, **kwargs)
-                    original_stop = output.stop
+                    original_stop, original_done = output.stop, output.done.is_set
+
+                    def observe_completion():
+                        if delayed_close and stop_seen[0] and not completion_observed[0]:
+                            completion_observed[0] = True
+                            # Publish the actual close fault at this constructed
+                            # completion observation, after any earlier poll.
+                            release_close.set()
+                            self.assertTrue(output.done.wait(1))
+                            output.thread.join(timeout=1)
+                            self.assertFalse(output.thread.is_alive())
+                        return original_done()
 
                     def stop():
-                        # Make these nonblocking, mocked close faults available
-                        # at the synchronous finalization observation. Production
-                        # refusal does not wait for or cross-close its writer.
+                        # Fixture-only ordering of nonblocking file closes.
+                        # Production refusal neither waits nor cross-closes.
                         original_stop()
+                        if delayed_close and not stop_seen[0]:
+                            stop_seen[0] = True
+                            self.assertTrue(close_entered.wait(1))
+                            return
                         self.assertTrue(output.done.wait(1))
                         output.thread.join(timeout=1)
                         self.assertFalse(output.thread.is_alive())
 
                     output.stop = stop
+                    output.done.is_set = observe_completion
                     return output
 
                 stream = SimpleNamespace(fileno=lambda: -1, close=lambda: None)
@@ -5901,6 +6002,10 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                     self.assertIs(caught.exception.__cause__ or caught.exception.__context__, body)
                 self.assertCountEqual(attempts, ["selector", "err", "out"])
                 self.assertEqual(len(attempts), 3)
+                if delayed_close:
+                    self.assertTrue(stop_seen[0])
+                    self.assertTrue(completion_observed[0])
+                    self.assertTrue(release_close.is_set())
                 receipt = self.command_receipt_evidence(work / "out.receipt.json", receipts)
                 self.assertEqual(receipt["status"], "FAIL")
                 self.assertEqual(receipt["diagnostic"], body.code if isinstance(body, self.api._Failure)
@@ -5932,11 +6037,20 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 # same context. Independent constructed cases alone isolate it.
                 retained = case.slot[0]
                 self.assertFalse(retained.retirement_verified)
+                receipt_path = work / "out.receipt.json"
+                first_observation = receipts[receipt_path]
+                first_receipt_bytes = canonical(first_observation.receipt)
+                first_saved_bytes = receipt_path.read_bytes() if receipt_path.exists() else None
+                stores_before = self.api._store_command_receipt.call_count
                 with self.assertRaises(self.api._Failure) as refused:
                     self.api._run_native([sys.executable, '-c', 'pass'], cwd=work, deadline=130,
                         limits=self.small_limits(), stdout_path=work/'out', stderr_path=work/'err')
                 self.assertEqual(refused.exception.code, 'resource_unavailable')
                 self.assertIs(case.slot[0], retained)
+                self.assertEqual(self.api._store_command_receipt.call_count, stores_before)
+                self.assertIs(receipts[receipt_path], first_observation)
+                self.assertEqual(canonical(first_observation.receipt), first_receipt_bytes)
+                self.assertEqual(receipt_path.read_bytes() if receipt_path.exists() else None, first_saved_bytes)
                 case.launcher.assert_called_once()
                 self.assertEqual(len(case.outputs), 1)
             self.assertIs(caught.exception, cancellation)
@@ -7712,6 +7826,23 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
             self.assertEqual(binding["required_seals"], 15)
             self.assertEqual(receipt["pass_fds"], [row["fd"], targets[name]])
 
+    def assert_native_control_retired(self):
+        """Bound fixture sequencing without clearing or retiring native custody."""
+        owner = self.api._NATIVE_CUSTODY_SLOT[0]
+        self.assertIs(type(owner), self.api._NativeCustody)
+        self.assertEqual(owner.owner_pid, os.getpid())
+        self.assertFalse(owner.active)
+        output = owner.output
+        if output is not None:
+            self.assertTrue(output.done.wait(1), "Refused command writer did not finish")
+            if output.thread.ident is not None:
+                output.thread.join(timeout=1)
+            self.assertFalse(output.thread.is_alive())
+            self.assertTrue(output.resources_closed)
+            self.assertTrue(all(stream.closed for stream in output.streams.values()))
+        self.assertIs(self.api._NATIVE_CUSTODY_SLOT[0], owner)
+        self.assertTrue(owner.releasable(), "Refused command custody is not retired")
+
     @unittest.skipUnless(os.environ.get("OMNIGENIS_QUALIFY_PINNED_RUNTIME") == "1",
                          "Set OMNIGENIS_QUALIFY_PINNED_RUNTIME=1 to qualify the pinned loader and libc")
     def test_t09b_owned_nonzero_exit_refuses(self):
@@ -7721,6 +7852,7 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
         self.failure("native_execution_failed",
                      lambda: self.run_small("raise SystemExit(7)", self.small_limits()))
         self.assertTrue((self.work / "child.stderr").exists())
+        self.assert_native_control_retired()
 
         receipt, work = self.run_runtime_fixture(guard)
         binding = receipt["runtime_binding"]
@@ -7744,14 +7876,17 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
         self.failure("executor_identity_mismatch", lambda: self.run_runtime_fixture(
             self.api._RuntimeGuard(guard.loader_fd, guard.executable_fd, guard.executable,
                                    tuple(libraries), guard.profile_digest), label="wrong-library"))
+        self.assert_native_control_retired()
         self.failure("executor_identity_mismatch", lambda: self.run_runtime_fixture(
             self.api._RuntimeGuard(guard.loader_fd, guard.executable_fd, guard.executable,
                                    guard.libraries[:1], guard.profile_digest), label="missing-library"))
+        self.assert_native_control_retired()
         profile = json.loads((ROOT / "resources/executor-profiles/bwa-mem2-2.3-sse41-samtools-1.25-v1.json").read_text())
         extra = next(row for row in profile["runtime_libraries"] if row["soname"] == "libz.so.1")
         self.failure("executor_identity_mismatch", lambda: self.run_runtime_fixture(
             self.api._RuntimeGuard(guard.loader_fd, guard.executable_fd, guard.executable,
                                    (*guard.libraries, extra), guard.profile_digest), label="extra-library"))
+        self.assert_native_control_retired()
 
         # Redirect only this owned child to a private altered libc image.
         # Appended bytes leave its ELF segments readable but change identity.
@@ -7772,6 +7907,7 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
         with patch.object(self.api, "_NATIVE_BOOTSTRAP", redirected_bootstrap):
             self.failure("executor_identity_mismatch",
                          lambda: self.run_runtime_fixture(guard, label="redirected-cohort"))
+            self.assert_native_control_retired()
         refusal_path = self.work / f"redirected-cohort-{self.counter}" / "child.stdout.receipt.json"
         refusal = json.loads(refusal_path.read_text())
         self.assertEqual(refusal["status"], "FAIL")
@@ -7802,6 +7938,7 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
                 patch.object(self.api, "_launch_native", side_effect=capture_child):
             self.failure("executor_unavailable",
                          lambda: self.run_runtime_fixture(guard, label="trace-unavailable"))
+            self.assert_native_control_retired()
         self.assertEqual(len(child_pids), 1)
         for pid in child_pids:
             with self.assertRaises(ProcessLookupError):
@@ -7870,6 +8007,7 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
                         self.assertEqual(receipt["status"], "PASS")
                     else:
                         self.failure("deadline_exceeded", run_verified)
+                        self.assert_native_control_retired()
                 self.assertEqual(len(completed), 1)
                 if mode.startswith("rss_"):
                     self.assertFalse(rss_armed[0])
@@ -7893,6 +8031,7 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
             self.failure("deadline_exceeded",
                          lambda: self.run_runtime_fixture(sleep_guard, label="traced-deadline",
                                                           wall=1, arguments=("30",)))
+            self.assert_native_control_retired()
         self.assertEqual(len(child_pids), 1)
         with self.assertRaises(ProcessLookupError):
             os.kill(child_pids[0], 0)

@@ -796,7 +796,7 @@
     "bases": "Map every digest byte b to ACGT[b & 3], concatenate and take the first 50000 bases.",
     "block": "sha256(seed + ASCII colon + decimal zero-based block number)",
     "line_ending": "LF",
-    "pair_start0": "600 + 311 * zero-based pair ordinal",
+    "pair_start0": "600 + 311 * zero-based pair ordinal. R1 uses the forward-reference slice at r1_start0; R2 uses the reverse complement of the forward-reference slice at r2_start0. Both slices contain read_bases bases, as implemented by make_pair_at in tests/test_paired_read_alignment_capability.py.",
     "quality_phred": "(7 * zero-based base ordinal + zero-based pair ordinal + mate number) % 41",
     "seed": "OmniGenis synthetic alignment unit reference v1"
   },

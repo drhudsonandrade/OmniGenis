@@ -1960,18 +1960,56 @@ class _NativeCustody:
         return failures
 
 
-def _reserve_native_custody():
-    _require(_NATIVE_CUSTODY_LOCK.acquire(blocking=False), "resource_unavailable")
+def _reserve_native_custody(custody):
+    # The caller already owns this object inside its cleanup scope. Defer the
+    # supported main-thread SIGINT handler across nonblocking acquisition,
+    # publication and release so an interrupt cannot strand the acquired lock.
+    previous_handler = signal.getsignal(signal.SIGINT)
+    defer = threading.current_thread() is threading.main_thread() and callable(previous_handler)
+    acquired = False
+    pending, initiating = None, None
+
+    def defer_interrupt(signum, frame):
+        nonlocal pending
+        try:
+            previous_handler(signum, frame)
+        except BaseException as error:
+            if pending is None or (isinstance(error, (KeyboardInterrupt, SystemExit))
+                                   and not isinstance(pending, (KeyboardInterrupt, SystemExit))):
+                pending = error
+
     try:
+        if defer:
+            signal.signal(signal.SIGINT, defer_interrupt)
+        acquired = _NATIVE_CUSTODY_LOCK.acquire(blocking=False)
+        _require(acquired, "resource_unavailable")
         previous = _NATIVE_CUSTODY_SLOT[0]
         if previous is not None and previous.releasable():
             _NATIVE_CUSTODY_SLOT[0] = None
         _require(_NATIVE_CUSTODY_SLOT[0] is None, "resource_unavailable")
-        custody = _NativeCustody()
         _NATIVE_CUSTODY_SLOT[0] = custody
-        return custody
+    except BaseException as error:
+        initiating = (pending if pending is not None
+                      and (isinstance(pending, (KeyboardInterrupt, SystemExit))
+                           or not isinstance(error, (KeyboardInterrupt, SystemExit))) else error)
+        raise
     finally:
-        _NATIVE_CUSTODY_LOCK.release()
+        failures = []
+        if acquired:
+            try:
+                _NATIVE_CUSTODY_LOCK.release()
+            except BaseException as error:
+                failures.append(("custody_lock_release", error))
+        if defer:
+            try:
+                signal.signal(signal.SIGINT, previous_handler)
+            except BaseException as error:
+                failures.append(("custody_signal_restore", error))
+        target = (initiating if isinstance(initiating, (KeyboardInterrupt, SystemExit))
+                  else pending if pending is not None else initiating)
+        _finish_cleanup(target, failures)
+        if target is not None:
+            raise target
 
 
 class _NativeWorkspaceProbe:
@@ -2498,7 +2536,9 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
     # Reserve additional owner/queue bookkeeping without claiming an
     # allocator, thread-stack or physical-RSS measurement.
     _array_budget(1048576, effective_deadline)
-    custody = _reserve_native_custody()
+    # Construction acquires no native resources and does not publish the slot.
+    # Keep this exact owner available before entering reservation's handoff.
+    custody = _NativeCustody()
     birth_owner = custody.birth_owner
     output = None
     accepted_output = {"stdout_bytes": 0, "stderr_bytes": 0}
@@ -2739,6 +2779,7 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                       "trace" if runtime_guard is not None else "plain", *execution_argv]
 
     try:
+        _reserve_native_custody(custody)
         if runtime_guard is not None:
             trace = _RuntimeTrace(runtime_guard, effective_deadline)
             custody.trace = trace
@@ -3156,6 +3197,10 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
         initiating_error = _Failure(diagnostic)
         raise initiating_error from None
     finally:
+        # A refused reservation acquired no command resources and must not
+        # overwrite the receipt of the owner that still holds this slot.
+        # Observe identity before finish() permits a later owner to replace it.
+        published_custody = _NATIVE_CUSTODY_SLOT[0] is custody
         active_error = initiating_error
         # An interruption during group cleanup may already be unwinding this
         # command. A successful command can run inside an unrelated caller's except.
@@ -3203,11 +3248,15 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     if active_error is None and finalization_error is None:
                         finalization_error = cleanup_error
         if output is not None:
+            # Completion publishes the final error and close records. Observe
+            # it once before polling so the same observation governs all three;
+            # an unfinished writer is never awaited by this refusal path.
+            output_done = output.done.is_set()
             output_error, written, _ = output.poll()
             receipt.update(written)
             receipt["output_transfer"] = {
-                "complete": output.done.is_set() and output.success,
-                "resources_closed": output.done.is_set() and output.resources_closed,
+                "complete": output_done and output.success,
+                "resources_closed": output_done and output.resources_closed,
             }
             if output_error is not None:
                 receipt["status"] = "FAIL"
@@ -3216,10 +3265,12 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     cleanup_cancellation = output_error
                 if active_error is None and finalization_error is None:
                     finalization_error = output_error
-            if output.done.is_set():
+            if output_done:
                 for stage, close_error in output.close_failures:
                     note_cleanup_failure(stage, close_error)
-            if not output.done.is_set() or not output.resources_closed:
+                    if isinstance(close_error, (KeyboardInterrupt, SystemExit)) and cleanup_cancellation is None:
+                        cleanup_cancellation = close_error
+            if not output_done or not output.resources_closed:
                 receipt["status"] = "FAIL"
                 receipt.setdefault("diagnostic", "native_execution_failed")
         try:
@@ -3272,12 +3323,13 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
         try:
             # Leave room for the command and its final retirement evidence. A
             # bounded number of rows can still exceed the remaining byte budget.
-            while cleanup_errors and len(_canonical(receipt)) + 1 > _MAX_PRIVATE_JSON_BYTES:
-                cleanup_errors.pop()
-                omitted_errors += 1
-                receipt["cleanup_failure"]["omitted_errors"] = omitted_errors
-            _store_command_receipt(stdout_path.with_name(stdout_path.name + ".receipt.json"),
-                                   receipt, effective_deadline)
+            if published_custody:
+                while cleanup_errors and len(_canonical(receipt)) + 1 > _MAX_PRIVATE_JSON_BYTES:
+                    cleanup_errors.pop()
+                    omitted_errors += 1
+                    receipt["cleanup_failure"]["omitted_errors"] = omitted_errors
+                _store_command_receipt(stdout_path.with_name(stdout_path.name + ".receipt.json"),
+                                       receipt, effective_deadline)
         except BaseException as storage_error:
             if preserved_error is None or (
                     isinstance(storage_error, (KeyboardInterrupt, SystemExit)) and first_cancellation is None):
