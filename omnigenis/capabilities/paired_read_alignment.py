@@ -661,6 +661,9 @@ def _snapshot_inputs(r1: bytes, r2: bytes, input_profile: dict,
                      "input_identity_changed")
             identities.append(identity)
         expected, source, ordered = Counter(), defaultdict(set), [[], []]
+        pointer = struct.calcsize("@P")
+        row_storage = 3 * sys.getsizeof(()) + 8 * pointer + sys.getsizeof(accepted["pair_count"] * 2)
+        source_set_bytes = sys.getsizeof(set())
         for mate, data in enumerate((r1, r2), 1):
             stream = io.BytesIO(data)
             while True:
@@ -673,13 +676,23 @@ def _snapshot_inputs(r1: bytes, r2: bytes, input_profile: dict,
                 seq, qual = seq.rstrip(b"\r\n"), qual.rstrip(b"\r\n")
                 _require(separator.rstrip(b"\r\n") == b"+" and 0 < len(seq) <= MAX_READ_BASES
                          and len(seq) == len(qual) and 0 < len(qname) <= 254, "input_identity_changed")
+                # Current read bytes and old containers remain live. Admit the
+                # row/key/value tuples, count, and possible replacement storage
+                # before any insertion; the largest set also covers a new key.
+                list_growth = sys.getsizeof(ordered[mate - 1]) + 2 * (len(ordered[mate - 1]) + 1) * pointer
+                _array_budget(_payload_pages(row_storage)
+                              + 4 * _payload_pages(sys.getsizeof(expected))
+                              + 4 * _payload_pages(sys.getsizeof(source))
+                              + 4 * _payload_pages(source_set_bytes)
+                              + _payload_pages(list_growth), deadline)
                 row = (qname, mate, seq, qual)
                 expected[row] += 1
                 ordered[mate - 1].append(row)
-                source[(qname, mate)].add((seq, qual))
+                variants = source[(qname, mate)]
+                variants.add((seq, qual))
+                source_set_bytes = max(source_set_bytes, sys.getsizeof(variants))
         _require(sum(expected.values()) == accepted["pair_count"] * 2
                  and all(len(rows) == accepted["pair_count"] for rows in ordered), "input_identity_changed")
-        pointer = struct.calcsize("@P")
         value_bytes, largest_value = 0, 0
         _remaining(deadline)
         for variants in source.values():
@@ -1939,15 +1952,11 @@ class _NativeCustody:
         elif trace is not None:
             self.trace_closed = False
 
-        # A failed publication leaves this slot active and quarantined. No
-        # blocking lock acquisition is added to the cleanup path.
-        if _NATIVE_CUSTODY_LOCK.acquire(blocking=False):
-            try:
-                self.active = False
-            finally:
-                _NATIVE_CUSTODY_LOCK.release()
-        else:
-            failures.append(("custody_publication", _Failure("native_execution_failed")))
+        # Only this command publishes its terminal owner state. Reservation
+        # and slot replacement remain serialized separately; contention there
+        # cannot keep an otherwise completed owner permanently active.
+        # releasable() still requires every retirement and closure proof.
+        self.active = False
         return failures
 
 
@@ -2103,6 +2112,7 @@ class _NativeOutputOwner:
         self._failure_record, self._close_records = None, ()
         self._pending_error, self._close_pending = None, ()
         self.success = self.resources_closed = False
+        self._start_attempted = False
         # Daemon designation is not the custody mechanism. The pre-reserved
         # module slot owns this object until explicit completion and closure.
         # A stalled worker consumes that one slot; another one is not started.
@@ -2147,10 +2157,47 @@ class _NativeOutputOwner:
                 raise target
 
     def start(self):
+        _require(not self._start_attempted and not self.done.is_set()
+                 and self.probe.capture_complete, "native_execution_failed")
+        # Publish before entering Thread.start(): it may create a thread and
+        # then raise before returning. No exception or not-alive observation
+        # is treated as proof that a writer was never created.
+        self._start_attempted = True
         self.thread.start()
+
+    def _close_unstarted(self):
+        _require(not self._start_attempted and not self.streams
+                 and not self.ready.is_set(), "native_execution_failed")
+        if self.done.is_set():
+            return
+        # No writer-start boundary was entered, so this command still owns
+        # the partially captured descriptors exclusively. close() records each
+        # attempted number once; a failed/ambiguous close keeps custody.
+        failures = self.probe.close()
+        # A capture exception can occur after duplication but before its
+        # number is recorded. Closing the known list does not prove that all
+        # acquired descriptors were accounted for; incomplete capture remains
+        # quarantined even when every recorded close returned successfully.
+        self.resources_closed = self.probe.closed and self.probe.capture_complete
+        selected = None
+        for _, error in failures:
+            if selected is None or (isinstance(error, (KeyboardInterrupt, SystemExit))
+                                     and not isinstance(selected, (KeyboardInterrupt, SystemExit))):
+                selected = error
+        with self._state_lock:
+            self._failure_record = self._record(selected) if selected is not None else None
+            self._pending_error = selected
+            self._close_records = tuple((stage, self._record(error), id(error))
+                                        for stage, error in failures)
+            self._close_pending = tuple(failures)
+        # This is failed-start completion, never successful output. A partial
+        # close cannot satisfy the resources_closed admission predicate.
+        self.done.set()
 
     def stop(self):
         self._stop.set()
+        if not self._start_attempted:
+            self._close_unstarted()
 
     def request_finish(self):
         self._finish.set()
@@ -2354,8 +2401,6 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
     _require(cwd.is_absolute() and cwd.resolve() == cwd and cwd.is_dir()
              and cwd in stdout_path.parents and cwd in stderr_path.parents
              and stdout_path != stderr_path, "resource_unavailable")
-    _require(_owned_size(cwd, index_view=index_view) <= limits.disk_bytes
-             and shutil.disk_usage(cwd).free >= limits.free_disk_bytes, "resource_limit_exceeded")
     _require(execution_role in ("LOCAL_CONTROL", "DISCOVERY_ONLY", "SCIENTIFIC_EXECUTOR"),
              "executor_identity_mismatch")
     try:

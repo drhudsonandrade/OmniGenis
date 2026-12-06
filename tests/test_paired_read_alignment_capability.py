@@ -2455,6 +2455,106 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
         self.work = Path(self.temporary.name)
         self.counter = 0
 
+    @contextmanager
+    def mocked_native_custody(self):
+        """Isolate only a constructed launcher; never clear a native birth."""
+        launcher = self.api._launch_native
+        self.assertIsInstance(launcher, unittest.mock.Mock)
+        self.assertIsNone(launcher._mock_wraps)
+        original_slot, original_lock = self.api._NATIVE_CUSTODY_SLOT, self.api._NATIVE_CUSTODY_LOCK
+        original_owner = self.api._NativeOutputOwner
+        self.assertTrue(original_lock.acquire(blocking=False), "Original custody is being updated")
+        try:
+            previous = original_slot[0]
+            if previous is not None:
+                self.assertIs(type(previous), self.api._NativeCustody, "Unknown original custody remains visible")
+                # The same production predicate admits completed native metadata.
+                # Incomplete native work is never hidden behind constructed state.
+                self.assertTrue(previous.releasable(), "Incomplete original custody remains visible")
+            slot, output_owners, forbidden = [None], [], []
+            born = [False]
+
+            def deny_native_operation(name):
+                def denied(*args, **kwargs):
+                    forbidden.append(name)
+                    raise AssertionError("A constructed custody case cannot call " + name)
+                return denied
+
+            def launch(*args, **kwargs):
+                birth = kwargs["birth_owner"]
+                self.assertIsNone(birth[0])
+                try:
+                    result = launcher(*args, **kwargs)
+                    self.assertIs(type(result), SimpleNamespace,
+                                  "Only the explicit synthetic child shape is admitted")
+                    return result
+                finally:
+                    born[0] = born[0] or birth[0] is not None
+                    self.assertIsNone(birth[0], "Never discard a published native birth")
+
+            def observe_output(*args, **kwargs):
+                output = original_owner(*args, **kwargs)
+                output_owners.append(output)
+                return output
+
+            # Every call site primes queue before its clock patches. This context
+            # enters inside those patches, so its cleanup runs before restoration.
+            with ExitStack() as guards:
+                guards.enter_context(patch.object(self.api, "_load_native_spawn", side_effect=deny_native_operation("_load_native_spawn")))
+                guards.enter_context(patch.object(self.api, "_launch_native", new=launch))
+                guards.enter_context(patch.object(self.api, "_NativeOutputOwner", side_effect=observe_output))
+                guards.enter_context(patch.object(os, "fork", side_effect=deny_native_operation("os.fork")))
+                guards.enter_context(patch.object(subprocess, "Popen", side_effect=deny_native_operation("subprocess.Popen")))
+                for name in ("posix_spawn", "posix_spawnp"):
+                    if hasattr(os, name):
+                        guards.enter_context(patch.object(os, name, side_effect=deny_native_operation("os." + name)))
+                for label, target, names in (
+                        ("os", os, ("waitpid", "waitid", "wait4", "pidfd_open", "getpgid", "kill", "killpg")),
+                        ("signal", signal, ("pidfd_send_signal",)),
+                        ("api", self.api, ("_signal_group", "_group_usage", "_wait_terminal_pidfd"))):
+                    for name in names:
+                        operation = getattr(target, name)
+                        if not isinstance(operation, unittest.mock.Mock) or operation._mock_wraps is not None:
+                            guards.enter_context(patch.object(target, name, side_effect=deny_native_operation(label + "." + name)))
+                trace_factory = self.api._RuntimeTrace
+                trace_target = (trace_factory._mock_return_value if isinstance(trace_factory, unittest.mock.Mock)
+                                else trace_factory)
+                if trace_target is not unittest.mock.DEFAULT and hasattr(trace_target, "_ptrace"):
+                    operation = trace_target._ptrace
+                    if not isinstance(operation, unittest.mock.Mock) or operation._mock_wraps is not None:
+                        guards.enter_context(patch.object(trace_target, "_ptrace", side_effect=deny_native_operation("trace._ptrace")))
+                self.api._NATIVE_CUSTODY_SLOT = slot
+                self.api._NATIVE_CUSTODY_LOCK = threading.Lock()
+                try:
+                    yield SimpleNamespace(slot=slot, outputs=output_owners, launcher=launcher)
+                finally:
+                    # These are bounded, nonblocking constructed output files.
+                    # Failure to observe completion leaves this slot in place.
+                    for output in output_owners:
+                        output.stop()
+                        self.assertTrue(output.done.wait(1),
+                                        "Constructed output must finish before mock restoration")
+                        if output.thread.ident is not None:
+                            output.thread.join(timeout=1)
+                        self.assertFalse(output.thread.is_alive())
+                        self.assertTrue(all(stream.closed for stream in output.streams.values()))
+                    current = slot[0]
+                    self.assertFalse(born[0])
+                    if current is not None:
+                        self.assertIs(type(current), self.api._NativeCustody)
+                        self.assertIsNone(current.birth_owner[0])
+                        self.assertTrue(current.proc is None or type(current.proc) is SimpleNamespace)
+                    self.assertEqual(forbidden, [], "A refused native operation must not be hidden by product cleanup")
+                    self.assertIs(self.api._NATIVE_CUSTODY_SLOT, slot)
+                    self.api._NATIVE_CUSTODY_SLOT = original_slot
+                    self.api._NATIVE_CUSTODY_LOCK = original_lock
+        finally:
+            original_lock.release()
+
+    def run_mocked_native(self, *args, **kwargs):
+        with self.mocked_native_custody():
+            return self.api._run_native(*args, **kwargs)
+
     def snapshot(self, r1=None, r2=None, *, profile=None):
         if r1 is None:
             r1, r2 = fixture_pair()
@@ -3328,6 +3428,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 self.assertIn('_ObservedResources.index_close: '+type(expected).__name__, expected.__notes__)
 
     def test_receipt_storage_preserves_an_earlier_cancellation(self):
+        importlib.import_module("queue")
         for early in (True,False):
             with self.subTest(early=early), tempfile.TemporaryDirectory() as d:
                 w=Path(d).resolve()
@@ -3336,13 +3437,14 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 with patch.object(self.api,"_launch_native",side_effect=original), \
                      patch.object(self.api,"_private_json",side_effect=storage):
                     with self.assertRaises(SystemExit if early else KeyboardInterrupt) as caught:
-                        self.api._run_native([sys.executable,"-B","-c","pass"],cwd=w,deadline=time.monotonic()+5,
+                        self.run_mocked_native([sys.executable,"-B","-c","pass"],cwd=w,deadline=time.monotonic()+5,
                             limits=self.small_limits(),stdout_path=w/"out",stderr_path=w/"err")
                 self.assertIs(caught.exception,original if early else storage)
                 if early:
                     self.assertIn("_run_native.receipt: KeyboardInterrupt",original.__notes__)
 
     def test_traced_retirement_survives_interrupted_pause(self):
+        importlib.import_module("queue")
         receipts = self.capture_command_receipts()
         class Guard:
             executable_fd, loader_fd = 71, 72
@@ -3361,6 +3463,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 mocks.enter_context(patch.object(trace, 'close'))
                 mocks.enter_context(patch.object(self.api, '_RuntimeGuard', Guard))
                 mocks.enter_context(patch.object(self.api, '_RuntimeTrace', return_value=trace))
+                mocks.enter_context(patch.object(os, "pidfd_open", side_effect=ProcessLookupError))
                 mocks.enter_context(patch.object(self.api.fcntl, 'fcntl', return_value=255))
                 primary = KeyboardInterrupt()
                 clock, pauses, waits = [100], [], []
@@ -3403,7 +3506,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                      patch.object(self.api.os, 'kill') as signal_tid, patch.object(trace, '_wait_owned', side_effect=wait), \
                      patch.object(self.api.time, 'monotonic', side_effect=lambda: clock[0]), \
                      patch.object(self.api.time, 'sleep', side_effect=pause), self.assertRaises(KeyboardInterrupt) as caught:
-                    self.api._run_native(['/proc/self/fd/71'], cwd=work, deadline=105, limits=self.small_limits(),
+                    self.run_mocked_native(['/proc/self/fd/71'], cwd=work, deadline=105, limits=self.small_limits(),
                                          stdout_path=work/'out', stderr_path=work/'err', runtime_guard=Guard())
                 self.assertIs(caught.exception, primary)
                 receipt = self.command_receipt_evidence(work / "out.receipt.json", receipts)
@@ -3456,6 +3559,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 mocks.enter_context(patch.object(self.api, '_RuntimeGuard', Guard))
                 mocks.enter_context(patch.object(self.api.fcntl, 'fcntl', return_value=255))
                 mocks.enter_context(patch.object(self.api, '_RuntimeTrace', return_value=trace))
+                mocks.enter_context(patch.object(os, "pidfd_open", side_effect=ProcessLookupError))
                 registered = mocks.enter_context(patch.object(trace, 'start', side_effect=start))
                 mocks.enter_context(patch.object(trace, 'receipt', side_effect=lambda: {
                     'tracees_created': trace.created_tracees, 'remaining_tracees': len(trace.tids)}))
@@ -3466,7 +3570,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 wait = mocks.enter_context(patch.object(trace, '_wait_owned', side_effect=[
                     (pid, signal.SIGKILL, usage), ChildProcessError()]))
                 with self.assertRaises(KeyboardInterrupt) as caught:
-                    self.api._run_native(['/proc/self/fd/71'], cwd=work, deadline=time.monotonic()+5,
+                    self.run_mocked_native(['/proc/self/fd/71'], cwd=work, deadline=time.monotonic()+5,
                         limits=self.small_limits(), stdout_path=work/'out', stderr_path=work/'err',
                         runtime_guard=Guard())
                 self.assertIs(caught.exception, primary)
@@ -3525,6 +3629,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
 
     @_fixture_group_capable_pin()
     def test_untraced_retirement_resumes_interrupted_wait_and_pause(self):
+        importlib.import_module("queue")
         receipts = self.capture_command_receipts()
         pid = 42001
         usage = SimpleNamespace(ru_maxrss=0, ru_utime=0, ru_stime=0)
@@ -3578,7 +3683,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                          patch.object(self.api.os, 'wait4', side_effect=wait), \
                          patch.object(self.api.time, 'monotonic', side_effect=lambda: clock[0]), \
                          patch.object(self.api.time, 'sleep', side_effect=pause), self.assertRaises(KeyboardInterrupt) as caught:
-                        self.api._run_native([sys.executable, '-c', 'pass'], cwd=work, deadline=105,
+                        self.run_mocked_native([sys.executable, '-c', 'pass'], cwd=work, deadline=105,
                             limits=self.small_limits(), stdout_path=work/'out', stderr_path=work/'err')
                     self.assertIs(caught.exception, primary)
                     group_signal.assert_called_once_with(pid, signal.SIGKILL)
@@ -3594,6 +3699,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
 
     @_fixture_group_capable_pin()
     def exercise_untraced_clock(self, gate, outcome):
+        importlib.import_module("queue")
         receipts = self.capture_command_receipts()
         pid, cutoff, now = 42001, 105, 100
         first, second = KeyboardInterrupt("first cancellation"), SystemExit("clock interrupted")
@@ -3686,7 +3792,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
              patch.object(self.api, "_group_usage", side_effect=members), \
              patch.object(self.api, "time", SimpleNamespace(monotonic=clock, sleep=pause)), \
              self.assertRaises(KeyboardInterrupt) as caught:
-            self.api._run_native([sys.executable, "-c", "pass"], cwd=work, deadline=cutoff,
+            self.run_mocked_native([sys.executable, "-c", "pass"], cwd=work, deadline=cutoff,
                 limits=self.small_limits(), stdout_path=work/"out", stderr_path=work/"err")
         self.assertIs(caught.exception, first)
         kill.assert_called_once_with(pid, signal.SIGKILL)
@@ -3811,6 +3917,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
 
     @_fixture_group_capable_pin()
     def test_cleanup_error_sample_fits_command_receipt_and_counts_omissions(self):
+        importlib.import_module("queue")
         leader, total = 42001, 1000
         usage = SimpleNamespace(ru_maxrss=0, ru_utime=0, ru_stime=0)
         padding = 0
@@ -3849,7 +3956,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                  patch.object(self.api, "_group_usage", return_value=(0, 0, [leader])), \
                  patch.object(self.api, "time", SimpleNamespace(monotonic=lambda: 100 + pauses / total, sleep=pause)), \
                  self.assertRaises(KeyboardInterrupt) as caught:
-                self.api._run_native(argv, cwd=work, deadline=105, limits=self.small_limits(),
+                self.run_mocked_native(argv, cwd=work, deadline=105, limits=self.small_limits(),
                                      stdout_path=work/"out", stderr_path=work/"err")
             self.assertIs(caught.exception, first)
             self.assertEqual(pauses, total)
@@ -4112,6 +4219,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 self.assertEqual(trace.retirement_verified, retry == "timely")
 
     def test_interrupted_tracee_signal_retries_before_first_retirement_wait(self):
+        importlib.import_module("queue")
         receipts = self.capture_command_receipts()
         class Guard:
             executable_fd, loader_fd = 71, 72
@@ -4171,6 +4279,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 stream = SimpleNamespace(fileno=lambda: 7, close=lambda: None)
                 proc = SimpleNamespace(pid=leader, stdout=stream, stderr=stream)
                 with patch.object(self.api, "_RuntimeGuard", Guard), patch.object(self.api, "_RuntimeTrace", return_value=trace), \
+                     patch.object(os, "pidfd_open", side_effect=ProcessLookupError), \
                      patch.object(trace, "_status", side_effect=refuse), patch.object(trace, "receipt", return_value={}), \
                      patch.object(trace, "close"), patch.object(self.api.fcntl, "fcntl", return_value=255), \
                      patch.object(self.api, "_launch_native", return_value=proc), patch.object(self.api.os, "set_blocking"), \
@@ -4179,7 +4288,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                      patch.object(self.api.os, "kill", side_effect=stop), \
                      patch.object(self.api, "time", SimpleNamespace(monotonic=lambda: now, sleep=pause)), \
                      self.assertRaises(SystemExit) as caught:
-                    self.api._run_native(["/proc/self/fd/71"], cwd=work, deadline=end, limits=self.small_limits(),
+                    self.run_mocked_native(["/proc/self/fd/71"], cwd=work, deadline=end, limits=self.small_limits(),
                         stdout_path=work/"out", stderr_path=work/"err", runtime_guard=Guard())
                 self.assertIs(caught.exception, tid_error)
                 group.assert_not_called()
@@ -4193,6 +4302,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 self.assertEqual(receipt["cleanup_failure"]["reaping_verified"], outcome == "delivered")
 
     def test_traced_signal_and_first_wait_require_remaining_time(self):
+        importlib.import_module("queue")
         receipts = self.capture_command_receipts()
         class Guard:
             executable_fd, loader_fd = 71, 72
@@ -4248,6 +4358,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 stream = SimpleNamespace(fileno=refuse, close=lambda: None)
                 child = SimpleNamespace(pid=leader, stdout=stream, stderr=stream)
                 with patch.object(self.api, "_RuntimeGuard", Guard), patch.object(self.api, "_RuntimeTrace", return_value=trace), \
+                     patch.object(os, "pidfd_open", side_effect=ProcessLookupError), \
                      patch.object(trace, "receipt", return_value={}), patch.object(trace, "close"), \
                      patch.object(self.api.fcntl, "fcntl", return_value=255), \
                      patch.object(self.api, "_launch_native", return_value=child), \
@@ -4255,7 +4366,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                      patch.object(self.api.os, "kill", side_effect=stop_tid), patch.object(trace, "_wait_owned", side_effect=wait), \
                      patch.object(self.api, "time", SimpleNamespace(monotonic=clock, sleep=self.fail)), \
                      self.assertRaises(KeyboardInterrupt if transition == "cancel" else self.api._Failure) as caught:
-                    self.api._run_native(["/proc/self/fd/71"], cwd=work, deadline=cutoff, limits=self.small_limits(),
+                    self.run_mocked_native(["/proc/self/fd/71"], cwd=work, deadline=cutoff, limits=self.small_limits(),
                         stdout_path=work/"out", stderr_path=work/"err", runtime_guard=Guard())
                 self.assertIs(caught.exception, first if transition == "cancel" else initial)
                 stop.assert_called_once_with(leader, signal.SIGKILL)
@@ -4276,6 +4387,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
 
     @_fixture_group_capable_pin()
     def test_untraced_first_wait_refuses_strictly_late_unreaped_leader(self):
+        importlib.import_module("queue")
         receipts = self.capture_command_receipts()
         leader, cutoff = 42001, 105
         usage = SimpleNamespace(ru_maxrss=0, ru_utime=0, ru_stime=0)
@@ -4304,7 +4416,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                      patch.object(self.api, "_group_usage", return_value=(0, 0, [leader])) as scan, \
                      patch.object(self.api, "time", SimpleNamespace(monotonic=lambda: now, sleep=self.fail)), \
                      self.assertRaises(KeyboardInterrupt) as caught:
-                    self.api._run_native([sys.executable, "-c", "pass"], cwd=work, deadline=cutoff,
+                    self.run_mocked_native([sys.executable, "-c", "pass"], cwd=work, deadline=cutoff,
                         limits=self.small_limits(), stdout_path=work/"out", stderr_path=work/"err")
                 self.assertIs(caught.exception, first)
                 stop.assert_called_once_with(leader, signal.SIGKILL)
@@ -4552,6 +4664,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 self.assertEqual(census.call_count, 2)
 
     def test_traced_empty_group_receipt_preserves_expired_entry_proof(self):
+        importlib.import_module("queue")
         receipts = self.capture_command_receipts()
         class Guard:
             executable_fd, loader_fd = 71, 72
@@ -4608,6 +4721,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 child = SimpleNamespace(pid=leader, stdout=stream, stderr=stream)
                 mocks.enter_context(patch.object(self.api, '_RuntimeGuard', Guard))
                 mocks.enter_context(patch.object(self.api, '_RuntimeTrace', return_value=trace))
+                mocks.enter_context(patch.object(os, "pidfd_open", side_effect=ProcessLookupError))
                 mocks.enter_context(patch.object(self.api.fcntl, 'fcntl', return_value=255))
                 mocks.enter_context(patch.object(self.api, '_launch_native', return_value=child))
                 mocks.enter_context(patch.object(self.api.selectors, 'DefaultSelector'))
@@ -4621,7 +4735,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 mocks.enter_context(patch.object(self.api, 'time', SimpleNamespace(monotonic=clock, sleep=self.fail)))
                 group_wait = mocks.enter_context(patch.object(trace, '_wait_owned', side_effect=wait))
                 with self.assertRaises(KeyboardInterrupt) as caught:
-                    self.api._run_native(['/proc/self/fd/71'], cwd=work, deadline=120, limits=self.small_limits(),
+                    self.run_mocked_native(['/proc/self/fd/71'], cwd=work, deadline=120, limits=self.small_limits(),
                                          stdout_path=work/'out', stderr_path=work/'err', runtime_guard=Guard())
                 self.assertIs(caught.exception, primary)
                 numeric.assert_not_called()
@@ -4639,6 +4753,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 self.assertEqual(cleanup['remaining_tracee_ids'], [])
 
     def test_leader_pin_handoff_closes_acquired_fd_before_propagating_sigint(self):
+        importlib.import_module("queue")
         pid = 42001
         for window, interrupt_restore, fail_close in (
                 ("popen", False, False), ("pin", False, False), ("pin", True, True)):
@@ -4699,7 +4814,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                          patch.object(os, "waitid", return_value=SimpleNamespace(si_pid=pid)) as observe, \
                          patch.object(self.api, "_group_usage", return_value=(0, 0, [pid])), \
                          self.assertRaises(KeyboardInterrupt) as caught:
-                        self.api._run_native([sys.executable, "-c", "pass"], cwd=work, deadline=time.monotonic()+5,
+                        self.run_mocked_native([sys.executable, "-c", "pass"], cwd=work, deadline=time.monotonic()+5,
                             limits=self.small_limits(), stdout_path=work/"out", stderr_path=work/"err")
                     self.assertIs(caught.exception, first)
                     self.assertIs(signal.getsignal(signal.SIGINT), interrupt)
@@ -4722,6 +4837,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                         real_close(pin)
 
     def test_interrupted_direct_wait_retries_only_on_the_live_original_leader_pin(self):
+        importlib.import_module("queue")
         receipts = self.capture_command_receipts()
         leader, first, second = 42001, 42002, 42003
         flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
@@ -4839,7 +4955,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                         now[0] += delay
                     stack.enter_context(patch.object(self.api, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=advance)))
                     with self.assertRaises(KeyboardInterrupt) as caught:
-                        self.api._run_native([sys.executable,"-c","pass"], cwd=work, deadline=105,
+                        self.run_mocked_native([sys.executable,"-c","pass"], cwd=work, deadline=105,
                             limits=self.small_limits(), stdout_path=work/"out", stderr_path=work/"err")
                     self.assertIs(caught.exception, primary)
                     recovered = fault in signal_faults or (capability != "missing" and fault in ("before", "probe cancellation"))
@@ -4926,7 +5042,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 stack.enter_context(patch.object(self.api, "time", SimpleNamespace(
                     monotonic=lambda: now[0], sleep=lambda delay: now.__setitem__(0, now[0] + delay))))
                 with self.assertRaises(SystemExit if pin_result.startswith("retry") else self.api._Failure):
-                    self.api._run_native([sys.executable, "-c", "pass"], cwd=work, deadline=105,
+                    self.run_mocked_native([sys.executable, "-c", "pass"], cwd=work, deadline=105,
                         limits=self.small_limits(), stdout_path=work/"out", stderr_path=work/"err")
                 self.assertEqual(numeric_signals, [signal.SIGKILL] if lost_at == "second census" else [])
                 self.assertEqual(len(pinned_signals), {"retry": 2, "no group pin": 0}.get(pin_result, 1))
@@ -5059,6 +5175,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
 
     @_fixture_group_capable_pin()
     def test_interrupted_child_wait_requires_fresh_membership_evidence(self):
+        importlib.import_module("queue")
         receipts = self.capture_command_receipts()
         leader, adopted = 42001, 42002
         usage = SimpleNamespace(ru_maxrss=0, ru_utime=0, ru_stime=0)
@@ -5092,7 +5209,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                      patch.object(self.api, "_group_usage", side_effect=lambda _: (0, 0, pending.copy())) as scan, \
                      patch.object(self.api.time, "monotonic", side_effect=lambda: now), patch.object(self.api.time, "sleep"), \
                      self.assertRaises(SystemExit) as caught:
-                    self.api._run_native([sys.executable, "-c", "pass"], cwd=work, deadline=105,
+                    self.run_mocked_native([sys.executable, "-c", "pass"], cwd=work, deadline=105,
                         limits=self.small_limits(), stdout_path=work/"out", stderr_path=work/"err")
                 self.assertIs(caught.exception, cancellation)
                 self.assertEqual(pending, [leader] if late else [])
@@ -5106,6 +5223,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 self.assertEqual(failure["group_exit_verified"], not late)
 
     def test_trace_receipt_failure_still_closes_trace_and_stores_command_receipt(self):
+        importlib.import_module("queue")
         class Guard:
             executable_fd, loader_fd = 71, 72
 
@@ -5140,10 +5258,11 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 trace = SimpleNamespace(leader=proc.pid, leader_exit=0, leader_usage=None, tids=set(),
                     start=lambda _: None, kill_and_reap=lambda _: None, receipt=trace_receipt, close=close_trace)
                 with patch.object(self.api, "_RuntimeGuard", Guard), patch.object(self.api, "_RuntimeTrace", return_value=trace), \
+                     patch.object(os, "pidfd_open", side_effect=ProcessLookupError), \
                      patch.object(self.api.fcntl, "fcntl", return_value=255), patch.object(self.api, "_signal_group"), \
                      patch.object(self.api, "_launch_native", return_value=proc), \
                      patch.object(self.api.time, "monotonic", return_value=100), self.assertRaises(KeyboardInterrupt) as caught:
-                    self.api._run_native(["/proc/self/fd/71"], cwd=work, deadline=105, limits=self.small_limits(),
+                    self.run_mocked_native(["/proc/self/fd/71"], cwd=work, deadline=105, limits=self.small_limits(),
                         stdout_path=work/"out", stderr_path=work/"err", runtime_guard=Guard())
                 self.assertIs(caught.exception, first)
                 self.assertEqual(stages, ["stdout", "stderr", "binding", "close"])
@@ -5156,6 +5275,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 self.assertEqual([row["stage"] for row in receipt["cleanup_failure"]["errors"]], expected[failure_at])
 
     def test_signal_retry_clock_failure_preserves_retirement_cutoff(self):
+        importlib.import_module("queue")
         receipts = self.capture_command_receipts()
         class Guard:
             executable_fd, loader_fd = 71, 72
@@ -5297,6 +5417,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                         if traced:
                             m.enter_context(patch.object(self.api, "_RuntimeGuard", Guard))
                             m.enter_context(patch.object(self.api, "_RuntimeTrace", return_value=trace))
+                            m.enter_context(patch.object(os, "pidfd_open", side_effect=ProcessLookupError))
                             m.enter_context(patch.object(self.api.fcntl, "fcntl", return_value=255))
                             m.enter_context(patch.object(trace, "_wait_owned",
                                                         side_effect=lambda target, flags, **opts: wait(target, flags)))
@@ -5312,7 +5433,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                         expected = (second if outcome in ("recovered", "unavailable", "at_cutoff")
                                     else initial) if already_reaped else first
                         with self.assertRaises(type(expected)) as caught:
-                            self.api._run_native(["/proc/self/fd/71"], cwd=work, deadline=cutoff,
+                            self.run_mocked_native(["/proc/self/fd/71"], cwd=work, deadline=cutoff,
                                 limits=self.small_limits(), stdout_path=work/"out", stderr_path=work/"err",
                                 runtime_guard=Guard() if traced else None)
                         self.assertIs(caught.exception, expected)
@@ -5362,6 +5483,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                         self.assertEqual(failure["reaping_verified"] if traced else failure["group_exit_verified"], recovered)
 
     def test_untraced_expired_entry_confirms_group_after_adopted_wait(self):
+        importlib.import_module("queue")
         for pin in ("missing", "leader only"):
             for survivor in ("none", "exits on signal", "adopted", "missed by first census", "late census"):
                 with self.subTest(pin=pin, survivor=survivor):
@@ -5441,7 +5563,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 mocks.enter_context(patch.object(self.api, "_group_usage", side_effect=members))
                 mocks.enter_context(patch.object(self.api, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep)))
                 with self.assertRaises(KeyboardInterrupt if outcome == "interrupted" else self.api._Failure) as caught:
-                    self.api._run_native([sys.executable, "-c", "pass"], cwd=work, deadline=130,
+                    self.run_mocked_native([sys.executable, "-c", "pass"], cwd=work, deadline=130,
                                          limits=self.small_limits(wall=1), stdout_path=work/"out", stderr_path=work/"err")
                 self.assertIs(caught.exception, cancelled if outcome == "interrupted" else initial)
                 self.assertEqual(signals, [signal.SIGKILL])
@@ -5461,6 +5583,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                         self.assertEqual(set(failure["remaining_group_member_ids"]), {pid, worker + 1})
 
     def exercise_retained_group(self, pin, survivor):
+        importlib.import_module("queue")
         receipts = self.capture_command_receipts()
         # Model a waitable leader. A wildcard group wait can return it first,
         # even when another member is still running or awaiting its own wait.
@@ -5547,10 +5670,10 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
             args = dict(cwd=work, deadline=110, limits=self.small_limits(wall=5),
                         stdout_path=work/"out", stderr_path=work/"err")
             if survivor == "none":
-                self.api._run_native([sys.executable, "-c", "pass"], **args)
+                self.run_mocked_native([sys.executable, "-c", "pass"], **args)
             else:
                 with self.assertRaises(self.api._Failure) as caught:
-                    self.api._run_native([sys.executable, "-c", "pass"], **args)
+                    self.run_mocked_native([sys.executable, "-c", "pass"], **args)
                 self.assertEqual(caught.exception.code,
                                  "deadline_exceeded" if survivor == "late census" else "native_execution_failed")
         receipt = self.command_receipt_evidence(work / "out.receipt.json", receipts)
@@ -5569,6 +5692,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
 
     @_fixture_group_capable_pin()
     def test_untraced_wait_invalidates_cached_adopted_child_membership(self):
+        importlib.import_module("queue")
         receipts = self.capture_command_receipts()
         leader, adopted = 42001, 42002
         usage = SimpleNamespace(ru_maxrss=0, ru_utime=0, ru_stime=0)
@@ -5604,7 +5728,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                      patch.object(os, 'getpgid', return_value=leader), \
                      patch.object(self.api.time, 'monotonic', side_effect=lambda: now), patch.object(self.api.time, 'sleep'), \
                      self.assertRaises(self.api._Failure) as raised:
-                    self.api._run_native([sys.executable, '-c', 'pass'], cwd=work, deadline=105,
+                    self.run_mocked_native([sys.executable, '-c', 'pass'], cwd=work, deadline=105,
                         limits=self.small_limits(), stdout_path=work/'out', stderr_path=work/'err')
                 self.assertIs(raised.exception, initial)
                 receipt = self.command_receipt_evidence(work / "out.receipt.json", receipts)
@@ -5621,6 +5745,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
 
     @_fixture_group_capable_pin()
     def test_group_cleanup_and_pipe_close_preserve_first_cancellation(self):
+        importlib.import_module("queue")
         receipts = self.capture_command_receipts()
         class Guard:
             executable_fd, loader_fd = 71, 72
@@ -5663,7 +5788,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                          patch.object(self.api.os, 'wait4', return_value=(child.pid, signal.SIGKILL, usage)) as wait, \
                          patch.object(self.api, '_group_usage', return_value=(0, 0, [child.pid])) as observe, \
                          self.assertRaises((KeyboardInterrupt, SystemExit)) as caught:
-                        self.api._run_native(argv, cwd=work, deadline=105, limits=self.small_limits(),
+                        self.run_mocked_native(argv, cwd=work, deadline=105, limits=self.small_limits(),
                             stdout_path=work/"out", stderr_path=work/"err", runtime_guard=guard)
                     expected = initial if isinstance(initial, SystemExit) else signal_error
                     self.assertIs(caught.exception, expected)
@@ -5708,9 +5833,40 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                         if role in faults:
                             raise faults[role]
 
+                class OutputStream:
+                    def __init__(stream, role, raw):
+                        stream.role, stream.raw = role, raw
+
+                    def __getattr__(stream, name):
+                        return getattr(stream.raw, name)
+
+                    def close(stream):
+                        attempts.append(stream.role)
+                        stream.raw.close()
+                        if stream.role in faults:
+                            raise faults[stream.role]
+
                 def open_output(path, *args, **kwargs):
                     raw = real_open(path, *args, **kwargs)
-                    return recording(path.name, raw) if path in (work/"out", work/"err") else raw
+                    return OutputStream(path.name, raw) if path in (work/"out", work/"err") else raw
+
+                real_output_owner = self.api._NativeOutputOwner
+
+                def completed_close_owner(*args, **kwargs):
+                    output = real_output_owner(*args, **kwargs)
+                    original_stop = output.stop
+
+                    def stop():
+                        # Make these nonblocking, mocked close faults available
+                        # at the synchronous finalization observation. Production
+                        # refusal does not wait for or cross-close its writer.
+                        original_stop()
+                        self.assertTrue(output.done.wait(1))
+                        output.thread.join(timeout=1)
+                        self.assertFalse(output.thread.is_alive())
+
+                    output.stop = stop
+                    return output
 
                 stream = SimpleNamespace(fileno=lambda: -1, close=lambda: None)
                 proc = SimpleNamespace(pid=42001, stdout=stream, stderr=stream)
@@ -5721,6 +5877,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 stack.enter_context(patch.object(self.api.selectors, "DefaultSelector",
                                                  return_value=recording("selector", selector)))
                 stack.enter_context(patch.object(Path, "open", new=open_output))
+                stack.enter_context(patch.object(self.api, "_NativeOutputOwner", side_effect=completed_close_owner))
                 stack.enter_context(patch.object(self.api, "_launch_native", return_value=proc,
                                                  side_effect=body))
                 stack.enter_context(patch.object(os, "pidfd_open", side_effect=ProcessLookupError))
@@ -5730,15 +5887,20 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 stack.enter_context(patch.object(self.api, "_group_usage", return_value=(0, 0, [proc.pid])))
                 stack.enter_context(patch.object(self.api, "_signal_group"))
                 stack.enter_context(patch.object(os, "wait4", return_value=(proc.pid, 0, usage)))
-                expected = body if selected == "body" else faults.get(selected)
-                with self.assertRaises(type(expected) if expected is not None else self.api._Failure) as caught:
-                    self.api._run_native([sys.executable, "-c", "pass"], cwd=work, deadline=time.monotonic()+3,
+                with self.assertRaises((self.api._Failure, KeyboardInterrupt, SystemExit)) as caught:
+                    self.run_mocked_native([sys.executable, "-c", "pass"], cwd=work, deadline=time.monotonic()+3,
                                          limits=self.small_limits(), stdout_path=work/"out", stderr_path=work/"err")
+                expected = (body if isinstance(body, (KeyboardInterrupt, SystemExit)) else
+                            next((faults[role] for role in attempts
+                                  if isinstance(faults.get(role), (KeyboardInterrupt, SystemExit))), body))
                 if expected is not None:
                     self.assertIs(caught.exception, expected)
-                if body is not None and selected != "body":
-                    self.assertIs(caught.exception.__cause__, body)
-                self.assertEqual(attempts, ["selector", "err", "out"])
+                else:
+                    self.assertIsInstance(caught.exception, self.api._Failure)
+                if body is not None and expected is not body:
+                    self.assertIs(caught.exception.__cause__ or caught.exception.__context__, body)
+                self.assertCountEqual(attempts, ["selector", "err", "out"])
+                self.assertEqual(len(attempts), 3)
                 receipt = self.command_receipt_evidence(work / "out.receipt.json", receipts)
                 self.assertEqual(receipt["status"], "FAIL")
                 self.assertEqual(receipt["diagnostic"], body.code if isinstance(body, self.api._Failure)
@@ -5762,9 +5924,21 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                  patch.object(self.api.os, 'waitid', return_value=None) as peek, \
                  patch.object(self.api.os, 'wait4') as wait, \
                  patch.object(self.api, '_group_usage', return_value=(0, 0, [child.pid])), \
-                 self.assertRaises(KeyboardInterrupt) as caught:
-                self.api._run_native([sys.executable, '-c', 'pass'], cwd=work, deadline=105,
-                    limits=self.small_limits(), stdout_path=work/'out', stderr_path=work/'err')
+                 self.mocked_native_custody() as case:
+                with self.assertRaises(KeyboardInterrupt) as caught:
+                    self.api._run_native([sys.executable, '-c', 'pass'], cwd=work, deadline=105,
+                        limits=self.small_limits(), stdout_path=work/'out', stderr_path=work/'err')
+                # Keep this unproved owner visible to a second call in the
+                # same context. Independent constructed cases alone isolate it.
+                retained = case.slot[0]
+                self.assertFalse(retained.retirement_verified)
+                with self.assertRaises(self.api._Failure) as refused:
+                    self.api._run_native([sys.executable, '-c', 'pass'], cwd=work, deadline=130,
+                        limits=self.small_limits(), stdout_path=work/'out', stderr_path=work/'err')
+                self.assertEqual(refused.exception.code, 'resource_unavailable')
+                self.assertIs(case.slot[0], retained)
+                case.launcher.assert_called_once()
+                self.assertEqual(len(case.outputs), 1)
             self.assertIs(caught.exception, cancellation)
             group_signal.assert_called_once_with(child.pid, signal.SIGKILL)
             peek.assert_called_once_with(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
@@ -5776,6 +5950,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
             self.assertEqual([row['stage'] for row in failure['errors']], ['signal_group', 'leader_wait', 'group_wait'])
 
     def test_trace_close_cancellation_wins_over_ordinary_pipe_failure(self):
+        importlib.import_module("queue")
         class Guard:
             executable_fd, loader_fd=71,72
         class Stream:
@@ -5799,13 +5974,14 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 child=SimpleNamespace(pid=123,stdout=Stream(OSError('pipe close')),stderr=Stream())
                 with patch.object(self.api,'_RuntimeGuard',Guard), \
                      patch.object(self.api,'_RuntimeTrace',return_value=trace), \
+                     patch.object(os, "pidfd_open", side_effect=ProcessLookupError), \
                      patch.object(self.api.fcntl,'fcntl',return_value=255), \
                      patch.object(self.api.os,'set_blocking'), \
                      patch.object(self.api,'_launch_native',return_value=child), \
                      patch.object(self.api.selectors,'DefaultSelector',return_value=Selector()), \
                      patch.object(self.api,'_group_usage',return_value=(0,0,[])):
                     with self.assertRaises(type(cancellation)) as caught:
-                        self.api._run_native(['/proc/self/fd/71'],cwd=work,deadline=time.monotonic()+5,
+                        self.run_mocked_native(['/proc/self/fd/71'],cwd=work,deadline=time.monotonic()+5,
                             limits=self.small_limits(),stdout_path=work/'out',stderr_path=work/'err',
                             runtime_guard=Guard())
                 self.assertIs(caught.exception,cancellation)
@@ -8956,6 +9132,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
         self._exercise_t14b_deadline_cleanup(qualify_pinned_runtime=True)
 
     def _exercise_t14b_deadline_cleanup(self, *, qualify_pinned_runtime):
+        importlib.import_module("queue")
 
         # EOF on the exec-status channel is not a bootstrap acknowledgement.
         # These pipe controls run without the operator-installed native library.
@@ -9123,7 +9300,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                         patch.object(Path, "open", new=expire_output_setup), \
                         patch.object(self.api, "_launch_native",
                                      side_effect=AssertionError("Expired admission must not launch")) as launch:
-                    self.failure("deadline_exceeded", lambda: self.api._run_native(
+                    self.failure("deadline_exceeded", lambda: self.run_mocked_native(
                         [sys.executable, "-I", "-B", "-c", "pass"], cwd=admission_work,
                         deadline=shared_cutoff, limits=self.small_limits(wall=command_wall),
                         stdout_path=out_path, stderr_path=err_path))
@@ -9234,7 +9411,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     with patch.object(self.api, "_launch_native", side_effect=error), \
                             patch.object(self.api, "_private_json", side_effect=fail_receipt):
                         with self.assertRaises(type(error)) as caught:
-                            self.api._run_native(
+                            self.run_mocked_native(
                                 [sys.executable, "-I", "-B", "-c", "pass"], cwd=work,
                                 deadline=time.monotonic() + 10, limits=self.small_limits(),
                                 stdout_path=work / "command.stdout", stderr_path=work / "command.stderr")
@@ -9273,7 +9450,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
 
             def fail_observation(resources, workspace, deadline, profiles):
                 workspaces.append(workspace)
-                return self.api._run_native(
+                return self.run_mocked_native(
                     [sys.executable, "-I", "-B", "-c", "pass"], cwd=workspace,
                     deadline=deadline, limits=self.small_limits(),
                     stdout_path=workspace / "command.stdout", stderr_path=workspace / "command.stderr")
@@ -9510,6 +9687,8 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                         launch = stack.enter_context(patch.object(self.api, "_launch_native", return_value=proc))
                         stack.enter_context(patch.object(self.api, "_store_command_receipt", side_effect=observe_receipt))
                         stack.enter_context(patch.object(self.api, "_RuntimeTrace", return_value=trace))
+                        if traced:
+                            stack.enter_context(patch.object(os, "pidfd_open", side_effect=ProcessLookupError))
                         stack.enter_context(patch.object(self.api, "_signal_group", side_effect=signal_group))
                         stack.enter_context(patch.object(self.api.os, "wait4", side_effect=wait))
                         stack.enter_context(patch.object(self.api.time, "monotonic", side_effect=lambda: clock[0]))
@@ -9526,7 +9705,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                         stack.enter_context(patch.object(
                             self.api, "_group_usage", side_effect=group_usage))
                         try:
-                            return self.api._run_native(
+                            return self.run_mocked_native(
                                 [f"/proc/self/fd/{failure_guard.executable_fd}"], cwd=work,
                                 deadline=130.0, limits=self.small_limits(wall=1),
                                 stdout_path=work / "command.stdout", stderr_path=work / "command.stderr",
@@ -9793,7 +9972,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     with patch.object(self.api, "_launch_native", side_effect=prior_failure), \
                             patch.object(self.api, "_private_json", side_effect=fail_receipt) as store:
                         with self.assertRaises(type(expected)) as caught:
-                            self.api._run_native(
+                            self.run_mocked_native(
                                 [sys.executable, "-I", "-B", "-c", "pass"], cwd=work,
                                 deadline=time.monotonic() + 10, limits=self.small_limits(),
                                 stdout_path=work / "command.stdout", stderr_path=work / "command.stderr")
@@ -12749,18 +12928,26 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
         def sealed_success(workspace):
             if not (workspace / "result.json").is_file() or not (workspace / "terminal.json").is_file():
                 return None
-            stored = json.loads((workspace / "result.json").read_bytes())
-            terminal = json.loads((workspace / "terminal.json").read_bytes())
+            raw_result = (workspace / "result.json").read_bytes()
+            try:
+                stored = json.loads(raw_result)
+                terminal = json.loads((workspace / "terminal.json").read_bytes())
+                expected = canonical(stored)
+            except (ValueError, TypeError, UnicodeError):
+                return None
+            if raw_result != expected + b"\n":
+                return None
+            canonical_body = raw_result[:-1]
             if (stored["canonical_status"] == terminal["status"] == "VALID"
-                    and terminal["result_sha256"] == digest(canonical(stored))):
-                return stored, terminal
+                    and terminal["result_sha256"] == digest(canonical_body)):
+                return stored, terminal, canonical_body
             return None
 
         def committed_valid(workspace):
             documents = sealed_success(workspace)
             if documents is None:
                 return False
-            stored, terminal = documents
+            stored, terminal, canonical_body = documents
             alignment = stored["canonical_payload"]["accepted_alignment"]
             artifacts = ((workspace / "alignment.bam", alignment["bam_artifact"]),
                          (workspace / "alignment.bam.bai", alignment["bai_artifact"]))
@@ -12780,7 +12967,7 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     producer_execution_profile_id=manifest["producer_execution_profile_id"],
                     parent_artifact_ids=tuple(manifest["parent_artifact_ids"])))
             try:
-                restored = self.api.PairedReadAlignmentResult(canonical(stored), tuple(prepared))
+                restored = self.api.PairedReadAlignmentResult(canonical_body, tuple(prepared))
             except self.api._Failure:
                 return False
             return restored.is_valid
@@ -13089,6 +13276,15 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     self.assertFalse(committed_valid(saved), "Accepted resealed invalid accounting")
                     result_path.write_bytes(original_result)
                     seal_path.write_bytes(canonical(seal))
+                    self.assertTrue(committed_valid(saved))
+                    original_seal = seal_path.read_bytes()
+                    try:
+                        result_path.write_bytes(b" " + original_result)
+                        self.assertEqual(seal_path.read_bytes(), original_seal)
+                        self.assertIsNone(sealed_success(saved))
+                        self.assertFalse(committed_valid(saved), "Accepted noncanonical stored result bytes")
+                    finally:
+                        result_path.write_bytes(original_result)
                     self.assertTrue(committed_valid(saved))
             else:
                 self.assertFalse(finalized.is_valid)
