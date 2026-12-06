@@ -71,14 +71,14 @@ PROFILE_FILES = {
     "execution": ("resources/execution-profiles/paired-fastq-alignment-v1.json",
                   "ccc2ede6da765ac766fb197960ab48fed594476c94d1a67b3cf8a5bb81683c85"),
     "executor": ("resources/executor-profiles/bwa-mem2-2.3-sse41-samtools-1.25-v1.json",
-                 "a18cb06129d977ede7a505d8ecf95f457ed4d6527c64a2f099c79434c2407605"),
+                 "7b2290a1d92b37bdd29b3126b0a1910f359dfb162aef12604914f921c28371f9"),
     "reference": ("resources/reference-profiles/grch38-p14-ncbi-refseq-full-alignment-v1.json",
                   "5f3a6f48f5645a9780d2ba3cfaa6a90c4b5f01d555b4a6b89a8567cbf143ba01"),
     "bom": ("resources/scientific-resource-bom/grch38-p14-ncbi-refseq-full-alignment-v1.json",
             "127e8be4a935dcc6d089d13a5dd492207546310bb7db9bef93ecfd07b6137e0e"),
 }
 SCHEMA_PATH = "schemas/paired-read-alignment-result.v1.schema.json"
-SCHEMA_SHA256 = "cba4113dc8d3b47281a0321bc03963733edf9ea759aa92d642e0f8e6faa04aad"
+SCHEMA_SHA256 = "48e09f0ae8a7176855f61d6e2d9c571f3e245a8f7e71efb45b8266bfa95d8448"
 ARTIFACT_SCHEMA_SHA256 = "cbb32abed32b25392cc349f72cc9983d1e240b855c134c7f0dbaf3597db39d6a"
 _EXECUTION = {"schema_version": "1.0.0", "execution_profile_id": EXECUTION_PROFILE_ID,
               "executor_id": "omnigenis.local-paired-alignment", "executor_version": "1.0.0",
@@ -414,6 +414,9 @@ class PairedReadAlignmentResult:
         _require(type(payload) is dict, "promotion_failed")
         valid = payload.get("canonical_status") == "VALID"
         _require((valid and len(self.artifacts) == 2) or (not valid and not self.artifacts), "promotion_failed")
+        _require(self._canonical_json == _capture_json(
+            payload, MAX_RESULT_BYTES, "output_schema_failed" if valid else "promotion_failed"),
+            "promotion_failed")
         if valid:
             # Saved results enter through the same structural and arithmetic
             # boundary as newly produced results. Refusals remain constructible
@@ -676,6 +679,19 @@ def _snapshot_inputs(r1: bytes, r2: bytes, input_profile: dict,
                 source[(qname, mate)].add((seq, qual))
         _require(sum(expected.values()) == accepted["pair_count"] * 2
                  and all(len(rows) == accepted["pair_count"] for rows in ordered), "input_identity_changed")
+        pointer = struct.calcsize("@P")
+        value_bytes, largest_value = 0, 0
+        _remaining(deadline)
+        for variants in source.values():
+            value_bytes += sys.getsizeof(()) + len(variants) * pointer
+            largest_value = max(largest_value, len(variants))
+        ordered_bytes = sys.getsizeof(()) + accepted["pair_count"] * 2 * pointer
+        sort_bytes = sys.getsizeof([]) + (largest_value + 1) * pointer
+        # The source sets and both mate lists remain live. Admit the new map
+        # and value tuples, sorting storage, and transient ordered-tuple growth.
+        _array_budget(2 * _payload_pages(sys.getsizeof(source))
+                      + _payload_pages(value_bytes) + 2 * _payload_pages(sort_bytes)
+                      + 3 * _payload_pages(ordered_bytes), deadline)
         return _InputSnapshot(profile_json, accepted["input_profile_sha256"], accepted["pair_count"],
                               paths[0], paths[1], tuple(fds), tuple(identities),
                               expected, {k: tuple(sorted(v)) for k, v in source.items()},
@@ -730,7 +746,8 @@ class _CommandLimits:
 
 
 def _owned_size(root, *, index_view=None):
-    _require(index_view is None or type(index_view) is _IndexView, "resource_limit_exceeded")
+    _require(index_view is None or type(index_view) in (_IndexView, _NativeWorkspaceProbe),
+             "resource_limit_exceeded")
     allowed_links = {} if index_view is None else index_view.allowed_links(root)
 
     def refuse_scan(error):
@@ -1829,16 +1846,496 @@ def _launch_native(argv, *, cwd, env, pass_fds, birth_owner):
         return child
     except BaseException as error:
         if birth_owner[0] is not None:
-            _, result = birth_owner[0]
-            if result[0] > 0 and result[1] >= 0:
-                # The supervisor must retire this exact child before releasing
-                # its launch resources. Preserve the initiating exception.
-                raise
+            # Publication transfers this stack and the original C result to
+            # the command owner, including a no-birth failure. That owner
+            # closes it once only after the outcome is proved.
+            raise
         try:
             owned.close()
         except BaseException as cleanup_error:
             _finish_cleanup(error, [("launch_resources.close", cleanup_error)])
         raise
+
+
+_NATIVE_CUSTODY_LOCK = threading.Lock()
+_NATIVE_CUSTODY_SLOT = [None]
+
+
+class _NativeCustody:
+    """One pre-published owner; uncertainty prevents further native admission."""
+
+    def __init__(self):
+        self.owner_pid = os.getpid()
+        self.birth_owner = [None]
+        self.proc = self.trace = self.output = None
+        self.active = True
+        self.retirement_verified = False
+        self.launch_close_attempted = self.trace_close_attempted = False
+        self.launch_resources_closed = False
+        self.trace_closed = True
+        self.compatibility_handles_closed = False
+        self.close_records = []
+
+    def releasable(self):
+        # Only in-memory completion flags are inspected here. In particular,
+        # admission never waits, signals, probes, closes, or retries a child.
+        return (not self.active and self.retirement_verified and self.launch_resources_closed
+                and self.trace_closed
+                and (self.output is None or
+                     (self.output.done.is_set() and self.output.resources_closed
+                      and (self.owner_pid != os.getpid() or not self.output.thread.is_alive()))))
+
+    def finish(self, *, retirement_verified, proc, trace):
+        failures = []
+        self.proc, self.trace = proc, trace
+        self.retirement_verified = bool(retirement_verified)
+        record = self.birth_owner[0]
+        child = None
+        if record is None:
+            if proc is None:
+                # The launcher never published a native birth record.
+                self.retirement_verified = self.launch_resources_closed = True
+            else:
+                # Compatibility objects used by existing private controls have
+                # no native birth record. Never invent that record for them.
+                self.launch_resources_closed = self.compatibility_handles_closed
+        elif type(record) is tuple and len(record) == 2:
+            child, result = record
+            if not isinstance(child, _NativeChild):
+                self.retirement_verified = False
+                child = None
+            elif tuple(result) == (-1, -1):
+                # The published C storage still has the no-birth sentinel.
+                self.retirement_verified = True
+            elif not (result[0] > 0 and result[1] >= 0):
+                self.retirement_verified = False
+            elif (proc is not child or child.pid != result[0]
+                  or child.signal_pin != result[1]):
+                self.retirement_verified = False
+        else:
+            self.retirement_verified = False
+
+        def close_once(close, stage):
+            try:
+                close()
+            except BaseException as error:
+                # Keep only closed diagnostic metadata, never a traceback that
+                # may later contain the complete calling operation.
+                self.close_records.append((stage, type(error).__name__,
+                                           error.code if isinstance(error, _Failure)
+                                           else "native_execution_failed"))
+                failures.append((stage, error))
+                return False
+            return True
+
+        if self.retirement_verified:
+            if child is not None and not self.launch_close_attempted:
+                self.launch_close_attempted = True
+                self.launch_resources_closed = close_once(child.parent_ends.close,
+                                                          "launch_pipe_close")
+            if trace is not None and not self.trace_close_attempted:
+                self.trace_close_attempted = True
+                self.trace_closed = close_once(trace.close, "trace_close")
+        elif trace is not None:
+            self.trace_closed = False
+
+        # A failed publication leaves this slot active and quarantined. No
+        # blocking lock acquisition is added to the cleanup path.
+        if _NATIVE_CUSTODY_LOCK.acquire(blocking=False):
+            try:
+                self.active = False
+            finally:
+                _NATIVE_CUSTODY_LOCK.release()
+        else:
+            failures.append(("custody_publication", _Failure("native_execution_failed")))
+        return failures
+
+
+def _reserve_native_custody():
+    _require(_NATIVE_CUSTODY_LOCK.acquire(blocking=False), "resource_unavailable")
+    try:
+        previous = _NATIVE_CUSTODY_SLOT[0]
+        if previous is not None and previous.releasable():
+            _NATIVE_CUSTODY_SLOT[0] = None
+        _require(_NATIVE_CUSTODY_SLOT[0] is None, "resource_unavailable")
+        custody = _NativeCustody()
+        _NATIVE_CUSTODY_SLOT[0] = custody
+        return custody
+    finally:
+        _NATIVE_CUSTODY_LOCK.release()
+
+
+class _NativeWorkspaceProbe:
+    """Independent read-only descriptors for one command's disk observations."""
+
+    def __init__(self, view):
+        self.source = None
+        self.descriptors = []
+        self.close_attempts = []
+        self.capture_complete = False
+        self.closed = False
+        if view is not None:
+            _require(type(view) is _IndexView and not view.retired and not view.closed,
+                     "index_identity_mismatch")
+            # Capture only values. The enclosing alignment may close/mutate its
+            # view after refusal; the I/O owner never calls that object again.
+            self.source = (
+                view.directory, view.parent_fd, view.directory_fd,
+                view.parent_identity, view.directory_identity,
+                tuple((suffix, fd, tuple(expected["fingerprint"]))
+                      for suffix, fd, expected in view.members),
+                dict(view.link_identities),
+            )
+        self.members = ()
+        self.parent_fd = self.directory_fd = None
+
+    def capture(self):
+        # Called synchronously before worker start, while the enclosing view
+        # still owns the original numbers. Only duplication occurs here;
+        # potentially blocking metadata observation belongs to the worker.
+        if self.source is None:
+            self.capture_complete = True
+            return
+        (self.directory, parent, directory, self.parent_identity,
+         self.directory_identity, members, self.link_identities) = self.source
+
+        def duplicate(fd):
+            owned = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3)
+            self.descriptors.append(owned)
+            return owned
+
+        self.parent_fd = duplicate(parent)
+        self.directory_fd = duplicate(directory)
+        copied = []
+        for suffix, original, expected in members:
+            owned = duplicate(original)
+            # The symlink still names the original descriptor. Observe its text
+            # without dereferencing it; fstat uses this owner's verified copy.
+            copied.append((suffix, f"/proc/self/fd/{original}", owned, expected))
+        self.members = tuple(copied)
+        self.capture_complete = True
+
+    def verify_capture(self):
+        _require(self.capture_complete, "index_identity_mismatch")
+        if self.source is None:
+            return
+        for fd, expected in ((self.parent_fd, self.parent_identity),
+                             (self.directory_fd, self.directory_identity)):
+            observed = os.fstat(fd)
+            _require(stat.S_ISDIR(observed.st_mode)
+                     and _fingerprint(observed)[:len(expected)] == expected,
+                     "index_identity_mismatch")
+        for _, _, fd, expected in self.members:
+            observed = os.fstat(fd)
+            _require(stat.S_ISREG(observed.st_mode)
+                     and _fingerprint(observed) == expected
+                     and fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY,
+                     "index_identity_mismatch")
+
+    def allowed_links(self, root):
+        if self.source is None:
+            return {}
+        code = "index_identity_mismatch"
+        _require(not self.closed and self.directory.parent == Path(root)
+                 and self.directory.resolve() == self.directory, code)
+        _require(_fingerprint(os.fstat(self.parent_fd))[:2] == self.parent_identity
+                 == _fingerprint(Path(root).lstat())[:2], code)
+        _require(_fingerprint(os.fstat(self.directory_fd)) == self.directory_identity
+                 == _fingerprint(os.stat(self.directory.name, dir_fd=self.parent_fd,
+                                        follow_symlinks=False)), code)
+        names = {"index" + suffix for suffix in INDEX_SUFFIXES}
+        _require(tuple(row[0] for row in self.members) == INDEX_SUFFIXES
+                 and set(self.link_identities) == names
+                 and set(os.listdir(self.directory_fd)) == names, code)
+        links = {}
+        for suffix, target, owned, expected in self.members:
+            name = "index" + suffix
+            observed = os.stat(name, dir_fd=self.directory_fd, follow_symlinks=False)
+            _require(stat.S_ISLNK(observed.st_mode)
+                     and _fingerprint(observed) == self.link_identities[name]
+                     and os.readlink(name, dir_fd=self.directory_fd) == target
+                     and _fingerprint(os.fstat(owned)) == expected
+                     and fcntl.fcntl(owned, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY,
+                     code)
+            links[self.directory / name] = (target, owned, expected, self.link_identities[name])
+        return links
+
+    def close(self):
+        failures = []
+        _require(not self.close_attempts, "native_execution_failed")
+        for fd in self.descriptors:
+            attempt = {"fd": fd, "returned": False}
+            self.close_attempts.append(attempt)
+            try:
+                os.close(fd)
+            except BaseException as error:
+                # Never retry a numeric close: the original descriptor may
+                # already have been released even when close reports an error.
+                failures.append(("output_index_close", error))
+            else:
+                attempt["returned"] = True
+        self.closed = not failures
+        if self.closed:
+            self.descriptors.clear()
+        return failures
+
+
+class _NativeOutputStopped(Exception):
+    """Internal cancellation of optional output; never an acceptance result."""
+
+
+class _NativeOutputOwner:
+    """One exclusive file writer with a finite queue and explicit completion."""
+
+    def __init__(self, cwd, stdout_path, stderr_path, limits, deadline, index_view):
+        import queue
+        self.queue = queue.Queue(maxsize=2)
+        self.cwd, self.paths = cwd, (stdout_path, stderr_path)
+        self.limits, self.deadline = limits, deadline
+        self.probe = _NativeWorkspaceProbe(index_view)
+        self.streams = {}
+        self.stream_close_attempts = []
+        self.ready, self.done = threading.Event(), threading.Event()
+        self._stop, self._finish = threading.Event(), threading.Event()
+        self._state_lock = threading.Lock()
+        self._disk_requested = self._disk_completed = 0
+        self.counts = {"stdout_bytes": 0, "stderr_bytes": 0}
+        self._failure_record, self._close_records = None, ()
+        self._pending_error, self._close_pending = None, ()
+        self.success = self.resources_closed = False
+        # Daemon designation is not the custody mechanism. The pre-reserved
+        # module slot owns this object until explicit completion and closure.
+        # A stalled worker consumes that one slot; another one is not started.
+        self.thread = threading.Thread(target=self._work, name="omnigenis-output", daemon=True)
+
+    def prepare(self):
+        # Protect duplication plus publication against the existing supported
+        # main-thread SIGINT handoff. No child or I/O thread exists yet.
+        previous = signal.getsignal(signal.SIGINT)
+        defer = threading.current_thread() is threading.main_thread() and callable(previous)
+        pending, initiating = None, None
+
+        def defer_interrupt(signum, frame):
+            nonlocal pending
+            try:
+                previous(signum, frame)
+            except BaseException as error:
+                if pending is None:
+                    pending = error
+
+        try:
+            if defer:
+                signal.signal(signal.SIGINT, defer_interrupt)
+            self.probe.capture()
+        except BaseException as error:
+            initiating = (pending if pending is not None
+                          and (isinstance(pending, (KeyboardInterrupt, SystemExit))
+                               or not isinstance(error, (KeyboardInterrupt, SystemExit))) else error)
+            raise
+        finally:
+            restore_failure = None
+            if defer:
+                try:
+                    signal.signal(signal.SIGINT, previous)
+                except BaseException as error:
+                    restore_failure = error
+            target = (initiating if isinstance(initiating, (KeyboardInterrupt, SystemExit))
+                      else pending if pending is not None else initiating)
+            _finish_cleanup(target, [("output_capture_restore", restore_failure)]
+                            if restore_failure is not None else [])
+            if target is not None:
+                raise target
+
+    def start(self):
+        self.thread.start()
+
+    def stop(self):
+        self._stop.set()
+
+    def request_finish(self):
+        self._finish.set()
+
+    def request_disk(self):
+        with self._state_lock:
+            if self._disk_requested == self._disk_completed:
+                self._disk_requested += 1
+
+    @staticmethod
+    def _record(error):
+        # A retained owner must not retain an exception traceback after the
+        # monitor raises it, which would keep the whole calling operation.
+        if isinstance(error, KeyboardInterrupt):
+            return ("KeyboardInterrupt", tuple(error.args))
+        if isinstance(error, SystemExit):
+            return ("SystemExit", error.code)
+        return ("_Failure", error.code if isinstance(error, _Failure)
+                else "native_execution_failed")
+
+    @staticmethod
+    def _error(record):
+        if record is None:
+            return None
+        kind, value = record
+        if kind == "KeyboardInterrupt":
+            return KeyboardInterrupt(*value)
+        if kind == "SystemExit":
+            return SystemExit(value)
+        return _Failure(value)
+
+    @property
+    def close_failures(self):
+        with self._state_lock:
+            originals = {id(error): error for _, error in self._close_pending}
+            self._close_pending = ()
+            return tuple((stage, originals[identity] if identity in originals else self._error(record))
+                         for stage, record, identity in self._close_records)
+
+    def poll(self):
+        with self._state_lock:
+            # Transfer an initiating exception once, before the monitor raises
+            # it. Retained metadata never holds its later caller traceback.
+            error, self._pending_error = self._pending_error, None
+            if error is not None:
+                self._close_pending = tuple((stage, item) for stage, item in self._close_pending
+                                            if item is not error)
+            else:
+                error = self._error(self._failure_record)
+            return (error, dict(self.counts),
+                    self._disk_requested != self._disk_completed)
+
+    def can_accept(self):
+        with self._state_lock:
+            disk_pending = self._disk_requested != self._disk_completed
+        return not disk_pending and not self.queue.full() and not self.done.is_set()
+
+    def submit(self, name, value):
+        import queue
+        _require(name in self.counts and type(value) is bytes and 0 < len(value) <= 65536
+                 and not self._finish.is_set() and not self._stop.is_set(),
+                 "native_execution_failed")
+        try:
+            self.queue.put_nowait((name, value))
+        except queue.Full:
+            # The sole producer checks capacity before reading a pipe. Refuse
+            # rather than block the monitor if that invariant is violated.
+            raise _Failure("native_execution_failed") from None
+
+    def _checkpoint(self):
+        if self._stop.is_set():
+            raise _NativeOutputStopped()
+        _remaining(self.deadline)
+
+    def _check_disk(self):
+        self._checkpoint()
+        _require(_owned_size(self.cwd, index_view=self.probe) <= self.limits.disk_bytes,
+                 "resource_limit_exceeded")
+        self._checkpoint()
+        _require(shutil.disk_usage(self.cwd).free >= self.limits.free_disk_bytes,
+                 "resource_limit_exceeded")
+        self._checkpoint()
+
+    def _work(self):
+        import queue
+        streams, failure, failures, completed = self.streams, None, [], False
+        try:
+            self._checkpoint()
+            self.probe.verify_capture()
+            for name, path in zip(("stdout_bytes", "stderr_bytes"), self.paths):
+                self._checkpoint()
+                path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                self._checkpoint()
+                streams[name] = path.open("xb", buffering=0)
+                self._checkpoint()
+                os.chmod(path, 0o600)
+            self._check_disk()
+            self.ready.set()
+            while True:
+                self._checkpoint()
+                try:
+                    name, value = self.queue.get(timeout=0.01)
+                except queue.Empty:
+                    with self._state_lock:
+                        requested = self._disk_requested
+                        disk_pending = requested != self._disk_completed
+                    if disk_pending:
+                        self._check_disk()
+                        with self._state_lock:
+                            self._disk_completed = requested
+                    # The producer may have filled the queue after get()
+                    # reported Empty and then published its finish request.
+                    # Once finish is visible, no further submissions occur.
+                    if self._finish.is_set() and self.queue.empty():
+                        break
+                    continue
+                stream, sent = streams[name], 0
+                view = memoryview(value)
+                while sent < len(view):
+                    self._checkpoint()
+                    count = stream.write(view[sent:])
+                    _require(type(count) is int and 0 < count <= len(view) - sent,
+                             "native_execution_failed")
+                    sent += count
+                    with self._state_lock:
+                        self.counts[name] += count
+                self._checkpoint()
+                stream.flush()
+                del view, value
+            # A finish request is issued only after exact process retirement.
+            # Completion still requires every admitted byte, both fsyncs and
+            # the final workspace observation under the original cutoff.
+            for stream in streams.values():
+                self._checkpoint()
+                stream.flush()
+            for stream in streams.values():
+                self._checkpoint()
+                os.fsync(stream.fileno())
+            self._check_disk()
+            completed = True
+        except _NativeOutputStopped:
+            pass
+        except BaseException as error:
+            failure = self._record(error)
+            # Report the failure before close(), which can itself stall. The
+            # monitor must be able to retire the child independently of it.
+            with self._state_lock:
+                self._failure_record = failure
+                self._pending_error = error
+        finally:
+            # These unbuffered streams are closed by their sole owner. The
+            # monitor never closes them concurrently or joins this thread
+            # before exact child retirement and positive I/O completion.
+            for name, stream in streams.items():
+                attempt = {"name": name, "stream": stream, "returned": False}
+                self.stream_close_attempts.append(attempt)
+                try:
+                    stream.close()
+                except BaseException as error:
+                    failures.append(("output_" + name + "_close", error))
+                else:
+                    attempt["returned"] = True
+            failures.extend(self.probe.close())
+            self.resources_closed = not failures
+            selected = None
+            for _, error in failures:
+                if failure is None or (isinstance(error, (KeyboardInterrupt, SystemExit))
+                                       and failure[0] not in ("KeyboardInterrupt", "SystemExit")):
+                    failure, selected = self._record(error), error
+            if completed and failure is None:
+                try:
+                    self._checkpoint()
+                except _NativeOutputStopped:
+                    completed = False
+                except BaseException as error:
+                    failure, selected = self._record(error), error
+            with self._state_lock:
+                self._failure_record = failure
+                if selected is not None:
+                    self._pending_error = selected
+                self._close_records = tuple((stage, self._record(error), id(error))
+                                            for stage, error in failures)
+                self._close_pending = tuple(failures)
+                self.success = completed and failure is None and self.resources_closed
+            self.done.set()
 
 
 def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _CommandLimits,
@@ -1951,7 +2448,16 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
     effective_deadline = min(deadline, started + wall)
     environment["OMNIGENIS_NATIVE_DEADLINE"] = repr(effective_deadline)
     proc, usage, code, trace = None, None, None, None
-    birth_owner = [None]
+    # Queue payloads are bounded by five simultaneous 64-KiB values
+    # (two queued, one writer, one read and one possible clipped copy).
+    # Reserve additional owner/queue bookkeeping without claiming an
+    # allocator, thread-stack or physical-RSS measurement.
+    _array_budget(1048576, effective_deadline)
+    custody = _reserve_native_custody()
+    birth_owner = custody.birth_owner
+    output = None
+    accepted_output = {"stdout_bytes": 0, "stderr_bytes": 0}
+    retirement_confirmed = False
     trace_registered = False
     initiating_error = None
     reaped, killed_at, last_disk = False, None, started
@@ -2190,13 +2696,21 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
     try:
         if runtime_guard is not None:
             trace = _RuntimeTrace(runtime_guard, effective_deadline)
-        stdout_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        stderr_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with (_owned_context(stdout_path.open("xb"), "output_stdout", record_output_close) as out,
-              _owned_context(stderr_path.open("xb"), "output_stderr", record_output_close) as err,
-              _owned_context(selectors.DefaultSelector(), "output_selector", record_output_close) as selector):
-            os.chmod(stdout_path, 0o600)
-            os.chmod(stderr_path, 0o600)
+            custody.trace = trace
+            custody.trace_closed = False
+        output = _NativeOutputOwner(cwd, stdout_path, stderr_path, limits,
+                                    effective_deadline, index_view)
+        # Custody is published before starting a thread or creating a child.
+        custody.output = output
+        output.prepare()
+        output.start()
+        while not output.ready.wait(min(0.01, _remaining(effective_deadline))):
+            output_error, _, _ = output.poll()
+            if output_error is not None:
+                raise output_error
+            _require(not output.done.is_set(), "native_execution_failed")
+        _remaining(effective_deadline)
+        with _owned_context(selectors.DefaultSelector(), "output_selector", record_output_close) as selector:
             try:
                 _require(cpu in os.sched_getaffinity(0), "executor_unavailable")
             except OSError:
@@ -2272,13 +2786,18 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                 # Release only after the bootstrap confirms its own session,
                 # while the supervisor retains a usable retirement handle.
                 proc.authorize_start(proc.signal_pin, effective_deadline)
-            for stream, target, name, maximum in (
-                (proc.stdout, out, "stdout_bytes", limits.stdout_bytes),
-                (proc.stderr, err, "stderr_bytes", limits.stderr_bytes),
+            for stream, name, maximum in (
+                (proc.stdout, "stdout_bytes", limits.stdout_bytes),
+                (proc.stderr, "stderr_bytes", limits.stderr_bytes),
             ):
                 os.set_blocking(stream.fileno(), False)
-                selector.register(stream, selectors.EVENT_READ, (target, name, maximum))
+                selector.register(stream, selectors.EVENT_READ, (name, maximum))
             while True:
+                output_error, written, disk_pending = output.poll()
+                receipt.update(written)
+                if output_error is not None:
+                    raise output_error
+                _require(not output.done.is_set(), "native_execution_failed")
                 events = 0
                 if trace is not None:
                     _require(time.monotonic() < effective_deadline, "deadline_exceeded")
@@ -2287,16 +2806,20 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     leader_may_be_reaped = trace.leader_exit is not None
                 pause = (0 if events else 0.001) if trace is not None else 0.025
                 for key, _ in selector.select(timeout=pause):
+                    # Backpressure pauses pipe reads, never clock/ownership
+                    # monitoring. The sole producer cannot race another put.
+                    if not output.can_accept():
+                        break
                     part = os.read(key.fileobj.fileno(), 65536)
                     if not part:
                         selector.unregister(key.fileobj)
                         key.fileobj.close()
                         continue
-                    target, name, maximum = key.data
-                    remaining = max(0, maximum - receipt[name])
-                    target.write(part[:remaining])
-                    target.flush()
-                    receipt[name] += min(remaining, len(part))
+                    name, maximum = key.data
+                    remaining = max(0, maximum - accepted_output[name])
+                    if remaining:
+                        output.submit(name, part[:remaining])
+                        accepted_output[name] += min(remaining, len(part))
                     if len(part) > remaining:
                         code = code or "resource_limit_exceeded"
                 just_reaped = False
@@ -2322,9 +2845,8 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     code = code or "deadline_exceeded"
                 if (reaped and members) or (retained_terminal and members and any(pid != proc.pid for pid in members)):
                     code = code or "native_execution_failed"
-                if time.monotonic() - last_disk >= 0.1:
-                    if _owned_size(cwd, index_view=index_view) > limits.disk_bytes or shutil.disk_usage(cwd).free < limits.free_disk_bytes:
-                        code = code or "resource_limit_exceeded"
+                if not disk_pending and time.monotonic() - last_disk >= 0.1:
+                    output.request_disk()
                     last_disk = time.monotonic()
                 if code and reaped and trace is not None and trace.tids:
                     # Retire the remaining tracees while the cleanup budget is available.
@@ -2336,6 +2858,8 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                 if killed_at is not None and time.monotonic() - killed_at > 1:
                     signal_owned_group(signal.SIGKILL)
                 if reaped and not selector.get_map() and not members and (trace is None or not trace.tids):
+                    retirement_confirmed = (trace is None and final_group_sample is not None
+                                            and final_group_sample[2] == [])
                     break
                 if cleanup_deadline is not None and time.monotonic() >= cleanup_deadline:
                     raise _Failure(code or "native_execution_failed")
@@ -2347,10 +2871,28 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                         else "native_execution_failed")
             if code is not None:
                 raise _Failure(code)
-            out.flush()
-            err.flush()
-            os.fsync(out.fileno())
-            os.fsync(err.fileno())
+            if trace is not None:
+                trace.finish()
+                retirement_confirmed = True
+            _require(retirement_confirmed, "native_execution_failed")
+            output.request_finish()
+            while not output.done.wait(min(0.01, _remaining(effective_deadline))):
+                output_error, _, _ = output.poll()
+                if output_error is not None:
+                    raise output_error
+            output_error, written, _ = output.poll()
+            receipt.update(written)
+            if output_error is not None:
+                raise output_error
+            _remaining(effective_deadline)
+            _require(output.success and output.resources_closed
+                     and written == accepted_output, "native_execution_failed")
+            # The child has been exactly retired and all file I/O completed.
+            # Finish the worker's thread epilogue under the same deadline so
+            # the next sequential command cannot overlap a living worker.
+            while output.thread.is_alive():
+                output.thread.join(timeout=min(0.01, _remaining(effective_deadline)))
+            _remaining(effective_deadline)
         _require(usage is not None, "native_execution_failed")
         receipt["final_maxrss_bytes"] = int(usage.ru_maxrss) * 1024
         receipt["user_seconds"], receipt["system_seconds"] = usage.ru_utime, usage.ru_stime
@@ -2363,15 +2905,19 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                 code = code or "resource_limit_exceeded"
             code = code or "native_execution_failed"
         _require(code is None, code or "native_execution_failed")
-        _require(_owned_size(cwd, index_view=index_view) <= limits.disk_bytes
-                 and shutil.disk_usage(cwd).free >= limits.free_disk_bytes, "resource_limit_exceeded")
+        # The completed I/O owner performed the final disk observation and
+        # closed its files. No live-child path performs workspace I/O here.
+        _require(output.success and retirement_confirmed, "native_execution_failed")
         _remaining(deadline)
-        if trace is not None:
-            trace.finish()
         _remaining(effective_deadline)
         receipt["status"] = "PASS"
     except BaseException as error:
         initiating_error = error
+        if output is not None:
+            try:
+                output.stop()
+            except BaseException as stop_error:
+                note_cleanup_failure("output_stop", stop_error)
         if birth_owner[0] is not None:
             birth_child, birth_result = birth_owner[0]
             if (proc is None or proc is birth_child) and birth_result[0] > 0 and birth_result[1] >= 0:
@@ -2550,6 +3096,9 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     note_cleanup_failure("leader_wait", _Failure("native_execution_failed"))
                 if observe_group:
                     note_cleanup_failure("group_wait", _Failure("native_execution_failed"))
+            retirement_confirmed = retirement_confirmed or (reaped and (
+                (isinstance(proc, _NativeChild) and not proc.bootstrap_ready and retired_before_session)
+                or trace_reaping_verified or (trace is None and group_exit_verified)))
             if usage is not None:
                 receipt["final_maxrss_bytes"] = int(usage.ru_maxrss) * 1024
                 receipt["user_seconds"], receipt["system_seconds"] = usage.ru_utime, usage.ru_stime
@@ -2576,15 +3125,18 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
             receipt["status"] = "FAIL"
             receipt.setdefault("diagnostic", "native_execution_failed")
         if proc is not None:
-            closers = [(proc.stdout.close, "stdout_close"), (proc.stderr.close, "stderr_close")]
-            if isinstance(proc, _NativeChild):
-                closers.append((proc.parent_ends.close, "launch_pipe_close"))
-            elif leader_pin is not None:
+            # Native parent pipes and the original pidfd belong to the durable
+            # capsule. It releases them only after exact retirement proof.
+            closers = ([] if isinstance(proc, _NativeChild) else
+                       [(proc.stdout.close, "stdout_close"), (proc.stderr.close, "stderr_close")])
+            if not isinstance(proc, _NativeChild) and leader_pin is not None:
                 closers.append((lambda: os.close(leader_pin), "leader_pidfd_close"))
+            custody.compatibility_handles_closed = not isinstance(proc, _NativeChild)
             for close, stage in closers:
                 try:
                     close()
                 except BaseException as cleanup_error:
+                    custody.compatibility_handles_closed = False
                     note_cleanup_failure(stage, cleanup_error)
                     receipt["status"] = "FAIL"
                     receipt.setdefault("diagnostic", "native_execution_failed")
@@ -2593,12 +3145,9 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                     if active_error is None and finalization_error is None:
                         finalization_error = cleanup_error
         if trace is not None:
-            for stage in ("trace_receipt", "trace_close"):
+            for stage in ("trace_receipt",):
                 try:
-                    if stage == "trace_receipt":
-                        receipt["runtime_binding"] = trace.receipt()
-                    else:
-                        trace.close()
+                    receipt["runtime_binding"] = trace.receipt()
                 except BaseException as cleanup_error:
                     note_cleanup_failure(stage, cleanup_error)
                     if isinstance(cleanup_error, (KeyboardInterrupt, SystemExit)) and cleanup_cancellation is None:
@@ -2608,6 +3157,45 @@ def _run_native(argv: list[str], *, cwd: Path, deadline: float, limits: _Command
                                        if isinstance(cleanup_error, _Failure) else "native_execution_failed")
                     if active_error is None and finalization_error is None:
                         finalization_error = cleanup_error
+        if output is not None:
+            output_error, written, _ = output.poll()
+            receipt.update(written)
+            receipt["output_transfer"] = {
+                "complete": output.done.is_set() and output.success,
+                "resources_closed": output.done.is_set() and output.resources_closed,
+            }
+            if output_error is not None:
+                receipt["status"] = "FAIL"
+                receipt.setdefault("diagnostic", "native_execution_failed")
+                if isinstance(output_error, (KeyboardInterrupt, SystemExit)) and cleanup_cancellation is None:
+                    cleanup_cancellation = output_error
+                if active_error is None and finalization_error is None:
+                    finalization_error = output_error
+            if output.done.is_set():
+                for stage, close_error in output.close_failures:
+                    note_cleanup_failure(stage, close_error)
+            if not output.done.is_set() or not output.resources_closed:
+                receipt["status"] = "FAIL"
+                receipt.setdefault("diagnostic", "native_execution_failed")
+        try:
+            custody_failures = custody.finish(retirement_verified=retirement_confirmed,
+                                              proc=proc, trace=trace)
+        except BaseException as custody_error:
+            custody_failures = [("custody_finalize", custody_error)]
+        for stage, close_error in custody_failures:
+            note_cleanup_failure(stage, close_error)
+            receipt["status"] = "FAIL"
+            receipt.setdefault("diagnostic", "native_execution_failed")
+            if isinstance(close_error, (KeyboardInterrupt, SystemExit)) and cleanup_cancellation is None:
+                cleanup_cancellation = close_error
+            if active_error is None and finalization_error is None:
+                finalization_error = close_error
+        if not (custody.retirement_verified and custody.launch_resources_closed
+                and custody.trace_closed):
+            receipt["status"] = "FAIL"
+            receipt.setdefault("diagnostic", "native_execution_failed")
+            if active_error is None and finalization_error is None:
+                finalization_error = _Failure("native_execution_failed")
         if cleanup_errors:
             receipt["cleanup_failure"] = {
                 "status": "FAIL", "errors": cleanup_errors,
@@ -4562,8 +5150,14 @@ def _validate_alignment_outputs(snapshot, *, contigs, read_group, sam_path: Path
             key = (record.rid if record.rid >= 0 else len(contigs), record.pos)
             _require(previous is None or previous <= key, "coordinate_order_mismatch")
             previous = key
+            # These insertion-only containers can replace their storage while
+            # the decoded record and existing validation tables remain live.
+            list_growth = sys.getsizeof(spans) + 2 * (len(spans) + 1) * struct.calcsize("@P")
+            _array_budget(_payload_pages(list_growth)
+                          + _payload_pages(4 * sys.getsizeof(boundaries)), deadline)
             spans.append(span)
-            boundaries.update(span[:2])
+            boundaries.add(span[0])
+            boundaries.add(span[1])
             record_key = accounting.add(record, deadline=deadline)
             full_records[record_key] += 1
         _require(next(native, None) is None, "malformed_output")

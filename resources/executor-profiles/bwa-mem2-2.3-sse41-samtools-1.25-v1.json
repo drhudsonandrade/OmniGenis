@@ -1,4 +1,88 @@
 {
+  "acquisition_documentation": {
+    "bwa": {
+      "acquisition_route": "Pinned upstream prebuilt release asset",
+      "archive_member": "bwa-mem2-2.3_x64-linux/bwa-mem2.sse41",
+      "archive_name": "bwa-mem2-2.3_x64-linux.tar.bz2",
+      "archive_sha256": "112f3a3ebf3f8c2377f52d61446ead392c4a98ecf89e7629617d3ed16f4e73cb",
+      "archive_size_bytes": 3707862,
+      "asset_id": 268571800,
+      "release": "2.3",
+      "release_url": "https://github.com/bwa-mem2/bwa-mem2/releases/tag/v2.3",
+      "reported_version": "2.2.1",
+      "source_commit": "7aa5ff6c3330490e5629ab9b7327683d2dce02d6",
+      "url": "https://github.com/bwa-mem2/bwa-mem2/releases/download/v2.3/bwa-mem2-2.3_x64-linux.tar.bz2",
+      "verification": "Verify the archive size and SHA-256 before extraction, preserve its original LICENSE, and verify this exact SSE4.1 member against executors.bwa.size_bytes and executors.bwa.sha256 before use. The dispatcher and other architecture members are not substitutes for this profile."
+    },
+    "samtools": {
+      "acquisition_route": "Recorded source-build recipe",
+      "archive_name": "samtools-1.25.tar.bz2",
+      "archive_sha256": "8bbd2b3cb447953149a74ab0b00e3ec4e88a789a27b8373a31fa6b5b2dee02b1",
+      "archive_size_bytes": 9521878,
+      "asset_id": 681087642,
+      "build_argv": [
+        "/usr/bin/make",
+        "-j1",
+        "samtools"
+      ],
+      "bundled_htscodecs_version": "1.6.7",
+      "bundled_htslib_version": "1.25",
+      "clean_environment": {
+        "CC": "/usr/bin/x86_64-linux-gnu-gcc-13",
+        "CFLAGS": "-O2",
+        "LANG": "C",
+        "LC_ALL": "C",
+        "OMP_NUM_THREADS": "1",
+        "OMP_THREAD_LIMIT": "1",
+        "OPENBLAS_NUM_THREADS": "1",
+        "PATH": "/usr/bin:/bin",
+        "SOURCE_DATE_EPOCH": "1793102697",
+        "TMPDIR": "<temporary-directory>",
+        "TZ": "UTC"
+      },
+      "compiler_driver": {
+        "name": "x86_64-linux-gnu-gcc-13",
+        "sha256": "1b99826121ae6682a634e5efe09bd3e3df58ce58e0b28f849114ab5b89139c26",
+        "size_bytes": 1023032
+      },
+      "compiler_version_banner": "x86_64-linux-gnu-gcc-13 (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+      "configure_argv_template": [
+        "/bin/sh",
+        "<samtools-source>/configure",
+        "--prefix=<installation-prefix>",
+        "--with-htslib=htslib-1.25",
+        "--enable-configure-htslib",
+        "--without-curses",
+        "--disable-libcurl",
+        "--disable-s3",
+        "--disable-gcs",
+        "--disable-bz2",
+        "--disable-lzma",
+        "--without-libdeflate",
+        "--disable-plugins"
+      ],
+      "executable_relative_path": "samtools",
+      "make": {
+        "name": "make",
+        "sha256": "d78b8f1d099fbcfb6f2f49ab87223b9b68fb3956642f92d6ec6de812e8afa965",
+        "size_bytes": 259808
+      },
+      "release_url": "https://github.com/samtools/samtools/releases/tag/1.25",
+      "reproduction_scope": "This records the build that produced the pinned executable. A different host, complete toolchain or filesystem path has not been shown to reproduce identical bytes. The exact executable digest remains mandatory.",
+      "runtime_note": "The build recipe does not relax the existing runtime_libraries, runtime_library_sets, runtime_libraries_sha256 or replacement_policy requirements.",
+      "source_commit": "7162950d0988480faeddeb49f03520737e13a9c4",
+      "source_directory_name": "samtools-1.25",
+      "source_preparation": "Use a fresh extraction of this exact release archive, preserving the release member bytes and timestamps; retain the bundled HTSlib and htscodecs sources and notices.",
+      "url": "https://github.com/samtools/samtools/releases/download/1.25/samtools-1.25.tar.bz2",
+      "verification": "Verify the source archive before extraction. Verify the resulting samtools executable against executors.samtools.size_bytes and executors.samtools.sha256 before use. A matching version string alone is insufficient. A mismatch does not authorize replacing the pinned digest or substituting another build.",
+      "working_directory": "<samtools-source>",
+      "zlib_header": {
+        "name": "zlib.h",
+        "sha256": "6f1c7ebe0ac0f0794852b770c20efae041a451f833c91f60f837b599ea81679e",
+        "size_bytes": 96778
+      }
+    }
+  },
   "build_package_provenance": {
     "libc6": "2.39-0ubuntu8.12",
     "libgcc-s1": "14.2.0-4ubuntu2~24.04.1",

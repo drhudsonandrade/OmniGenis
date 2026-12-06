@@ -222,7 +222,7 @@
               "const": "bwa-mem2-2.3-sse41-samtools-1.25-v1"
             },
             "profile_sha256": {
-              "const": "a18cb06129d977ede7a505d8ecf95f457ed4d6527c64a2f099c79434c2407605"
+              "const": "7b2290a1d92b37bdd29b3126b0a1910f359dfb162aef12604914f921c28371f9"
             },
             "runtime_libraries_sha256": {
               "const": "02e03638156a3107982f4efc5fd66b4ce7fdd5cd82a4ccb990e4a980c2932849"

@@ -2692,9 +2692,13 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                         self.assertIn("cleanup_receipt: _Failure", primary.__notes__)
 
     def test_recorded_nonzero_exit_refuses_before_output_sync(self):
+        # Queue captures its timeout clock at import; initialize it before
+        # the product clock is frozen for these constructed cases.
+        importlib.import_module("queue")
         original_open = Path.open
         original_sync = self.api.os.fsync
         original_store = self.api._store_command_receipt
+        original_output_owner = self.api._NativeOutputOwner
         cases = ((-signal.SIGXCPU, False), (-signal.SIGXFSZ, False),
                  (7, False), (0, False), (-signal.SIGXCPU, True))
         for ordinal, (exit_code, prior_deadline) in enumerate(cases):
@@ -2704,6 +2708,7 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                 stdout_path, stderr_path = work / "stdout", work / "stderr"
                 clock, consumed = [100.0], [False]
                 waits, signals, closed, output_operations, probes, saved = [], [], [], [], [], []
+                output_owners = []
                 pid = 42001  # A mock identity; every process-facing operation is intercepted.
                 status = exit_code << 8 if exit_code >= 0 else -exit_code
                 usage = SimpleNamespace(ru_maxrss=0, ru_utime=0, ru_stime=0)
@@ -2758,6 +2763,22 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                     def fileno(stream):
                         return stream.actual.fileno()
 
+                    def close(stream):
+                        return stream.actual.close()
+
+                def finish_output_owner(owner):
+                    owner.stop()
+                    self.assertTrue(owner.done.wait(1),
+                                    "The constructed output owner must finish before patches are restored")
+                    owner.thread.join(timeout=1)
+                    self.assertFalse(owner.thread.is_alive())
+
+                def observe_output_owner(*args, **kwargs):
+                    owner = original_output_owner(*args, **kwargs)
+                    output_owners.append(owner)
+                    patches.callback(finish_output_owner, owner)
+                    return owner
+
                 def observe_open(path, *args, **kwargs):
                     actual = original_open(path, *args, **kwargs)
                     if path in (stdout_path, stderr_path):
@@ -2786,6 +2807,8 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                             else "native_execution_failed" if exit_code else None)
                 with ExitStack() as patches:
                     launch = patches.enter_context(patch.object(self.api, "_launch_native", return_value=proc))
+                    patches.enter_context(patch.object(self.api, "_NativeOutputOwner",
+                                                      side_effect=observe_output_owner))
                     selector_factory = patches.enter_context(patch.object(self.api.selectors, "DefaultSelector"))
                     selector = selector_factory.return_value.__enter__.return_value
                     selector.select.side_effect = [[]]
@@ -2828,6 +2851,9 @@ class PairedReadAlignmentContractTests(unittest.TestCase):
                         self.assertEqual(caught.exception.code, expected)
 
                 launch.assert_called_once()
+                self.assertEqual(len(output_owners), 1)
+                self.assertTrue(output_owners[0].done.is_set())
+                self.assertTrue(output_owners[0].resources_closed)
                 self.assertEqual(waits, [pid])
                 self.assertEqual(signals, [(pid, signal.SIGKILL)])
                 self.assertEqual(closed, ["stdout", "stderr"])
@@ -6662,6 +6688,32 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
             for artifact in result.artifacts:
                 self.assertTrue(self.api.verify_artifact_bytes(
                     artifact.to_manifest(), artifact.content).passed)
+
+            refusal = self.api._refusal("native_execution_failed", validate_export=False)
+            restored_refusal = self.api.PairedReadAlignmentResult(refusal._canonical_json, refusal.artifacts)
+            self.assertFalse(restored_refusal.is_valid)
+            self.assertEqual(restored_refusal.artifacts, ())
+            self.assertEqual(restored_refusal, refusal)
+            for original in (result, refusal):
+                payload = original.to_dict()
+                encoded = original._canonical_json
+                self.assertEqual(encoded, canonical(payload))
+                reordered = {key: payload[key] for key in reversed(tuple(payload))}
+                noncanonical = (
+                    ("whitespace", b" \n" + encoded + b"\n"),
+                    ("key_order", json.dumps(reordered, sort_keys=False, separators=(",", ":"),
+                                             ensure_ascii=True, allow_nan=False).encode("ascii")),
+                    ("duplicate_status", b'{"canonical_status":' + canonical(payload["canonical_status"])
+                     + b"," + encoded[1:]),
+                )
+                for encoding, altered_bytes in noncanonical:
+                    with self.subTest(saved_status=payload["canonical_status"], saved_encoding=encoding):
+                        # These encodings retain the exact parsed payload; the
+                        # constructor must reject their noncanonical bytes.
+                        self.assertNotEqual(altered_bytes, encoded)
+                        self.assertEqual(json.loads(altered_bytes), payload)
+                        self.failure("promotion_failed", lambda: self.api.PairedReadAlignmentResult(
+                            altered_bytes, original.artifacts))
 
             for index, kind in enumerate(("bam", "bai")):
                 with self.subTest(saved_reference=kind):
@@ -10657,7 +10709,9 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     try:
                         self.signal_group(proc.pid, signum)
                     except ProcessLookupError:
-                        pass
+                        # An absent group is acceptable for SIGKILL cleanup,
+                        # but cannot establish graceful signal delivery.
+                        return signum == signal.SIGKILL
                     return True
 
             def lose_witness(self, proc):
@@ -11035,6 +11089,9 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     # leader waitable while its other terminal children drain.
                     options = os.WEXITED | os.WNOHANG | os.WNOWAIT
                     while time.monotonic() < end:
+                        with registration_lock:
+                            if group_ownership._row(proc)["state"] == "UNPROVED":
+                                return False
                         if group_ownership.is_retired(proc):
                             return time.monotonic() < end
                         try:
