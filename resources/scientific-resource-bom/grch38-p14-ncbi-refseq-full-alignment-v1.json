@@ -1,0 +1,461 @@
+{
+  "bom_id": "scientific-resource-bom-grch38-p14-ncbi-refseq-full-alignment-v1",
+  "bundle_descriptor": {
+    "assembly_accession": "GCF_000001405.40",
+    "assembly_report_sha256": "64318ddff470b69b261a667d813210044f60d4ce654253a547db80ff73638d38",
+    "contig_dictionary_sha256": "4b0843b29493c683bf4fc8190b6cbb797d8feda3f4c6fab770d10b129eee0010",
+    "dictionary": {
+      "sha256": "9b96c2f15a901e4b96e9b3fb32c185fa91bd3878a7c8749a9fa4fd7f54afb6e2",
+      "size_bytes": 46658
+    },
+    "fai": {
+      "sha256": "0afdd6ac2a873585725622de2310a55a5f6065b623a093467e7e26c66ba61de7",
+      "size_bytes": 26165
+    },
+    "fasta": {
+      "sha256": "df6e4918316e05a9cc1fd29c352841d3678b607d7a436819cd43371b52c814c0",
+      "size_bytes": 3339739109
+    },
+    "index_bundle_sha256": "a95344ad3f1f0f26d2b3eb53acc4ca954b3206647d55f3acbcfdf7690559f7d8",
+    "index_files": {
+      ".0123": {
+        "sha256": "54fafdfe030c535a9b0156e9ce1238d43befc1207a4c2ff42d84fbd532894584",
+        "size_bytes": 6596861272
+      },
+      ".amb": {
+        "sha256": "ee057c0f95a538a8a60eb3d4e4c22162ea72bfe341be0d1ff69365b1b1007879",
+        "size_bytes": 21626
+      },
+      ".ann": {
+        "sha256": "9967e6661ffe46da79977599ae073f903decaa7b759bb318b0ea38328d28319d",
+        "size_bytes": 92376
+      },
+      ".bwt.2bit.64": {
+        "sha256": "d90ef0302e88457a4c5d6727c3c2098144d18d4bb0f9e7fa83194ac5d4522428",
+        "size_bytes": 10719899668
+      },
+      ".pac": {
+        "sha256": "bb87a8aa50f07ba8f04c17097f2988585a89402ae8d87f14f9e5209d60c7f5a3",
+        "size_bytes": 824607661
+      }
+    },
+    "profile_id": "grch38-p14-ncbi-refseq-full-alignment-v1"
+  },
+  "bundle_sha256": "da76f6f1b3f30bc77f55cbcd3e3114a15fcbe619190481a249c46e74fb3acd15",
+  "known_issues": "Complete 705-sequence identity is specific to this alignment profile and does not extend autosomal variant-calling profiles. Index integrity and bounded alignment regression do not establish whole-WGS accuracy or clinical validity.",
+  "profile_id": "grch38-p14-ncbi-refseq-full-alignment-v1",
+  "resources": [
+    {
+      "content_sha256": "df6e4918316e05a9cc1fd29c352841d3678b607d7a436819cd43371b52c814c0",
+      "content_size_bytes": 3339739109,
+      "lifecycle": "PINNED",
+      "replacement_path": "Create and qualify a new versioned profile; never substitute a mutable latest resource.",
+      "resource_id": "grch38-p14-genomic-fasta-gz",
+      "role": "reference_fasta_transport",
+      "sha256": "11912a45a545bf01a10b2a7f10eb7a42924436b4d19b476b1899834fb7ba74a3",
+      "size_bytes": 972898531,
+      "source_url": "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/000/001/405/GCF_000001405.40_GRCh38.p14/GCF_000001405.40_GRCh38.p14_genomic.fna.gz",
+      "storage_mode": "EXTERNAL_LOCAL_INPUT_NOT_GIT_REPOSITORY"
+    },
+    {
+      "lifecycle": "PINNED",
+      "replacement_path": "Create and qualify a new versioned profile; never substitute a mutable latest resource.",
+      "resource_id": "grch38-p14-assembly-report",
+      "role": "assembly_report",
+      "sha256": "64318ddff470b69b261a667d813210044f60d4ce654253a547db80ff73638d38",
+      "size_bytes": 80454,
+      "source_url": "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/000/001/405/GCF_000001405.40_GRCh38.p14/GCF_000001405.40_GRCh38.p14_assembly_report.txt",
+      "storage_mode": "EXTERNAL_LOCAL_INPUT_NOT_GIT_REPOSITORY"
+    },
+    {
+      "generation": {
+        "command_template": [
+          "samtools",
+          "faidx",
+          "--fai-idx",
+          "<fai-output>",
+          "<reference-fasta>"
+        ],
+        "environment_overrides": {
+          "MKL_NUM_THREADS": "1",
+          "OMP_NUM_THREADS": "1",
+          "OPENBLAS_NUM_THREADS": "1"
+        },
+        "executable_sha256": "33ffde7ffecfc1a96b4bce9265144799f9c7781fb5b166d2515a3e31c53b13a6",
+        "executor_profile_id": "bwa-mem2-2.3-sse41-samtools-1.25-v1",
+        "generation_resource_controls": {
+          "address_space_bytes_limit": 8589934592,
+          "cpu_affinity_count": 1,
+          "cpu_seconds_limit": 900,
+          "file_size_bytes_limit": 4294967296,
+          "preparation_task_disk_bytes_limit": 8589934592,
+          "preparation_total_wall_seconds_limit": 1800,
+          "rss_limit_method": "Sample the worker RSS and check final wait4 maximum RSS; this is not a hard RLIMIT_RSS guarantee.",
+          "sampled_rss_bytes_limit": 2147483648,
+          "wall_seconds_limit": 900
+        },
+        "input": {
+          "argument": "<reference-fasta>",
+          "content_sha256": "df6e4918316e05a9cc1fd29c352841d3678b607d7a436819cd43371b52c814c0",
+          "content_size_bytes": 3339739109,
+          "format": "DECOMPRESSED_FASTA"
+        },
+        "input_resource_id": "grch38-p14-genomic-fasta-gz",
+        "output_path_template": "<fai-output>",
+        "reproduction_note": "Use the exact decompressed FASTA bytes and an absolute path to the executable matching executable_sha256. The original qualified generation matched the pinned output digests and sizes. New operators must verify every output size and SHA-256 before use; matching commands alone do not guarantee identical bytes on another host. Apply the listed preparation controls on a suitably provisioned host; these construction limits do not change the alignment runtime profile.",
+        "tool": "samtools",
+        "tool_version": "1.25"
+      },
+      "lifecycle": "PINNED",
+      "replacement_path": "Create and qualify a new versioned profile; never substitute a mutable latest resource.",
+      "resource_id": "grch38-p14-fai",
+      "role": "reference_fai",
+      "sha256": "0afdd6ac2a873585725622de2310a55a5f6065b623a093467e7e26c66ba61de7",
+      "size_bytes": 26165,
+      "storage_mode": "EXTERNAL_LOCAL_INPUT_NOT_GIT_REPOSITORY"
+    },
+    {
+      "generation": {
+        "command_template": [
+          "samtools",
+          "dict",
+          "-o",
+          "<dictionary-output>",
+          "-"
+        ],
+        "executable_sha256": "33ffde7ffecfc1a96b4bce9265144799f9c7781fb5b166d2515a3e31c53b13a6",
+        "executor_profile_id": "bwa-mem2-2.3-sse41-samtools-1.25-v1",
+        "input_resource_id": "grch38-p14-genomic-fasta-gz",
+        "reproduction_note": "Supply the exact decompressed FASTA bytes on standard input using the positional input -. The --uri option is omitted, and the pinned dictionary contains no UR tag. Replace only the executable and dictionary-output placeholders with local paths.",
+        "stdin": {
+          "content_sha256": "df6e4918316e05a9cc1fd29c352841d3678b607d7a436819cd43371b52c814c0",
+          "content_size_bytes": 3339739109,
+          "format": "DECOMPRESSED_FASTA"
+        },
+        "tool": "samtools",
+        "tool_version": "1.25",
+        "ur_tag": "ABSENT",
+        "uri_option": null
+      },
+      "lifecycle": "PINNED",
+      "replacement_path": "Create and qualify a new versioned profile; never substitute a mutable latest resource.",
+      "resource_id": "grch38-p14-dictionary",
+      "role": "reference_dictionary",
+      "sha256": "9b96c2f15a901e4b96e9b3fb32c185fa91bd3878a7c8749a9fa4fd7f54afb6e2",
+      "size_bytes": 46658,
+      "storage_mode": "EXTERNAL_LOCAL_INPUT_NOT_GIT_REPOSITORY"
+    },
+    {
+      "generation": {
+        "cohort_rule": "Run one index generation with a fresh dedicated prefix. Keep all five output members from that same generation and verify every member against its BOM digest and size; never mix generations.",
+        "command_template": [
+          "bwa-mem2.sse41",
+          "index",
+          "-p",
+          "<index-prefix>",
+          "<reference-fasta>"
+        ],
+        "environment_overrides": {
+          "MKL_NUM_THREADS": "1",
+          "OMP_NUM_THREADS": "1",
+          "OPENBLAS_NUM_THREADS": "1"
+        },
+        "executable_name": "bwa-mem2.sse41",
+        "executable_sha256": "f3b8190a35edbf8e4785c6e51e4f86172bdc44949a2cbb1d88a09edc69ee5c96",
+        "executor_profile_id": "bwa-mem2-2.3-sse41-samtools-1.25-v1",
+        "generation_cohort_resource_ids": [
+          "grch38-p14-bwa-mem2.0123",
+          "grch38-p14-bwa-mem2.amb",
+          "grch38-p14-bwa-mem2.ann",
+          "grch38-p14-bwa-mem2.bwt.2bit.64",
+          "grch38-p14-bwa-mem2.pac"
+        ],
+        "generation_resource_controls": {
+          "address_space_bytes_limit": 128849018880,
+          "cpu_affinity_count": 1,
+          "cpu_seconds_limit": 14400,
+          "file_size_bytes_limit": 21474836480,
+          "minimum_workspace_free_bytes": 8589934592,
+          "preparation_task_disk_bytes_limit": 59055800320,
+          "preparation_total_wall_seconds_limit": 21600,
+          "rss_limit_method": "Sample the index process RSS and check final wait4 maximum RSS; sampling can overshoot and is not a hard RLIMIT_RSS guarantee.",
+          "sampled_rss_bytes_limit": 120259084288,
+          "wall_seconds_limit": 14400
+        },
+        "input": {
+          "argument": "<reference-fasta>",
+          "content_sha256": "df6e4918316e05a9cc1fd29c352841d3678b607d7a436819cd43371b52c814c0",
+          "content_size_bytes": 3339739109,
+          "format": "DECOMPRESSED_FASTA"
+        },
+        "input_resource_id": "grch38-p14-genomic-fasta-gz",
+        "output_path_template": "<index-prefix>.0123",
+        "output_suffix": ".0123",
+        "reported_tool_version": "2.2.1",
+        "reproduction_note": "Use the exact decompressed FASTA bytes and an absolute path to the executable matching executable_sha256. The original qualified generation matched the pinned output digests and sizes. New operators must verify every output size and SHA-256 before use; matching commands alone do not guarantee identical bytes on another host. Apply the listed preparation controls on a suitably provisioned host; these construction limits do not change the alignment runtime profile. minimum_workspace_free_bytes (8589934592 bytes; 8 GiB) is only an admission threshold, not sufficient generation capacity. The five pinned final output sizes total 18141482603 bytes (approximately 16.8955723 GiB), which is the output-space lower bound before temporary and other preparation files. Additional temporary and preparation headroom is required; its peak requirement is unknown and must be provisioned separately. The preparation task disk limit caps usage and does not reserve free space.",
+        "tool": "bwa-mem2",
+        "tool_release": "2.3"
+      },
+      "lifecycle": "PINNED",
+      "replacement_path": "Create and qualify a new versioned profile; never substitute a mutable latest resource.",
+      "resource_id": "grch38-p14-bwa-mem2.0123",
+      "role": "native_alignment_index_member",
+      "sha256": "54fafdfe030c535a9b0156e9ce1238d43befc1207a4c2ff42d84fbd532894584",
+      "size_bytes": 6596861272,
+      "storage_mode": "EXTERNAL_LOCAL_INPUT_NOT_GIT_REPOSITORY",
+      "suffix": ".0123"
+    },
+    {
+      "generation": {
+        "cohort_rule": "Run one index generation with a fresh dedicated prefix. Keep all five output members from that same generation and verify every member against its BOM digest and size; never mix generations.",
+        "command_template": [
+          "bwa-mem2.sse41",
+          "index",
+          "-p",
+          "<index-prefix>",
+          "<reference-fasta>"
+        ],
+        "environment_overrides": {
+          "MKL_NUM_THREADS": "1",
+          "OMP_NUM_THREADS": "1",
+          "OPENBLAS_NUM_THREADS": "1"
+        },
+        "executable_name": "bwa-mem2.sse41",
+        "executable_sha256": "f3b8190a35edbf8e4785c6e51e4f86172bdc44949a2cbb1d88a09edc69ee5c96",
+        "executor_profile_id": "bwa-mem2-2.3-sse41-samtools-1.25-v1",
+        "generation_cohort_resource_ids": [
+          "grch38-p14-bwa-mem2.0123",
+          "grch38-p14-bwa-mem2.amb",
+          "grch38-p14-bwa-mem2.ann",
+          "grch38-p14-bwa-mem2.bwt.2bit.64",
+          "grch38-p14-bwa-mem2.pac"
+        ],
+        "generation_resource_controls": {
+          "address_space_bytes_limit": 128849018880,
+          "cpu_affinity_count": 1,
+          "cpu_seconds_limit": 14400,
+          "file_size_bytes_limit": 21474836480,
+          "minimum_workspace_free_bytes": 8589934592,
+          "preparation_task_disk_bytes_limit": 59055800320,
+          "preparation_total_wall_seconds_limit": 21600,
+          "rss_limit_method": "Sample the index process RSS and check final wait4 maximum RSS; sampling can overshoot and is not a hard RLIMIT_RSS guarantee.",
+          "sampled_rss_bytes_limit": 120259084288,
+          "wall_seconds_limit": 14400
+        },
+        "input": {
+          "argument": "<reference-fasta>",
+          "content_sha256": "df6e4918316e05a9cc1fd29c352841d3678b607d7a436819cd43371b52c814c0",
+          "content_size_bytes": 3339739109,
+          "format": "DECOMPRESSED_FASTA"
+        },
+        "input_resource_id": "grch38-p14-genomic-fasta-gz",
+        "output_path_template": "<index-prefix>.amb",
+        "output_suffix": ".amb",
+        "reported_tool_version": "2.2.1",
+        "reproduction_note": "Use the exact decompressed FASTA bytes and an absolute path to the executable matching executable_sha256. The original qualified generation matched the pinned output digests and sizes. New operators must verify every output size and SHA-256 before use; matching commands alone do not guarantee identical bytes on another host. Apply the listed preparation controls on a suitably provisioned host; these construction limits do not change the alignment runtime profile. minimum_workspace_free_bytes (8589934592 bytes; 8 GiB) is only an admission threshold, not sufficient generation capacity. The five pinned final output sizes total 18141482603 bytes (approximately 16.8955723 GiB), which is the output-space lower bound before temporary and other preparation files. Additional temporary and preparation headroom is required; its peak requirement is unknown and must be provisioned separately. The preparation task disk limit caps usage and does not reserve free space.",
+        "tool": "bwa-mem2",
+        "tool_release": "2.3"
+      },
+      "lifecycle": "PINNED",
+      "replacement_path": "Create and qualify a new versioned profile; never substitute a mutable latest resource.",
+      "resource_id": "grch38-p14-bwa-mem2.amb",
+      "role": "native_alignment_index_member",
+      "sha256": "ee057c0f95a538a8a60eb3d4e4c22162ea72bfe341be0d1ff69365b1b1007879",
+      "size_bytes": 21626,
+      "storage_mode": "EXTERNAL_LOCAL_INPUT_NOT_GIT_REPOSITORY",
+      "suffix": ".amb"
+    },
+    {
+      "generation": {
+        "cohort_rule": "Run one index generation with a fresh dedicated prefix. Keep all five output members from that same generation and verify every member against its BOM digest and size; never mix generations.",
+        "command_template": [
+          "bwa-mem2.sse41",
+          "index",
+          "-p",
+          "<index-prefix>",
+          "<reference-fasta>"
+        ],
+        "environment_overrides": {
+          "MKL_NUM_THREADS": "1",
+          "OMP_NUM_THREADS": "1",
+          "OPENBLAS_NUM_THREADS": "1"
+        },
+        "executable_name": "bwa-mem2.sse41",
+        "executable_sha256": "f3b8190a35edbf8e4785c6e51e4f86172bdc44949a2cbb1d88a09edc69ee5c96",
+        "executor_profile_id": "bwa-mem2-2.3-sse41-samtools-1.25-v1",
+        "generation_cohort_resource_ids": [
+          "grch38-p14-bwa-mem2.0123",
+          "grch38-p14-bwa-mem2.amb",
+          "grch38-p14-bwa-mem2.ann",
+          "grch38-p14-bwa-mem2.bwt.2bit.64",
+          "grch38-p14-bwa-mem2.pac"
+        ],
+        "generation_resource_controls": {
+          "address_space_bytes_limit": 128849018880,
+          "cpu_affinity_count": 1,
+          "cpu_seconds_limit": 14400,
+          "file_size_bytes_limit": 21474836480,
+          "minimum_workspace_free_bytes": 8589934592,
+          "preparation_task_disk_bytes_limit": 59055800320,
+          "preparation_total_wall_seconds_limit": 21600,
+          "rss_limit_method": "Sample the index process RSS and check final wait4 maximum RSS; sampling can overshoot and is not a hard RLIMIT_RSS guarantee.",
+          "sampled_rss_bytes_limit": 120259084288,
+          "wall_seconds_limit": 14400
+        },
+        "input": {
+          "argument": "<reference-fasta>",
+          "content_sha256": "df6e4918316e05a9cc1fd29c352841d3678b607d7a436819cd43371b52c814c0",
+          "content_size_bytes": 3339739109,
+          "format": "DECOMPRESSED_FASTA"
+        },
+        "input_resource_id": "grch38-p14-genomic-fasta-gz",
+        "output_path_template": "<index-prefix>.ann",
+        "output_suffix": ".ann",
+        "reported_tool_version": "2.2.1",
+        "reproduction_note": "Use the exact decompressed FASTA bytes and an absolute path to the executable matching executable_sha256. The original qualified generation matched the pinned output digests and sizes. New operators must verify every output size and SHA-256 before use; matching commands alone do not guarantee identical bytes on another host. Apply the listed preparation controls on a suitably provisioned host; these construction limits do not change the alignment runtime profile. minimum_workspace_free_bytes (8589934592 bytes; 8 GiB) is only an admission threshold, not sufficient generation capacity. The five pinned final output sizes total 18141482603 bytes (approximately 16.8955723 GiB), which is the output-space lower bound before temporary and other preparation files. Additional temporary and preparation headroom is required; its peak requirement is unknown and must be provisioned separately. The preparation task disk limit caps usage and does not reserve free space.",
+        "tool": "bwa-mem2",
+        "tool_release": "2.3"
+      },
+      "lifecycle": "PINNED",
+      "replacement_path": "Create and qualify a new versioned profile; never substitute a mutable latest resource.",
+      "resource_id": "grch38-p14-bwa-mem2.ann",
+      "role": "native_alignment_index_member",
+      "sha256": "9967e6661ffe46da79977599ae073f903decaa7b759bb318b0ea38328d28319d",
+      "size_bytes": 92376,
+      "storage_mode": "EXTERNAL_LOCAL_INPUT_NOT_GIT_REPOSITORY",
+      "suffix": ".ann"
+    },
+    {
+      "generation": {
+        "cohort_rule": "Run one index generation with a fresh dedicated prefix. Keep all five output members from that same generation and verify every member against its BOM digest and size; never mix generations.",
+        "command_template": [
+          "bwa-mem2.sse41",
+          "index",
+          "-p",
+          "<index-prefix>",
+          "<reference-fasta>"
+        ],
+        "environment_overrides": {
+          "MKL_NUM_THREADS": "1",
+          "OMP_NUM_THREADS": "1",
+          "OPENBLAS_NUM_THREADS": "1"
+        },
+        "executable_name": "bwa-mem2.sse41",
+        "executable_sha256": "f3b8190a35edbf8e4785c6e51e4f86172bdc44949a2cbb1d88a09edc69ee5c96",
+        "executor_profile_id": "bwa-mem2-2.3-sse41-samtools-1.25-v1",
+        "generation_cohort_resource_ids": [
+          "grch38-p14-bwa-mem2.0123",
+          "grch38-p14-bwa-mem2.amb",
+          "grch38-p14-bwa-mem2.ann",
+          "grch38-p14-bwa-mem2.bwt.2bit.64",
+          "grch38-p14-bwa-mem2.pac"
+        ],
+        "generation_resource_controls": {
+          "address_space_bytes_limit": 128849018880,
+          "cpu_affinity_count": 1,
+          "cpu_seconds_limit": 14400,
+          "file_size_bytes_limit": 21474836480,
+          "minimum_workspace_free_bytes": 8589934592,
+          "preparation_task_disk_bytes_limit": 59055800320,
+          "preparation_total_wall_seconds_limit": 21600,
+          "rss_limit_method": "Sample the index process RSS and check final wait4 maximum RSS; sampling can overshoot and is not a hard RLIMIT_RSS guarantee.",
+          "sampled_rss_bytes_limit": 120259084288,
+          "wall_seconds_limit": 14400
+        },
+        "input": {
+          "argument": "<reference-fasta>",
+          "content_sha256": "df6e4918316e05a9cc1fd29c352841d3678b607d7a436819cd43371b52c814c0",
+          "content_size_bytes": 3339739109,
+          "format": "DECOMPRESSED_FASTA"
+        },
+        "input_resource_id": "grch38-p14-genomic-fasta-gz",
+        "output_path_template": "<index-prefix>.bwt.2bit.64",
+        "output_suffix": ".bwt.2bit.64",
+        "reported_tool_version": "2.2.1",
+        "reproduction_note": "Use the exact decompressed FASTA bytes and an absolute path to the executable matching executable_sha256. The original qualified generation matched the pinned output digests and sizes. New operators must verify every output size and SHA-256 before use; matching commands alone do not guarantee identical bytes on another host. Apply the listed preparation controls on a suitably provisioned host; these construction limits do not change the alignment runtime profile. minimum_workspace_free_bytes (8589934592 bytes; 8 GiB) is only an admission threshold, not sufficient generation capacity. The five pinned final output sizes total 18141482603 bytes (approximately 16.8955723 GiB), which is the output-space lower bound before temporary and other preparation files. Additional temporary and preparation headroom is required; its peak requirement is unknown and must be provisioned separately. The preparation task disk limit caps usage and does not reserve free space.",
+        "tool": "bwa-mem2",
+        "tool_release": "2.3"
+      },
+      "lifecycle": "PINNED",
+      "replacement_path": "Create and qualify a new versioned profile; never substitute a mutable latest resource.",
+      "resource_id": "grch38-p14-bwa-mem2.bwt.2bit.64",
+      "role": "native_alignment_index_member",
+      "sha256": "d90ef0302e88457a4c5d6727c3c2098144d18d4bb0f9e7fa83194ac5d4522428",
+      "size_bytes": 10719899668,
+      "storage_mode": "EXTERNAL_LOCAL_INPUT_NOT_GIT_REPOSITORY",
+      "suffix": ".bwt.2bit.64"
+    },
+    {
+      "generation": {
+        "cohort_rule": "Run one index generation with a fresh dedicated prefix. Keep all five output members from that same generation and verify every member against its BOM digest and size; never mix generations.",
+        "command_template": [
+          "bwa-mem2.sse41",
+          "index",
+          "-p",
+          "<index-prefix>",
+          "<reference-fasta>"
+        ],
+        "environment_overrides": {
+          "MKL_NUM_THREADS": "1",
+          "OMP_NUM_THREADS": "1",
+          "OPENBLAS_NUM_THREADS": "1"
+        },
+        "executable_name": "bwa-mem2.sse41",
+        "executable_sha256": "f3b8190a35edbf8e4785c6e51e4f86172bdc44949a2cbb1d88a09edc69ee5c96",
+        "executor_profile_id": "bwa-mem2-2.3-sse41-samtools-1.25-v1",
+        "generation_cohort_resource_ids": [
+          "grch38-p14-bwa-mem2.0123",
+          "grch38-p14-bwa-mem2.amb",
+          "grch38-p14-bwa-mem2.ann",
+          "grch38-p14-bwa-mem2.bwt.2bit.64",
+          "grch38-p14-bwa-mem2.pac"
+        ],
+        "generation_resource_controls": {
+          "address_space_bytes_limit": 128849018880,
+          "cpu_affinity_count": 1,
+          "cpu_seconds_limit": 14400,
+          "file_size_bytes_limit": 21474836480,
+          "minimum_workspace_free_bytes": 8589934592,
+          "preparation_task_disk_bytes_limit": 59055800320,
+          "preparation_total_wall_seconds_limit": 21600,
+          "rss_limit_method": "Sample the index process RSS and check final wait4 maximum RSS; sampling can overshoot and is not a hard RLIMIT_RSS guarantee.",
+          "sampled_rss_bytes_limit": 120259084288,
+          "wall_seconds_limit": 14400
+        },
+        "input": {
+          "argument": "<reference-fasta>",
+          "content_sha256": "df6e4918316e05a9cc1fd29c352841d3678b607d7a436819cd43371b52c814c0",
+          "content_size_bytes": 3339739109,
+          "format": "DECOMPRESSED_FASTA"
+        },
+        "input_resource_id": "grch38-p14-genomic-fasta-gz",
+        "output_path_template": "<index-prefix>.pac",
+        "output_suffix": ".pac",
+        "reported_tool_version": "2.2.1",
+        "reproduction_note": "Use the exact decompressed FASTA bytes and an absolute path to the executable matching executable_sha256. The original qualified generation matched the pinned output digests and sizes. New operators must verify every output size and SHA-256 before use; matching commands alone do not guarantee identical bytes on another host. Apply the listed preparation controls on a suitably provisioned host; these construction limits do not change the alignment runtime profile. minimum_workspace_free_bytes (8589934592 bytes; 8 GiB) is only an admission threshold, not sufficient generation capacity. The five pinned final output sizes total 18141482603 bytes (approximately 16.8955723 GiB), which is the output-space lower bound before temporary and other preparation files. Additional temporary and preparation headroom is required; its peak requirement is unknown and must be provisioned separately. The preparation task disk limit caps usage and does not reserve free space.",
+        "tool": "bwa-mem2",
+        "tool_release": "2.3"
+      },
+      "lifecycle": "PINNED",
+      "replacement_path": "Create and qualify a new versioned profile; never substitute a mutable latest resource.",
+      "resource_id": "grch38-p14-bwa-mem2.pac",
+      "role": "native_alignment_index_member",
+      "sha256": "bb87a8aa50f07ba8f04c17097f2988585a89402ae8d87f14f9e5209d60c7f5a3",
+      "size_bytes": 824607661,
+      "storage_mode": "EXTERNAL_LOCAL_INPUT_NOT_GIT_REPOSITORY",
+      "suffix": ".pac"
+    }
+  ],
+  "rights": {
+    "license": "NCBI molecular-data policy with third-party and submitter rights caveats",
+    "obligation": "Verify applicable submitter, patent and third-party rights for the intended use; retain source provenance and notices. No reference sequence or native index is distributed in this repository.",
+    "policy_url": "https://www.ncbi.nlm.nih.gov/home/about/policies/",
+    "redistribution": "NOT_GRANTED_BY_THIS_PROFILE",
+    "use_rights": "DOCUMENTED_WITH_OBLIGATIONS"
+  },
+  "schema_version": "1.0.0",
+  "source_registry_ref": {
+    "registry_id": "source-registry-minimal-e1a-v1",
+    "source_id": "ncbi-refseq-grch38-p14"
+  }
+}
