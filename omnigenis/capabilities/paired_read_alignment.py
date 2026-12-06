@@ -3832,7 +3832,9 @@ class _BgzfReader:
         _require(offset + size <= self.identity[2], "truncated_output")
         tail = self.stream.read(size - 12 - xlen)
         _require(len(tail) == size - 12 - xlen, "truncated_output")
-        _array_budget(_payload_pages(65537) + _payload_pages(len(tail) - 8)
+        # Output blocks and final bytes can coexist with the compressed slice
+        # and a retained unused/unconsumed-input copy. Admit both pairs and state.
+        _array_budget(2 * _payload_pages(65537) + 2 * _payload_pages(len(tail) - 8)
                       + 65536, self.deadline)
         inflater = zlib.decompressobj(-15)
         try:
@@ -3844,7 +3846,7 @@ class _BgzfReader:
         crc, isize = struct.unpack("<II", tail[-8:])
         _require(isize == len(data) and crc == zlib.crc32(data) & 0xffffffff, "output_checksum_error")
         # Admit a replacement table while the old table and decoded block stay
-        # resident. The owned integer-key map only grows; four times its current
+        # live. The owned integer-key map only grows; four times its current
         # reported size covers the next CPython table, including an index-width step.
         metadata_bytes = sys.getsizeof((0, 0)) + 4 * sys.getsizeof(MAX_DECODED_BYTES)
         _array_budget(_payload_pages(4 * sys.getsizeof(self.blocks))
@@ -4390,7 +4392,7 @@ def _validate_bai(path, contigs, blocks, spans, boundaries, no_coordinate, deadl
     span_starts, span_ends = {}, {}
     pointer = struct.calcsize("@P")
     for item in budgeted(spans):
-        # Existing tables, lists and span tuples remain in the measured RSS.
+        # Existing tables, lists and span tuples remain live during replacement.
         # Admit all possible replacement allocations before this span mutates
         # either append-only integer-key map or its per-reference list.
         growth = (_payload_pages(4 * sys.getsizeof(span_starts))
@@ -4442,10 +4444,16 @@ def _validate_bai(path, contigs, blocks, spans, boundaries, no_coordinate, deadl
                              and bid in _containing_bins(first_record[3], first_record[3] + first_record[4])
                              and bid in _containing_bins(last_record[3], last_record[3] + last_record[4]),
                              "index_validation_failed")
-                    chunk = (a, b)
-                    _require(not chunks or chunks[-1] <= chunk, "index_validation_failed")
-                    if not chunks or chunks[-1] != chunk:
-                        chunks.append(chunk)
+                    previous = chunks[-1] if chunks else None
+                    _require(previous is None or previous[0] < a
+                             or (previous[0] == a and previous[1] <= b), "index_validation_failed")
+                    if previous is None or previous[0] != a or previous[1] != b:
+                        # Admit the tuple and a possible replacement vector while
+                        # the previous chunks and their list storage remain live.
+                        list_growth = sys.getsizeof(chunks) + 2 * (len(chunks) + 1) * pointer
+                        _array_budget(_payload_pages(sys.getsizeof((0, 0)))
+                                      + _payload_pages(list_growth), deadline)
+                        chunks.append((a, b))
                         chunk_first = a if chunk_first is None else min(chunk_first, a)
                         chunk_last = b if chunk_last is None else max(chunk_last, b)
                 normal[bid] = chunks
@@ -4689,6 +4697,13 @@ def _artifact_manifest(kind, content, parents):
 def _validate_accounting(accepted):
     """Apply the same accounting identities to promoted and saved results."""
     counts = accepted["accounting"]
+    # Bounded JSON capture already refuses floats on public paths. Keep this
+    # arithmetic boundary independently restricted to exact integer counts.
+    count_names = ("pairs", "primary", "primary_mapped", "primary_unmapped",
+                   "secondary", "supplementary", "secondary_and_supplementary",
+                   "nonprimary_union", "records", "no_coordinate")
+    _require(type(accepted["pair_count"]) is int
+             and all(type(counts[name]) is int for name in count_names), "promotion_failed")
     _require(counts["pairs"] == accepted["pair_count"]
              and counts["primary"] == 2 * counts["pairs"]
              and counts["primary_mapped"] + counts["primary_unmapped"] == counts["primary"]

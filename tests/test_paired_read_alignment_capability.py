@@ -6724,6 +6724,43 @@ print(json.dumps({"diagnostic": diagnostic, "peak": peak}, sort_keys=True))
                     self.failure(expected_code, lambda: self.api.PairedReadAlignmentResult(
                         canonical(payload), result.artifacts))
                     self.failure(expected_code, lambda: self.api._promote(bam, bai, altered))
+
+            count_names = ("pairs", "primary", "primary_mapped", "primary_unmapped",
+                           "secondary", "supplementary", "secondary_and_supplementary",
+                           "nonprimary_union", "records", "no_coordinate")
+            for name in ("pair_count", *count_names):
+                with self.subTest(saved_integral_float=name):
+                    payload = result.to_dict()
+                    altered = payload["canonical_payload"]["accepted_alignment"]
+                    target = altered if name == "pair_count" else altered["accounting"]
+                    target[name] = float(target[name])
+                    # Bounded JSON capture already rejects public float input;
+                    # the accounting helper independently requires exact integers.
+                    self.failure("output_schema_failed", lambda: self.api._validate_export(payload))
+                    self.failure("output_schema_failed", lambda: self.api.PairedReadAlignmentResult(
+                        canonical(payload), result.artifacts))
+                    self.failure("output_schema_failed", lambda: self.api._promote(bam, bai, altered))
+                    self.failure("promotion_failed", lambda: self.api._validate_accounting(altered))
+
+            with self.subTest(saved_accounting="rounded_float_union"):
+                payload = result.to_dict()
+                altered = payload["canonical_payload"]["accepted_alignment"]
+                counts = altered["accounting"]
+                # These are scalar JSON values; they do not size any fixture
+                # data, allocation or iteration. Float addition loses one here.
+                counts.update(secondary=9007199254740992.0, supplementary=1,
+                              secondary_and_supplementary=0,
+                              nonprimary_union=9007199254740992.0,
+                              records=9007199254740994.0)
+                self.assertEqual(counts["secondary"] + counts["supplementary"],
+                                 counts["nonprimary_union"])
+                self.assertNotEqual(int(counts["secondary"]) + counts["supplementary"],
+                                    int(counts["nonprimary_union"]))
+                self.failure("output_schema_failed", lambda: self.api._validate_export(payload))
+                self.failure("output_schema_failed", lambda: self.api.PairedReadAlignmentResult(
+                    canonical(payload), result.artifacts))
+                self.failure("output_schema_failed", lambda: self.api._promote(bam, bai, altered))
+                self.failure("promotion_failed", lambda: self.api._validate_accounting(altered))
             native.assert_not_called()
 
     def test_t05a_constructed_complete_stream_and_lineage(self):
@@ -10927,6 +10964,8 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 pid_captured = threading.Event()
                 release_registration = threading.Event()
                 shutdown_started = threading.Event()
+                graceful_requested = threading.Event()
+                graceful_deliveries = []
                 late_retirements, registration_expired = [], []
                 retained_direct_birth = [None]
                 descendant_caller = None
@@ -11190,16 +11229,27 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                                 raise
                     with registration_lock:
                         closed = shutdown_started.is_set() or bool(registration_expired)
-                        group_processes.append(proc)
-                        group_ownership.register(
-                            proc, callback_owner if closed else supervisor_owner,
-                            threading.current_thread(), cleaning=closed)
+                        if not closed or proc.bootstrap_ready:
+                            group_processes.append(proc)
+                            group_ownership.register(
+                                proc, callback_owner if closed else supervisor_owner,
+                                threading.current_thread(), cleaning=closed)
                     if closed:
-                        # The wrapper retains ownership of a launch registered
+                        # The wrapper retains ownership of a launch completed
                         # after closure; it never returns an already-reaped Popen.
                         with ExitStack() as retirement:
                             retirement.callback(registration_done.set)
                             _fixture_own_close(retirement, finish_launch_ownership, "launch channels")
+                            if not proc.bootstrap_ready:
+                                # No grant was issued. Retire only the exact
+                                # direct child, or return its intact birth custody.
+                                end = time.monotonic() + 2
+                                _fixture_own_close(retirement, lambda: retire_launch_child(end),
+                                                   "launch child wait")
+                                _fixture_own_close(retirement, lambda: signal.pidfd_send_signal(
+                                    proc.signal_pin, signal.SIGKILL), "launch child stop")
+                                _fixture_own_close(retirement, proc.start_owner.close, "launch start gate")
+                                raise retired_launch
                             signal_owned_group(proc, callback_owner)
                             try:
                                 retired = reap_owned_group(proc, callback_owner, time.monotonic() + 2)
@@ -11284,6 +11334,15 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                 def supervisor_now():
                     if getattr(bootstrap_wait, "active", False):
                         return time.monotonic()
+                    if (graceful_requested.is_set()
+                            and threading.current_thread() is descendant_caller):
+                        graceful_requested.clear()
+                        delivered = False
+                        try:
+                            observe_supervisor_signal_group(created_pids[0], signal.SIGTERM)
+                            delivered = True
+                        finally:
+                            graceful_deliveries.append(delivered)
                     armed = armed_at[0]
                     return (group_started if armed is None
                             else group_started + time.monotonic() - armed)
@@ -11364,9 +11423,11 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                             if graceful_control:
                                 # This explicit graceful control has no deadline
                                 # race with a supervisor SIGKILL escalation.
-                                os.killpg(leader_pid, self.api.signal.SIGTERM)
+                                graceful_requested.set()
                                 descendant_caller.join(8)
                                 self.assertFalse(descendant_caller.is_alive())
+                                self.assertEqual(graceful_deliveries, [True],
+                                                 "Graceful shutdown was not delivered by its owning supervisor")
                                 self.assertEqual(group_failures, [])
                                 self.assertEqual(len(group_results), 1)
                                 self.assertEqual(group_results[0]["status"], "PASS")
@@ -12648,8 +12709,24 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                          (workspace / "alignment.bam.bai", alignment["bai_artifact"]))
             if terminal.get("artifact_ids") != [manifest["artifact_id"] for _, manifest in artifacts]:
                 return False
-            return all(path.is_file() and self.api.verify_artifact_bytes(manifest, path.read_bytes()).passed
-                       for path, manifest in artifacts)
+            prepared = []
+            for path, manifest in artifacts:
+                if not path.is_file():
+                    return False
+                content = path.read_bytes()
+                if not self.api.verify_artifact_bytes(manifest, content).passed:
+                    return False
+                prepared.append(self.api.PreparedAlignmentArtifact(
+                    artifact_id=manifest["artifact_id"], artifact_kind=manifest["artifact_kind"],
+                    media_type=manifest["media_type"], content=content, sha256=manifest["sha256"],
+                    size_bytes=manifest["size_bytes"],
+                    producer_execution_profile_id=manifest["producer_execution_profile_id"],
+                    parent_artifact_ids=tuple(manifest["parent_artifact_ids"])))
+            try:
+                restored = self.api.PairedReadAlignmentResult(canonical(stored), tuple(prepared))
+            except self.api._Failure:
+                return False
+            return restored.is_valid
 
         # Refusal persistence is best effort after an initiating failure.
         # A partial result without a terminal seal is never saved success.
@@ -12936,12 +13013,26 @@ print(json.dumps({"diagnostic": diagnostic}, sort_keys=True))
                     self.assertFalse(committed_valid(saved), "Accepted the wrong result digest")
                     # Keep the digest seal valid to isolate the manifest size rule.
                     result_path = saved / "result.json"
-                    saved_result = json.loads(result_path.read_bytes())
+                    original_result = result_path.read_bytes()
+                    saved_result = json.loads(original_result)
                     saved_result["canonical_payload"]["accepted_alignment"]["bam_artifact"]["size_bytes"] += 1
                     encoded = canonical(saved_result)
                     result_path.write_bytes(encoded + b"\n")
                     seal_path.write_bytes(canonical(dict(seal, result_sha256=digest(encoded))))
                     self.assertFalse(committed_valid(saved), "Accepted an incorrect manifest byte count")
+                    # Matching bytes and a recomputed seal do not excuse
+                    # inconsistent public-result accounting.
+                    saved_result = json.loads(original_result)
+                    counts = saved_result["canonical_payload"]["accepted_alignment"]["accounting"]
+                    self.assertEqual(counts["records"], 256)
+                    counts["records"] = 257
+                    encoded = canonical(saved_result)
+                    result_path.write_bytes(encoded + b"\n")
+                    seal_path.write_bytes(canonical(dict(seal, result_sha256=digest(encoded))))
+                    self.assertFalse(committed_valid(saved), "Accepted resealed invalid accounting")
+                    result_path.write_bytes(original_result)
+                    seal_path.write_bytes(canonical(seal))
+                    self.assertTrue(committed_valid(saved))
             else:
                 self.assertFalse(finalized.is_valid)
                 self.assertEqual(finalized.artifacts, ())
